@@ -127,13 +127,7 @@ the renderer. The manifest is the contract those will extend; nothing in it need
 ## Renderer modules (experimental)
 
 A plugin can bring a renderer module: `"renderer": "ui.js"` in its `plugin.json`, with the file at
-`plugins/<id>/ui.js`. The file is an ES module exporting `activate(api)`, which the app calls at startup:
-
-```js
-export function activate(api) {
-  api.addCommand({ id: 'hello-ui.hello', label: 'Hello from a renderer plugin', run: () => api.notify('Hi') })
-}
-```
+`plugins/<id>/ui.js`. The file is an ES module exporting `activate(api)`, which the app calls at startup.
 
 - `api.addCommand({ id, label, run })` adds a command to the palette (Ctrl+Shift+P). Ids must be unique.
 - `api.notify(text)` shows a message (for now an alert).
