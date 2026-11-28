@@ -2,11 +2,23 @@
   "id": "ghostty",
   "name": "Ghostty terminal",
   "version": "0.1.0",
-  "description": "A terminal in a panel: the user's shell on a PTY, drawn with the Ghostty engine (libghostty-vt, MIT)",
+  "description": "A terminal in a panel: herdr (or the user's shell) on a PTY, drawn with the Ghostty engine (libghostty-vt, MIT), with kitty graphics",
   "license": "MIT",
   "homepage": "https://github.com/ghostty-org/ghostty",
-  "panel": { "title": "Terminal", "icon": "terminal" },
-  "native": { "library": "bin/libvibe-terminal.so", "command": [] },
+  "panel": {
+    "title": "Terminal",
+    "icon": "terminal"
+  },
+  "native": {
+    "library": "bin/libvibe-terminal.so",
+    "command": [
+      "/bin/sh",
+      "-c",
+      "command -v herdr >/dev/null 2>&1 && exec herdr; exec \"${SHELL:-/bin/sh}\""
+    ]
+  },
   "minAppVersion": "0.2.0",
-  "platforms": ["linux"]
+  "platforms": [
+    "linux"
+  ]
 }

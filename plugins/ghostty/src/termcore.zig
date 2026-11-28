@@ -44,8 +44,41 @@ var cols: u16 = 0;
 var rows: u16 = 0;
 var cell_buf: []TcCell = &.{};
 var exited = false;
+// the size of one cell in pixels (set by the panel before it starts): kitty graphics needs it for image sizes
+var cell_w_px: u32 = 0;
+var cell_h_px: u32 = 0;
+// the herdr config the child reads (HERDR_CONFIG_PATH), set by the panel; NULL: herdr's own default
+var child_config: ?[*:0]const u8 = null;
+// the placement iterator, made once and refilled each frame
+var placement_iter: c.GhosttyKittyGraphicsPlacementIterator = null;
 
 extern var environ: [*c][*c]u8;
+
+// PNG decoding for kitty graphics, done by the panel (plugin.c with gdk-pixbuf): RGBA8 pixels, malloc'd.
+extern fn vibe_png_decode(data: [*c]const u8, len: usize, width: *u32, height: *u32) ?[*]u8;
+extern fn vibe_png_free(pixels: ?*anyopaque) void;
+
+/// The libghostty PNG callback: the decoded pixels move into a buffer from libghostty's allocator.
+fn decodePng(_: ?*anyopaque, alloc_ref: [*c]const c.GhosttyAllocator, data: [*c]const u8, data_len: usize, out: [*c]c.GhosttySysImage) callconv(.c) bool {
+    var w: u32 = 0;
+    var h: u32 = 0;
+    const pixels = vibe_png_decode(data, data_len, &w, &h) orelse return false;
+    defer vibe_png_free(pixels);
+    const len = @as(usize, w) * h * 4;
+    const buf = c.ghostty_alloc(alloc_ref, len);
+    if (buf == null) return false;
+    @memcpy(buf[0..len], pixels[0..len]);
+    out.*.width = w;
+    out.*.height = h;
+    out.*.data = buf;
+    out.*.data_len = len;
+    return true;
+}
+
+/// Answers from the terminal (cursor reports, kitty graphics replies) go back to the program.
+fn writePty(_: c.GhosttyTerminal, _: ?*anyopaque, data: [*c]const u8, len: usize) callconv(.c) void {
+    tc_write(data, len);
+}
 
 fn fail(what: []const u8, result: c.GhosttyResult) void {
     std.debug.print("termcore: {s} failed ({d})\n", .{ what, result });
@@ -83,6 +116,12 @@ pub export fn tc_start(cols_in: u16, rows_in: u16, argv: [*c][*c]u8) c_int {
     cols = cols_in;
     rows = rows_in;
     if (c.ghostty_terminal_new(null, &term, cols, rows) != c.GHOSTTY_SUCCESS) return -1;
+    // kitty graphics: a storage limit turns the protocol on; PNG needs the decoder; replies go to the program
+    var limit: u64 = 64 * 1024 * 1024;
+    _ = c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &limit);
+    _ = c.ghostty_sys_set(c.GHOSTTY_SYS_OPT_DECODE_PNG, @ptrCast(&decodePng));
+    _ = c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_WRITE_PTY, @ptrCast(&writePty));
+    _ = c.ghostty_terminal_resize(term, cols, rows, cell_w_px, cell_h_px);
     // the default colors of Ghostty itself (its default theme), not libghostty's bare black on white
     const bg: c.GhosttyColorRgb = .{ .r = 0x28, .g = 0x2c, .b = 0x34 };
     const fg: c.GhosttyColorRgb = .{ .r = 0xff, .g = 0xff, .b = 0xff };
@@ -99,6 +138,8 @@ pub export fn tc_start(cols_in: u16, rows_in: u16, argv: [*c][*c]u8) c_int {
     if (pid == 0) {
         _ = c.setenv("TERM", "xterm-256color", 1);
         unsetHerdrEnv();
+        // after the unset: it drops every HERDR_* variable, this one is the panel's own
+        if (child_config) |path| _ = c.setenv("HERDR_CONFIG_PATH", path, 1);
         // the program starts in the home folder, as the herdr panel did
         if (c.getenv("HOME")) |home| _ = c.chdir(home);
         _ = c.execvp(argv[0], argv);
@@ -146,12 +187,28 @@ pub export fn tc_write(data: [*c]const u8, len: usize) void {
     }
 }
 
+/// The size of one cell in pixels. The panel sets it once, before the child starts.
+pub export fn tc_set_cell_px(w: u32, h: u32) void {
+    cell_w_px = w;
+    cell_h_px = h;
+}
+
+/// The herdr config file the child reads. The string must stay valid for the life of the panel.
+pub export fn tc_set_herdr_config(path: [*c]const u8) void {
+    child_config = if (path == null) null else @ptrCast(path);
+}
+
 pub export fn tc_resize(cols_in: u16, rows_in: u16) void {
     if (cols_in == cols and rows_in == rows) return;
     cols = cols_in;
     rows = rows_in;
-    _ = c.ghostty_terminal_resize(term, cols, rows, 0, 0);
-    var ws: c.struct_winsize = .{ .ws_row = rows, .ws_col = cols, .ws_xpixel = 0, .ws_ypixel = 0 };
+    _ = c.ghostty_terminal_resize(term, cols, rows, cell_w_px, cell_h_px);
+    var ws: c.struct_winsize = .{
+        .ws_row = rows,
+        .ws_col = cols,
+        .ws_xpixel = @truncate(@as(u32, cols) * cell_w_px),
+        .ws_ypixel = @truncate(@as(u32, rows) * cell_h_px),
+    };
     _ = c.ioctl(master, c.TIOCSWINSZ, &ws);
     resetCellBuffer();
 }
@@ -242,4 +299,102 @@ pub export fn tc_snapshot(out: *TcFrame) void {
     out.cursor_visible = if (cursor.visible and cursor.viewport_has_value) 1 else 0;
     out.cursor_x = cursor.viewport_x;
     out.cursor_y = cursor.viewport_y;
+}
+
+/// One image placed on the visible screen: where it goes (cells), its size in pixels, and the part of the image shown.
+pub const KittyPlacement = extern struct {
+    image_id: u32,
+    col: i32,
+    row: i32,
+    z: i32,
+    px_w: u32,
+    px_h: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+};
+
+/// Storage-wide kitty stamp: unchanged means no image was added, replaced or removed since the last call.
+pub export fn tc_kitty_generation() u64 {
+    var graphics: c.GhosttyKittyGraphics = null;
+    if (c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, @ptrCast(&graphics)) != c.GHOSTTY_SUCCESS or graphics == null) return 0;
+    var gen: u64 = 0;
+    _ = c.ghostty_kitty_graphics_get(graphics, c.GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION, &gen);
+    return gen;
+}
+
+/// Writes the placements on the visible screen into `out` (room for `cap`, in order) and returns how many there are.
+/// `all` gets the count of every placement on the screen, visible or not, so a caller can tell when there are none
+/// at all. Virtual placements are not drawn here.
+pub export fn tc_kitty_placements(out: [*c]KittyPlacement, cap: u32, all: *u32) u32 {
+    all.* = 0;
+    var graphics: c.GhosttyKittyGraphics = null;
+    if (c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, @ptrCast(&graphics)) != c.GHOSTTY_SUCCESS or graphics == null) return 0;
+    if (placement_iter == null and c.ghostty_kitty_graphics_placement_iterator_new(null, &placement_iter) != c.GHOSTTY_SUCCESS) return 0;
+    if (c.ghostty_kitty_graphics_get(graphics, c.GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR, @ptrCast(&placement_iter)) != c.GHOSTTY_SUCCESS) return 0;
+
+    var written: u32 = 0;
+    while (c.ghostty_kitty_graphics_placement_next(placement_iter)) {
+        var image_id: u32 = 0;
+        var is_virtual = false;
+        var z: i32 = 0;
+        _ = c.ghostty_kitty_graphics_placement_get(placement_iter, c.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID, &image_id);
+        _ = c.ghostty_kitty_graphics_placement_get(placement_iter, c.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL, &is_virtual);
+        _ = c.ghostty_kitty_graphics_placement_get(placement_iter, c.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z, &z);
+        if (is_virtual) continue;
+        all.* += 1;
+
+        const image = c.ghostty_kitty_graphics_image(graphics, image_id);
+        if (image == null) continue;
+        var info: c.GhosttyKittyGraphicsPlacementRenderInfo = std.mem.zeroes(c.GhosttyKittyGraphicsPlacementRenderInfo);
+        info.size = @sizeOf(c.GhosttyKittyGraphicsPlacementRenderInfo);
+        if (c.ghostty_kitty_graphics_placement_render_info(placement_iter, image, term, &info) != c.GHOSTTY_SUCCESS) continue;
+        if (!info.viewport_visible or written >= cap) continue;
+        out[written] = .{
+            .image_id = image_id,
+            .col = info.viewport_col,
+            .row = info.viewport_row,
+            .z = z,
+            .px_w = info.pixel_width,
+            .px_h = info.pixel_height,
+            .src_x = info.source_x,
+            .src_y = info.source_y,
+            .src_w = info.source_width,
+            .src_h = info.source_height,
+        };
+        written += 1;
+    }
+    return written;
+}
+
+/// The stored pixels of one image. `data` is borrowed: valid until the next change to the terminal.
+pub const KittyImage = extern struct {
+    width: u32,
+    height: u32,
+    format: u32, // libghostty's format: 0 RGB, 1 RGBA, 3 gray+alpha, 4 gray (never PNG here)
+    data: [*c]const u8,
+    data_len: usize,
+    generation: u64,
+};
+
+/// Fills `out` with image `image_id`. Returns 0 when the image is not stored.
+pub export fn tc_kitty_image(image_id: u32, out: [*c]KittyImage) c_int {
+    var graphics: c.GhosttyKittyGraphics = null;
+    if (c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, @ptrCast(&graphics)) != c.GHOSTTY_SUCCESS or graphics == null) return 0;
+    const image = c.ghostty_kitty_graphics_image(graphics, image_id);
+    if (image == null) return 0;
+    const keys = [_]c.GhosttyKittyGraphicsImageData{
+        c.GHOSTTY_KITTY_IMAGE_DATA_WIDTH,
+        c.GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,
+        c.GHOSTTY_KITTY_IMAGE_DATA_FORMAT,
+        c.GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR,
+        c.GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN,
+        c.GHOSTTY_KITTY_IMAGE_DATA_GENERATION,
+    };
+    var data: ?*anyopaque = null;
+    var values = [_]?*anyopaque{ &out.*.width, &out.*.height, &out.*.format, @ptrCast(&data), &out.*.data_len, &out.*.generation };
+    _ = c.ghostty_kitty_graphics_image_get_multi(image, keys.len, &keys, &values, null);
+    out.*.data = @ptrCast(data);
+    return 1;
 }

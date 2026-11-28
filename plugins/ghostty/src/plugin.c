@@ -1,14 +1,18 @@
+#define _GNU_SOURCE // dladdr (Dl_info) and realpath are GNU/POSIX names
 // The app's native terminal pane: a GTK widget on the app window's overlay, above the page. It draws the screen
 // that termcore.zig keeps (libghostty-vt on a PTY) and sends keys and wheel input back to it. The keys the app
 // itself uses (F11, Ctrl+Shift+arrows and R) are passed to the page, since the terminal has the focus.
 
 #include <gtk/gtk.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib-unix.h>
 #include <pango/pangocairo.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "vibe_plugin.h"
 #include <math.h>
@@ -43,6 +47,31 @@ void tc_resize(uint16_t cols, uint16_t rows);
 void tc_scroll(int32_t delta);
 int tc_mouse_tracking(void);
 void tc_snapshot(TcFrame *out);
+
+// Kitty graphics (termcore.zig): the placements on screen, and the pixels of one stored image.
+typedef struct {
+  uint32_t image_id;
+  int32_t col, row, z;
+  uint32_t px_w, px_h;
+  uint32_t src_x, src_y, src_w, src_h;
+} KittyPlacement;
+
+typedef struct {
+  uint32_t width, height, format; // format: libghostty's (0 RGB, 1 RGBA, 3 gray+alpha, 4 gray)
+  const uint8_t *data;
+  size_t data_len;
+  uint64_t generation;
+} KittyImage;
+
+void tc_set_cell_px(uint32_t w, uint32_t h);
+void tc_set_herdr_config(const char *path);
+uint64_t tc_kitty_generation(void);
+uint32_t tc_kitty_placements(KittyPlacement *out, uint32_t cap, uint32_t *all);
+int tc_kitty_image(uint32_t id, KittyImage *out);
+
+// PNG decoding for kitty graphics: gdk-pixbuf here, RGBA8 out (malloc'd).
+uint8_t *vibe_png_decode(const uint8_t *data, size_t len, uint32_t *width, uint32_t *height);
+void vibe_png_free(void *pixels);
 
 int vibe_plugin_init(const vibe_host *h) {
   if (!h || h->abi != VIBE_NATIVE_ABI) return -1;
@@ -278,6 +307,192 @@ static void dump_frame(const TcFrame *f, int width, int height) {
   fclose(out);
 }
 
+/* ---- kitty graphics: images drawn over the cells ----
+ * The terminal keeps the images and where they are placed (termcore.zig). Each image is turned into a cairo
+ * surface once, and kept while the terminal still shows it (the cache is keyed by the image id and its generation,
+ * so a retransmitted image is converted again, and nothing is converted per frame). */
+
+// PNG pixels for libghostty (termcore.zig's decodePng): RGBA8, rows packed, malloc'd. NULL when it is not a PNG.
+#define VIBE_MAX_IMAGE_PIXELS (16u * 1024u * 1024u) // a small PNG can expand a lot: refuse huge ones
+
+uint8_t *vibe_png_decode(const uint8_t *data, size_t len, uint32_t *width, uint32_t *height) {
+  GdkPixbufLoader *loader = gdk_pixbuf_loader_new_with_type("png", NULL);
+  if (!loader) return NULL;
+  uint8_t *out = NULL;
+  if (gdk_pixbuf_loader_write(loader, data, len, NULL) && gdk_pixbuf_loader_close(loader, NULL)) {
+    GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader); // owned by the loader
+    if (pb && gdk_pixbuf_get_bits_per_sample(pb) == 8) {
+      int w = gdk_pixbuf_get_width(pb), h = gdk_pixbuf_get_height(pb), ch = gdk_pixbuf_get_n_channels(pb);
+      int stride = gdk_pixbuf_get_rowstride(pb);
+      const guchar *px = gdk_pixbuf_get_pixels(pb);
+      if (w > 0 && h > 0 && (ch == 3 || ch == 4) && (uint64_t)w * h <= VIBE_MAX_IMAGE_PIXELS) {
+        out = malloc((size_t)w * h * 4);
+        if (out) {
+          for (int y = 0; y < h; y++) {
+            const guchar *src = px + (size_t)y * stride;
+            uint8_t *dst = out + (size_t)y * w * 4;
+            for (int x = 0; x < w; x++, src += ch, dst += 4) {
+              dst[0] = src[0];
+              dst[1] = src[1];
+              dst[2] = src[2];
+              dst[3] = ch == 4 ? src[3] : 255;
+            }
+          }
+          *width = (uint32_t)w;
+          *height = (uint32_t)h;
+        }
+      }
+    }
+  }
+  g_object_unref(loader);
+  return out;
+}
+
+void vibe_png_free(void *pixels) { free(pixels); }
+
+typedef struct {
+  uint32_t id;
+  uint64_t gen;   // the image's generation when the surface was made
+  uint64_t seen;  // the frame that last drew it
+  cairo_surface_t *surf; // NULL when the image could not be converted
+} KittyTex;
+
+static KittyTex *ktex = NULL;
+static uint32_t ktex_n = 0, ktex_cap = 0;
+static KittyPlacement *kplace = NULL; // this frame's visible placements
+static int32_t *kidx = NULL;          // for each, its index in ktex
+static uint32_t kplace_n = 0, kplace_cap = 0;
+static uint64_t kframe = 0;
+static uint64_t klast_gen = 0;   // the storage generation at the last query
+static uint32_t klast_total = 0; // and how many placements it had
+static int kactive = 0;          // this frame queried the terminal (so the cache must be swept)
+
+// An image as a premultiplied ARGB32 surface (cairo's format). NULL when the pixels are not usable.
+static cairo_surface_t *kitty_surface(const KittyImage *img) {
+  int channels = img->format == 0 ? 3 : img->format == 1 ? 4 : img->format == 3 ? 2 : img->format == 4 ? 1 : 0;
+  if (!channels || img->width == 0 || img->height == 0 || !img->data) return NULL;
+  if (img->data_len < (size_t)img->width * img->height * channels) return NULL;
+  cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)img->width, (int)img->height);
+  if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(surf);
+    return NULL;
+  }
+  int stride = cairo_image_surface_get_stride(surf);
+  unsigned char *dst = cairo_image_surface_get_data(surf);
+  for (uint32_t y = 0; y < img->height; y++) {
+    const uint8_t *src = img->data + (size_t)y * img->width * channels;
+    uint32_t *row = (uint32_t *)(dst + (size_t)y * stride);
+    for (uint32_t x = 0; x < img->width; x++, src += channels) {
+      uint32_t r, g, b, a;
+      if (channels >= 3) { r = src[0]; g = src[1]; b = src[2]; }
+      else { r = g = b = src[0]; }
+      a = channels == 4 ? src[3] : channels == 2 ? src[1] : 255;
+      // premultiply, then pack as 0xAARRGGBB (cairo's native order)
+      r = r * a / 255; g = g * a / 255; b = b * a / 255;
+      row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+  }
+  cairo_surface_mark_dirty(surf);
+  return surf;
+}
+
+// The index in ktex of the texture for image `id`, made or refreshed when the image changed. -1 when the image is gone.
+static int32_t kitty_texture(uint32_t id) {
+  KittyImage img;
+  if (!tc_kitty_image(id, &img)) return -1;
+  for (uint32_t i = 0; i < ktex_n; i++) {
+    if (ktex[i].id != id) continue;
+    if (ktex[i].gen != img.generation) {
+      if (ktex[i].surf) cairo_surface_destroy(ktex[i].surf);
+      ktex[i].surf = kitty_surface(&img);
+      ktex[i].gen = img.generation;
+    }
+    ktex[i].seen = kframe;
+    return (int32_t)i;
+  }
+  if (ktex_n == ktex_cap) {
+    uint32_t cap = ktex_cap ? ktex_cap * 2 : 8;
+    KittyTex *grown = realloc(ktex, cap * sizeof *grown);
+    if (!grown) return -1;
+    ktex = grown;
+    ktex_cap = cap;
+  }
+  ktex[ktex_n] = (KittyTex){id, img.generation, kframe, kitty_surface(&img)};
+  return (int32_t)ktex_n++;
+}
+
+// Drops the textures no placement used this frame.
+static void kitty_sweep(void) {
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < ktex_n; i++) {
+    if (ktex[i].seen == kframe) {
+      ktex[kept++] = ktex[i];
+    } else if (ktex[i].surf) {
+      cairo_surface_destroy(ktex[i].surf);
+    }
+  }
+  ktex_n = kept;
+}
+
+// Before the cells are drawn: finds the visible placements and makes their textures. Costs nothing when the
+// terminal has no images and had none at the last query.
+static void kitty_prepare(void) {
+  kplace_n = 0;
+  kactive = 0;
+  uint64_t gen = tc_kitty_generation();
+  if (gen == klast_gen && klast_total == 0) return;
+  kframe++;
+  kactive = 1;
+  uint32_t all = 0;
+  uint32_t n = tc_kitty_placements(kplace, kplace_cap, &all);
+  if (all > kplace_cap) {
+    KittyPlacement *grown = realloc(kplace, (size_t)all * sizeof *grown);
+    int32_t *grown_idx = realloc(kidx, (size_t)all * sizeof *grown_idx);
+    if (!grown || !grown_idx) {
+      kplace = grown ? grown : kplace;
+      kidx = grown_idx ? grown_idx : kidx;
+      kplace_cap = 0;
+      return;
+    }
+    kplace = grown;
+    kidx = grown_idx;
+    kplace_cap = all;
+    n = tc_kitty_placements(kplace, kplace_cap, &all);
+  }
+  klast_gen = gen;
+  klast_total = all;
+  kplace_n = n;
+  for (uint32_t i = 0; i < n; i++) kidx[i] = kitty_texture(kplace[i].image_id);
+}
+
+// Draws the placements of one layer: below the text (negative z), or above it (z >= 0).
+static void kitty_draw(cairo_t *cr, int above) {
+  for (uint32_t i = 0; i < kplace_n; i++) {
+    const KittyPlacement *p = &kplace[i];
+    if ((p->z >= 0) != (above != 0) || kidx[i] < 0) continue;
+    cairo_surface_t *surf = ktex[kidx[i]].surf;
+    if (!surf || p->src_w == 0 || p->src_h == 0 || p->px_w == 0 || p->px_h == 0) continue;
+    // the part of the image shown (source rect) is scaled to the rendered size and placed on its cells
+    double dx = p->col * cell_w, dy = p->row * cell_h;
+    double sx = (double)p->px_w / p->src_w, sy = (double)p->px_h / p->src_h;
+    cairo_save(cr);
+    cairo_rectangle(cr, dx, dy, p->px_w, p->px_h);
+    cairo_clip(cr);
+    cairo_translate(cr, dx - p->src_x * sx, dy - p->src_y * sy);
+    cairo_scale(cr, sx, sy);
+    cairo_set_source_surface(cr, surf, 0, 0);
+    cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD); // the edge pixels stretch, not fade into the background
+    cairo_paint(cr);
+    cairo_restore(cr);
+  }
+}
+
+// After the frame: textures that no placement used are freed.
+static void kitty_finish(void) {
+  if (kactive) kitty_sweep();
+  kactive = 0;
+}
+
 static void draw_cb(GtkDrawingArea *da, cairo_t *cr, int width, int height, gpointer data) {
   (void)da;
   (void)data;
@@ -294,6 +509,8 @@ static void draw_cb(GtkDrawingArea *da, cairo_t *cr, int width, int height, gpoi
 
   set_color(cr, f.bg, 1.0);
   cairo_paint(cr);
+  kitty_prepare();
+  kitty_draw(cr, 0); // images below the text, over the background
 
   PangoLayout *layout = pango_layout_new(text_ctx);
   static char text[6 * 1024];
@@ -371,6 +588,8 @@ static void draw_cb(GtkDrawingArea *da, cairo_t *cr, int width, int height, gpoi
       x = end;
     }
   }
+  kitty_draw(cr, 1); // images above the text
+  kitty_finish();
 
   if (f.cursor_visible) {
     // a solid block in the text color (as Ghostty draws it), with the character under it in the background color
@@ -614,6 +833,27 @@ static void on_motion(GtkEventControllerMotion *m, gdouble x, gdouble y, gpointe
   if (pressed_code >= 0 && tc_mouse_tracking()) send_mouse(pressed_code + 32, 0, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(m)), x, y);
 }
 
+/* ---- the child's herdr config ----
+ * The plugin ships herdr/config.toml next to bin/ (build.sh copies it). The child reads it through
+ * HERDR_CONFIG_PATH, so the panel's herdr is set up the same way wherever the plugin is installed. A missing
+ * file leaves herdr to its own default. */
+static void herdr_config_for_child(void) {
+  Dl_info info;
+  if (!dladdr((void *)vibe_plugin_init, &info) || !info.dli_fname) return;
+  char lib[4096];
+  if (!realpath(info.dli_fname, lib)) return; // bin/libvibe-terminal.so, resolved
+  char *slash = strrchr(lib, '/');
+  if (!slash) return;
+  *slash = 0; // .../bin
+  slash = strrchr(lib, '/');
+  if (!slash) return;
+  *slash = 0; // the plugin folder
+  char cfg[4096];
+  if (strlen(lib) + sizeof "/herdr/config.toml" > sizeof cfg) return;
+  snprintf(cfg, sizeof cfg, "%s/herdr/config.toml", lib);
+  if (access(cfg, R_OK) == 0) tc_set_herdr_config(strdup(cfg));
+}
+
 /* ---- the API the app calls (termpane.zig) ---- */
 
 int vibe_panel_open(char **argv) {
@@ -643,6 +883,8 @@ int vibe_panel_open(char **argv) {
   gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), draw_cb, NULL, NULL);
   make_text_context();
   measure_cells();
+  tc_set_cell_px((uint32_t)cell_w, (uint32_t)cell_h); // kitty graphics sizes its images in cells of this size
+  herdr_config_for_child();
 
   // the input method sees the keys first: what it composes comes back as "commit", the rest as key presses
   im = gtk_im_multicontext_new();

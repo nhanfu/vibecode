@@ -14,7 +14,7 @@ fi
 mkdir -p bin
 zig build-obj -OReleaseFast -fPIC src/termcore.zig -lc -I"$GHOSTTY/include" -femit-bin=bin/termcore.o
 gcc -shared -fPIC -O2 -Wall -I src src/plugin.c bin/termcore.o "$GHOSTTY/zig-out/lib/libghostty-vt.a" \
-  $(pkg-config --cflags --libs gtk4 pangocairo) -lutil -o bin/libvibe-terminal.so
+  $(pkg-config --cflags --libs gtk4 pangocairo gdk-pixbuf-2.0) -lutil -o bin/libvibe-terminal.so
 rm -f bin/termcore.o
 echo "built bin/libvibe-terminal.so"
 
@@ -24,6 +24,7 @@ PKG=dist/ghostty
 rm -rf dist && mkdir -p "$PKG/bin"
 cp plugin.json "$PKG/"
 cp bin/libvibe-terminal.so "$PKG/bin/"
+mkdir -p "$PKG/herdr" && cp herdr/config.toml "$PKG/herdr/"
 cp src/vibe_plugin.h "$PKG/"
 cp "$GHOSTTY/LICENSE" "$PKG/LICENSE-libghostty"
 ARCHIVE="dist/ghostty-$VERSION-linux-x64.tar.gz"

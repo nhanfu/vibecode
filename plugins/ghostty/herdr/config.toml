@@ -1,0 +1,59 @@
+onboarding = false
+
+[keys]
+focus_pane_left = "alt+left"
+focus_pane_right = "alt+right"
+focus_pane_up = "alt+up"
+focus_pane_down = "alt+down"
+close_pane = "ctrl+w"
+close_tab = "ctrl+shift+w"
+split_vertical = "shift+alt+d"
+split_horizontal = "shift+alt+h"
+zoom = "alt+enter"
+switch_tab = "ctrl+1..9"
+switch_workspace = "ctrl+shift+1..9"
+
+[[keys.command]]
+key = "shift+alt+p"
+type = "popup"
+command = "/home/nhanjs/.local/bin/preview-nano-html"
+width = "90%"
+height = "90%"
+
+[[keys.command]]
+key = "shift+alt+g"
+type = "popup"
+command = "lazygit"
+width = "100%"
+height = "100%"
+
+[[keys.command]]
+key = "shift+alt+l"
+type = "popup"
+command = "/home/nhanjs/.local/bin/lf"
+width = "100%"
+height = "100%"
+
+[[keys.command]]
+key = "shift+alt+e"
+type = "popup"
+command = "fresh"
+width = "100%"
+height = "100%"
+
+[ui]
+hide_tab_bar_when_single_tab = true
+pane_borders = "auto"
+pane_outer_borders = true
+pane_gaps = false
+mouse_capture = true
+right_click_passthrough_modifier = "alt"
+sidebar_start_collapsed = true
+sidebar_collapsed_mode = "hidden"
+
+[theme.custom]
+accent = "#bac2de"
+pane_border = "#9399b2"
+
+[experimental]
+kitty_graphics = true
