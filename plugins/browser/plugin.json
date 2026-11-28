@@ -1,0 +1,12 @@
+{
+  "id": "browser",
+  "name": "Browser",
+  "version": "0.1.0",
+  "description": "A web page in a panel, drawn by the system's WebKitGTK engine: address bar, back, forward, reload",
+  "license": "MIT",
+  "homepage": "https://webkitgtk.org",
+  "panel": { "title": "Browser", "icon": "globe" },
+  "native": { "library": "bin/libvibe-browser.so", "command": [] },
+  "minAppVersion": "0.2.0",
+  "platforms": ["linux"]
+}

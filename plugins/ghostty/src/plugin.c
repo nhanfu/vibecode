@@ -154,30 +154,128 @@ static void on_focus_leave(GtkEventControllerFocus *f, gpointer data) {
 // Box-drawing lines (U+2500..U+253C, light weight) are drawn as geometry, not from the font, as Ghostty does:
 // each line runs from the cell's middle to its edges, so neighbouring cells join into one unbroken line.
 // Returns 0 for any other character.
+// Arms of a double-line character (U+2550..U+256C), as {left, right, up, down}; 0 none, 1 light, 2 double.
+static const uint8_t double_arms[29][4] = {
+  {2, 2, 0, 0}, {0, 0, 2, 2}, {0, 2, 0, 1}, {0, 1, 0, 2}, {0, 2, 0, 2}, // ═ ║ ╒ ╓ ╔
+  {2, 0, 0, 1}, {1, 0, 0, 2}, {2, 0, 0, 2}, {0, 2, 1, 0}, {0, 1, 2, 0}, // ╕ ╖ ╗ ╘ ╙
+  {0, 2, 2, 0}, {2, 0, 1, 0}, {1, 0, 2, 0}, {2, 0, 2, 0},               // ╚ ╛ ╜ ╝
+  {0, 2, 1, 1}, {0, 1, 2, 2}, {0, 2, 2, 2}, {2, 0, 1, 1}, {1, 0, 2, 2}, // ╞ ╟ ╠ ╡ ╢
+  {2, 0, 2, 2}, {2, 2, 0, 1}, {1, 1, 0, 2}, {2, 2, 0, 2}, {2, 2, 1, 0}, // ╣ ╤ ╥ ╦ ╧
+  {1, 1, 2, 0}, {2, 2, 2, 0}, {2, 2, 1, 1}, {1, 1, 2, 2}, {2, 2, 2, 2}, // ╨ ╩ ╪ ╫ ╬
+};
+
+// The characters draw_box draws: light lines (U+2500..U+253C but not the heavy U+2503), double lines,
+// rounded corners and the half lines.
+static int box_geometry(uint32_t cp) {
+  if (cp >= 0x2500 && cp <= 0x253C) return cp != 0x2503;
+  return (cp >= 0x2550 && cp <= 0x2570) || (cp >= 0x2574 && cp <= 0x2577);
+}
+
+// Draws a box-drawing character as geometry. Arms run from the cell's edge to its middle, so neighbouring cells join.
+// Returns 0 for characters it does not draw.
 static int draw_box(cairo_t *cr, uint32_t cp, double x, double y, double w, double h) {
-  int left = 0, right = 0, up = 0, down = 0;
-  switch (cp) {
-    case 0x2500: left = right = 1; break;               // ─
-    case 0x2502: up = down = 1; break;                  // │
-    case 0x250C: right = down = 1; break;               // ┌
-    case 0x2510: left = down = 1; break;                // ┐
-    case 0x2514: right = up = 1; break;                 // └
-    case 0x2518: left = up = 1; break;                  // ┘
-    case 0x251C: up = down = right = 1; break;          // ├
-    case 0x2524: up = down = left = 1; break;           // ┤
-    case 0x252C: left = right = down = 1; break;        // ┬
-    case 0x2534: left = right = up = 1; break;          // ┴
-    case 0x253C: left = right = up = down = 1; break;   // ┼
-    default: return 0;
+  int L = 0, R = 0, U = 0, D = 0;
+  int arc = 0; // 1 ╭ (right, down), 2 ╮ (left, down), 3 ╰ (right, up), 4 ╯ (left, up)
+  if (cp >= 0x2550 && cp <= 0x256C) {
+    const uint8_t *a = double_arms[cp - 0x2550];
+    L = a[0]; R = a[1]; U = a[2]; D = a[3];
+  } else if (cp >= 0x256D && cp <= 0x2570) {
+    arc = (int)(cp - 0x256C);
+  } else {
+    switch (cp) {
+      case 0x2500: L = R = 1; break;               // ─
+      case 0x2502: U = D = 1; break;               // │
+      case 0x250C: R = D = 1; break;               // ┌
+      case 0x2510: L = D = 1; break;               // ┐
+      case 0x2514: R = U = 1; break;               // └
+      case 0x2518: L = U = 1; break;               // ┘
+      case 0x251C: U = D = R = 1; break;           // ├
+      case 0x2524: U = D = L = 1; break;           // ┤
+      case 0x252C: L = R = D = 1; break;           // ┬
+      case 0x2534: L = R = U = 1; break;           // ┴
+      case 0x253C: L = R = U = D = 1; break;       // ┼
+      case 0x2574: L = 1; break;                   // ╴
+      case 0x2575: U = 1; break;                   // ╵
+      case 0x2576: R = 1; break;                   // ╶
+      case 0x2577: D = 1; break;                   // ╷
+      default: return 0;
+    }
   }
+
   double mx = floor(x + w / 2) + 0.5, my = floor(y + h / 2) + 0.5;
+  const double g = 2.0; // distance of each line of a double pair from the middle
   cairo_set_line_width(cr, 1.0);
-  if (left) { cairo_move_to(cr, x, my); cairo_line_to(cr, mx, my); }
-  if (right) { cairo_move_to(cr, mx, my); cairo_line_to(cr, x + w, my); }
-  if (up) { cairo_move_to(cr, mx, y); cairo_line_to(cr, mx, my); }
-  if (down) { cairo_move_to(cr, mx, my); cairo_line_to(cr, mx, y + h); }
+
+  if (arc) {
+    // rounded corner: a curve from the middle of one edge to the middle of the next, bending through the corner
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0; // the two ends: the middles of the two edges the corner joins
+    if (arc == 1) { x0 = mx; y0 = y + h; x1 = x + w; y1 = my; }
+    if (arc == 2) { x0 = x; y0 = my; x1 = mx; y1 = y + h; }
+    if (arc == 3) { x0 = mx; y0 = y; x1 = x + w; y1 = my; }
+    if (arc == 4) { x0 = x; y0 = my; x1 = mx; y1 = y; }
+    cairo_move_to(cr, x0, y0);
+    cairo_curve_to(cr, mx, my, mx, my, x1, y1);
+    cairo_stroke(cr);
+    return 1;
+  }
+
+  // Horizontal arms: a double pair if either side is double, else one light line.
+  if (L || R) {
+    if (L == 2 || R == 2) {
+      double x0 = L ? x : mx - g, x1 = R ? x + w : mx + g;
+      cairo_move_to(cr, x0, my - g); cairo_line_to(cr, x1, my - g);
+      cairo_move_to(cr, x0, my + g); cairo_line_to(cr, x1, my + g);
+    } else {
+      double x0 = L ? x : mx, x1 = R ? x + w : mx;
+      cairo_move_to(cr, x0, my); cairo_line_to(cr, x1, my);
+    }
+  }
+  // Vertical arms, the same way.
+  if (U || D) {
+    if (U == 2 || D == 2) {
+      double y0 = U ? y : my - g, y1 = D ? y + h : my + g;
+      cairo_move_to(cr, mx - g, y0); cairo_line_to(cr, mx - g, y1);
+      cairo_move_to(cr, mx + g, y0); cairo_line_to(cr, mx + g, y1);
+    } else {
+      double y0 = U ? y : my, y1 = D ? y + h : my;
+      cairo_move_to(cr, mx, y0); cairo_line_to(cr, mx, y1);
+    }
+  }
   cairo_stroke(cr);
   return 1;
+}
+
+// Debug: with VIBE_TERM_DUMP=<file> set, each frame's cells are written to that file (codepoint, width and
+// style per cell), so a frame can be compared with what another terminal shows. Off by default.
+static const char *dump_path(void) {
+  static int checked = 0;
+  static const char *path = NULL;
+  if (!checked) {
+    checked = 1;
+    const char *env = getenv("VIBE_TERM_DUMP");
+    if (env && *env) path = env;
+  }
+  return path;
+}
+
+static void dump_frame(const TcFrame *f, int width, int height) {
+  const char *path = dump_path();
+  if (!path) return;
+  FILE *out = fopen(path, "w");
+  if (!out) return;
+  fprintf(out, "widget %dx%d cell %.2fx%.2f grid %dx%d\n", width, height, cell_w, cell_h, f->cols, f->rows);
+  for (int y = 0; y < f->rows; y++) {
+    fprintf(out, "row %d:", y);
+    for (int x = 0; x < f->cols; x++) {
+      const TcCell *c = &f->cells[(size_t)y * f->cols + x];
+      if (c->wide == 2) continue;
+      fprintf(out, " %d=%04X", x, c->cp);
+      if (c->wide == 1) fputc('w', out);
+      if (c->flags) fprintf(out, "/f%u", c->flags);
+    }
+    fputc('\n', out);
+  }
+  fclose(out);
 }
 
 static void draw_cb(GtkDrawingArea *da, cairo_t *cr, int width, int height, gpointer data) {
@@ -192,6 +290,7 @@ static void draw_cb(GtkDrawingArea *da, cairo_t *cr, int width, int height, gpoi
 
   TcFrame f;
   tc_snapshot(&f);
+  dump_frame(&f, width, height);
 
   set_color(cr, f.bg, 1.0);
   cairo_paint(cr);
@@ -213,7 +312,7 @@ static void draw_cb(GtkDrawingArea *da, cairo_t *cr, int width, int height, gpoi
       cell_colors(first, fg, bg);
       // a run: same colors and attributes, narrow cells only; a wide cell is a run of its own
       int end = x + 1;
-      int is_box = first->wide == 0 && first->cp >= 0x2500 && first->cp <= 0x253C && first->cp != 0x2503;
+      int is_box = first->wide == 0 && box_geometry(first->cp);
       if (is_box) {
         // a line character is a run of its own
       } else if (first->wide == 0) {
@@ -371,17 +470,15 @@ static gboolean on_key(GtkEventControllerKey *k, guint keyval, guint keycode, Gd
     pass_to_app(keyval, state);
     return TRUE;
   }
-  // word moves: Ctrl+arrows as xterm sends them, Alt+arrows as ESC b / ESC f (what readline and zsh read for a word)
-  if ((keyval == GDK_KEY_Left || keyval == GDK_KEY_Right) && (state & (GDK_CONTROL_MASK | GDK_ALT_MASK)) && !(state & GDK_SHIFT_MASK)) {
-    const int left = keyval == GDK_KEY_Left;
-    if (state & GDK_CONTROL_MASK) {
-      char seq[16];
-      snprintf(seq, sizeof seq, "\x1b[1;5%s", left ? "D" : "C");
-      send(seq, strlen(seq));
-    } else {
-      const char *word = left ? "\x1b" "b" : "\x1b" "f"; // ESC b / ESC f
-      send(word, 2);
-    }
+  // Arrows with Alt or Ctrl, as xterm sends them: ESC [1;<m>X with m = 1 + shift + 2*alt + 4*ctrl.
+  // Readline binds these to word moves (Alt/Ctrl+arrow), and Herdr reads Alt+Shift+arrow from them.
+  if ((keyval == GDK_KEY_Left || keyval == GDK_KEY_Right || keyval == GDK_KEY_Up || keyval == GDK_KEY_Down) &&
+      (state & (GDK_CONTROL_MASK | GDK_ALT_MASK))) {
+    const int mods = ((state & GDK_SHIFT_MASK) ? 1 : 0) | ((state & GDK_ALT_MASK) ? 2 : 0) | ((state & GDK_CONTROL_MASK) ? 4 : 0);
+    const char final = keyval == GDK_KEY_Left ? 'D' : keyval == GDK_KEY_Right ? 'C' : keyval == GDK_KEY_Up ? 'A' : 'B';
+    char seq[16];
+    snprintf(seq, sizeof seq, "\x1b[1;%d%c", mods + 1, final);
+    send(seq, strlen(seq));
     return TRUE;
   }
   const char *seq = NULL;
