@@ -65,6 +65,8 @@ const LaunchSpec = struct {
 const NativeSpec = struct {
     library: []const u8,
     command: []const []const u8 = &.{},
+    /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir). Older plugins keep working.
+    abi: u32 = 1,
 };
 
 const McpSpec = struct {
@@ -132,6 +134,20 @@ pub fn nativeLibrary(a: Allocator, id: []const u8) !?[]const u8 {
     return try std.fs.path.join(a, &.{ p.dir, native.library });
 }
 
+/// The native ABI version the plugin declares in plugin.json (null when it is not native).
+pub fn nativeAbi(a: Allocator, id: []const u8) !?u32 {
+    const p = (try find(a, id)) orelse return null;
+    const native = p.manifest.native orelse return null;
+    return native.abi;
+}
+
+/// The plugin's private data folder (`<userData>/plugin-data/<id>`), created if it is missing.
+pub fn pluginDataDir(a: Allocator, id: []const u8) ![]const u8 {
+    const dir = try std.fmt.allocPrint(a, "{s}/plugin-data/{s}", .{ try userDataDir(a), id });
+    try std.Io.Dir.cwd().createDirPath(cmd.io, dir);
+    return dir;
+}
+
 fn dirExists(path: []const u8) bool {
     const stat = std.Io.Dir.cwd().statFile(cmd.io, path, .{}) catch return false;
     return stat.kind == .directory;
@@ -152,6 +168,7 @@ fn problem(a: Allocator, p: Plugin) !?[]const u8 {
         if (try findOnPath(a, launch.command[0]) == null) return try std.fmt.allocPrint(a, "{s} is not installed", .{launch.command[0]});
     }
     if (m.native) |native| {
+        if (native.abi < 1 or native.abi > 2) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1 or 2)", .{native.abi});
         if (native.library.len == 0) return "its native library is not named";
         if (!fileExists(try std.fs.path.join(a, &.{ p.dir, native.library }))) return "its native library is missing (not built)";
     }

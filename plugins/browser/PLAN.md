@@ -1,89 +1,161 @@
-# Browser plugin: development plan
+# Browser plugin: development plan and status
 
-Goal: basic browser features close to Brave's, built on the system WebKitGTK engine (webkitgtk-6.0) as a
-native plugin, the same way the Ghostty terminal plugin is built. Brave Core and CEF/Chromium are out of
-scope: Brave Core cannot be embedded, and CEF adds more than 1 GB to the build.
+Goal: basic browser features close to Brave's, built on the system WebKitGTK engine (webkitgtk-6.0) as a native
+plugin (ABI 2), the same way the Ghostty terminal plugin is built.
 
-Out of scope: Brave Rewards, Wallet, Sync, Leo AI, Tor windows, Chrome Web Store extensions.
+Out of scope (Brave features that need Brave Core, or are services): Brave Rewards, Wallet, Sync, Leo AI, Tor
+windows, Chrome Web Store extensions. Brave Core cannot be embedded; CEF/Chromium adds over 1 GB to the build.
 
-## Current state
+## Status
 
-- `src/plugin.c`: one page in a panel, with an address bar and back, forward and reload buttons.
-- ABI v1 (`src/vibe_plugin.h`): only `app_overlay` and `app_eval`.
-- Compiles and loads under Xvfb. Not yet checked inside the running app.
+| Phase | Status | Notes |
+|---|---|---|
+| 0. ABI v2 (data_dir, per-plugin host table) | done | ghostty stays on ABI 1 |
+| 1. Tabs and navigation | done | tab strip, Ctrl+T/W/Shift+T, Ctrl+Tab, favicon not shown (title and URL shown) |
+| 2. Address bar and page tools | done | URL or search, history suggestions while typing, zoom, find, Esc stops loading |
+| 3. Storage | done | history and bookmarks in `plugin-data/browser`, history/bookmarks/settings pages, clear history |
+| 4. Ad and tracker blocking | done (element hiding costs about 35 ms per page, see performance notes) | 5 WebKit content-rule lists (about 190,000 rules) from EasyPrivacy, EasyList, uBO; element hiding (13k generic rules, 8k domains); per-site switch; Global Privacy Control; third-party cookies refused |
+| 5. Private tabs | done | ephemeral network session; no history; data cleared when the last private tab closes |
+| 6. Downloads | done | `~/Downloads` (setting `downloads-dir`), unique names, progress rows |
+| 7. Permissions and security | done | prompts for camera, microphone, location, clipboard, pointer lock; TLS warning page with "Continue anyway"; `file:` links from web pages blocked; per-site JavaScript switch |
+| 8. Settings and polish | done | search engine (Google, DuckDuckGo, Bing), block switch, settings page, build version 0.2.0 |
 
-## Phase 0: ABI v2 (foundation)
+Verified in the running app (through `browser-ctl`):
+- navigation, tabs, `target=_blank` and `window.open` open in a new tab (no crash: WebKit's own new-window path asserts without the opener's window features, so the plugin cancels it and opens a tab);
+- ad and tracker scripts do not load (googletag and ga undefined, no resource requests); `site ads off` lets them load again;
+- `site js off` stops page scripts; `site js on` runs them;
+- a web page cannot run internal actions; `vibe:action` from a web page is ignored;
+- private tab writes no history; the TLS warning page and "Continue anyway" load the site;
+- downloads save to `~/Downloads`;
+- search from the start page uses the chosen engine; bookmarks, bookmark page, history page, clear history, settings toggles work.
 
-ABI v1 has no data folder and no shortcuts, so a browser cannot save anything or react to keys. Add to `vibe_host`:
+Verified under Xvfb with real key presses (XTEST) and screenshots:
+- Ctrl+T, Ctrl+W, Ctrl+=, Ctrl+0, Ctrl+D, Ctrl+H, Alt+Left, Ctrl+F, Escape, Ctrl+Shift+N (`[private]` label);
+- the find bar shows the match count and highlights matches;
+- the permission prompt for location shows "wants to know your location" with Deny and Allow;
+- the suggestion list appears only while typing.
 
-- `data_dir`: the plugin's own data folder, `<userData>/plugin-data/browser`.
-- `register_shortcut`: registers keys such as Ctrl+T, Ctrl+L and Ctrl+F, and routes them to the plugin.
-- Bump `VIBE_NATIVE_ABI` to 2. Keep v1 plugins working (ghostty must still start).
+Not verified:
+- the shield popover (site switches) is built but was not opened by a click; the same switches work through `browser-ctl site`;
+- Ctrl+Shift+T reopens a closed page tab (only page tabs are remembered, not the start page);
+- dark mode follows the system theme, not the app's theme setting.
 
-Change in the app: `native/src/commands/native_plugins.zig`, and the header copy in each plugin.
+Known gaps against Brave:
+- no count of blocked requests (WebKit does not report blocked rules);
+- fingerprinting protection is partial: only Global Privacy Control is set; canvas/font/audio noise is not added;
+- notification permission cannot be prompted: WebKitGTK 6.0 denies notifications before the permission signal, so the page is always told "denied";
+- no scriptlets and no `:has-text`/`:upward` cosmetic rules (not CSS); exception rules (`#@#`) are skipped;
+- no Chrome extensions, no sync, no wallet, no rewards.
 
-Check: ghostty still starts; the browser receives a `data_dir` that exists and is writable.
+## Filter lists
 
-## Phase 1: Tabs and navigation
+`filters/` holds the converted lists (`tools/convert-filters.py`) and `lists.txt` naming the parts. WebKit compiles
+each part once (about 2 seconds per 50,000 rules) and caches it in the plugin's data folder (about 60 MB in total).
+Later starts load the cache in about 1 ms. Sources and licenses: `filters/README.md`.
 
-- Tab strip in GTK. One `WebKitWebView` per tab.
-- Ctrl+T new tab, Ctrl+W close, Ctrl+Shift+T reopen the last closed tab.
-- Tab title, favicon (WebKit favicon signal), loading progress bar.
-- Back, forward and reload per tab. Ctrl+L focuses the address bar.
+## Control CLI
 
-Check: under Xvfb, open 5 tabs, close and reopen some, and confirm no leaks.
+`bin/browser-ctl` drives the running panel over `<data_dir>/control.sock` (mode 0600). The skill for Claude is
+`.claude/skills/browser-ctl/SKILL.md`. Commands: `state navigate back forward reload stop wait text eval screenshot
+tabs newtab privatetab select closetab zoom find bookmark history site`.
 
-## Phase 2: Address bar and page tools
+## Decisions made while building
 
-- Tell a URL from a search. Search uses the default engine from settings.
-- Suggestions from history while typing.
-- Try HTTPS first when the user types a plain host.
-- Zoom (Ctrl +/-) with `webkit_web_view_set_zoom_level`.
-- Find in page (Ctrl+F) with `WebKitFindController`. Esc stops loading.
+1. The control socket and the internal pages are plain GTK/WebKit code; no bridge into the app page.
+2. Internal actions (clear history, engine, block switch, bookmark removal, TLS allow) are navigations to
+   `vibe:action?...` caught by the navigation policy, and only run from an internal page.
+3. Filter lists are split into parts of at most 50,000 rules; WebKit accepts one list per compile.
+4. Key shortcuts are a capture-phase key controller on the panel, not the app's shortcut table (vendored code is not changed).
 
-## Phase 3: Storage
+## Performance notes
 
-- History, bookmarks and settings in `data_dir`. SQLite or JSON; check that `libsqlite3-dev` is installed.
-- History page and bookmarks page.
-- Clear browsing data through `WebKitWebsiteDataManager`.
+- Startup: cached filter lists load in about 1 ms. First run compiles them in the background; blocking applies as soon as each part is ready.
+- Suggestions use keys casefolded once when an entry is stored, so typing does not re-fold the whole history.
+- History is appended to a file on each finished page, not rewritten.
+- Per-site switches reload only the current page.
+- Element hiding costs about 35 ms per page on a trivial test page (DOMContentLoaded about 25 ms with ads off, about 65 ms with ads on). Measured: the cost is the generic stylesheet (13,388 single-selector rules, 519 KB); with that file emptied, on and off were the same. The per-domain table is now looked up in C, and only the page's own domain rules are injected (a few hundred bytes for most sites), so it adds nothing measurable.
+  Next steps if this matters: (1) a setting to turn element hiding off globally; (2) fewer generic rules (drop selectors that match nothing on common sites); (3) validate selectors at build time and merge them into a few rules, which needs a CSS parser check because one invalid selector drops its whole rule.
 
-## Phase 4: Content blocking and privacy (the Shields part)
+## Testing
 
-- Block ads and trackers with `WebKitUserContentFilterStore`. EasyList and EasyPrivacy rules must be converted to WebKit's JSON rule format.
-- Counter of blocked requests in the address bar. A per-site switch to turn blocking off.
-- Block third-party cookies through the `WebKitWebContext` cookie policy.
-- Send Global Privacy Control. Turn off unneeded data sending.
-- Fingerprinting protection is partial: a script injected into pages. Tell the user it is not as complete as Brave's.
+- `browser-ctl` against the running app (see the skill).
+- Xvfb harness with the GTK window, XTEST key presses (`tools/` is not part of the plugin; the test helpers were kept in the job folder).
+- Local test server: an HTTP page with tracker scripts and a download; an HTTPS server with a self-signed certificate.
 
-## Phase 5: Private window
+## Look (Chrome-style)
 
-- `webkit_network_session_new_ephemeral` for a session with no cookies, cache or history.
-- Tabs in a private window use that session. Nothing is written to history or bookmarks.
+- Tab strip: rounded tabs on a grey strip; the active tab takes the toolbar colour; favicon, title, close button; "+" button.
+- Toolbar: round icon buttons (back, forward, reload); one rounded address bar with the site button (opens the site switches) and the bookmark star; a three-dot menu (new tab, private tab, reopen closed tab, find, history, bookmarks, settings) with shortcut labels.
+- Thin blue load bar under the toolbar; the find bar floats over the page's top right; the status bubble over its bottom left; download chips at the bottom.
+- Light and dark palettes (`LIGHT_COLORS`, `DARK_COLORS`), chosen from the system colour scheme. Rules are scoped to `.vb-browser`, so the app's own widgets are not affected.
+- Internal pages share the palette: the new tab page has a search pill and bookmark tiles; history, bookmarks and settings are lists with pills.
+- Testing: `VIBE_BROWSER_THEME=light|dark` forces a palette. Screenshots were checked under Xvfb in both palettes.
+- Not checked by screenshot: the three-dot menu popover itself (no control command opens it); the site popover; the suggestion list. Their CSS uses the same tokens.
 
-## Phase 6: Downloads
+## Build
 
-- Handle `download-started`. Show progress. Open the folder when done.
-- Choose the save folder in settings.
+- `./build.sh` downloads the CEF 144 runtime once (about 450 MB, sha256-checked, resumable) into `$XDG_CACHE_HOME/vibe-browser-cef/<version>` (default `~/.cache/...`), then builds `bin/libvibe-browser.so` and `bin/vibe-browser-helper` and links the runtime into `bin/`.
+- `VIBE_CEF_DIR=/path/to/extracted` uses an existing runtime (must contain `Release/libcef.so`); `VIBE_CEF_CACHE=/dir` changes the cache base.
+- The engine finds the runtime from the library's own folder (`bin/`, RPATH `$ORIGIN`); `bin/` holds the links to `libcef.so`, the `.pak` files, `icudtl.dat` and `locales/`. The helper is a real file, not a link.
 
-## Phase 7: Permissions and security
+## Engine port (src/engine.h)
 
-- Handle `permission-request`. Deny camera, microphone and location by default, and ask the user in a prompt.
-- Error page for TLS problems. Lock icon for secure connections.
-- Block web pages from opening `file://` and other dangerous schemes (`decide-policy`).
-- Turn JavaScript off per site.
+`src/plugin.c` no longer uses WebKit or JavaScriptCore. Every page call goes through `src/engine.h`; the tab
+strip, toolbar, menus, look, control socket and internal pages are unchanged. `src/engine_stub.c` is the placeholder
+engine for builds without `src/engine_cef*.cc`: its views are empty, `engine_init` succeeds, and eval and
+screenshot fail at once. Ad blocking is `blocker_load(<plugin>/filters)` plus `engine_set_block_filter`; the per-site
+ads switch is checked by the filter only after a rule matches. Element hiding and JavaScript switches are applied
+per site by `tab_apply_site` before each navigation, and only sent to the engine when they change.
 
-## Phase 8: Settings and polish
+WebKit to engine mapping: load, back, forward, reload, stop, state and title are the `engine_view_*` calls and the
+`load_changed`, `address_changed` and `title_changed` events; `decide-policy` is `engine_set_nav_filter`; internal
+pages are `engine_set_page_provider`; find is `engine_view_find` and `find_result`; zoom is `engine_view_zoom` and
+`engine_view_set_zoom`; permissions are `permission_request` with `engine_permission_answer`; the TLS page uses
+`tls_error` and `engine_allow_certificate`; downloads are the `download_*` events with `engine_set_download_dir`;
+favicons and link hover are the `favicon` and `link_hover` events; `target=_blank` and `window.open` are
+`new_view_request`; private tabs are `engine_view_new(..., priv)`; eval and screenshot are `engine_view_eval` and
+`engine_view_screenshot` (the control reply waits for the callback).
 
-- Settings page. Dark mode that follows the app's theme.
-- Build through `build.sh`. Bump `version` in `plugin.json`.
+Not provided by the engine contract yet (left out, or handled as noted):
+- Global Privacy Control: dropped (WebKit injected a script; engine.h has no hook for it).
+- Third-party cookie refusal: dropped; the engine owns cookies and there is no policy call.
+- Cancelling a download when its row is closed: the row goes, the download continues.
+- Unique file names in the download folder: the engine decides the name; the plugin no longer renames.
+- Download failure text: `download_done` carries no error message.
+- Dismissing a permission dialog when the page withdraws the request (`permission_cancelled` is not used).
+- Find shows the match count only; the engine's active index is not shown.
+- Engine start failure: `vibe_panel_open` returns -1 and the panel is not created.
+- Assumptions to confirm with the engine: setters copy their strings; `vibe:` queries arrive percent-encoded; the
+  navigation filter may call `engine_view_load` (internal actions, search, TLS "Continue") for a navigation it is
+  cancelling; `engine_view_uri` may return NULL.
 
-## Cross-cutting
+## Engine: Chromium through CEF (switched)
 
-- **Performance:** measure cold start, memory per tab, and content-blocker load time. Before and after each change, review the hot paths.
-- **Testing:** the Xvfb harness, plus a local test page server for navigation, downloads and permissions.
-- **Packaging:** `build.sh` builds `bin/libvibe-browser.so`. Keep `plugin.json` platforms at linux until a Windows or macOS port exists.
+The panel now renders with Chromium (CEF 144), off-screen, into a GTK4 drawing area. The WebKit engine is gone from
+the plugin. Contract: `src/engine.h`; implementation `src/engine_cef.cc`; helper `src/engine_helper.cc`; blocker
+`src/blocker.c` (reads the same filters/ lists); UI `src/plugin.c` (Chrome-style look unchanged).
 
-## Open questions
+Verified in the integrated plugin (real app on Wayland, and Xvfb with the same code):
+- navigation, title, address, `browser-ctl` state/text/eval/screenshot; eval 1+41 = 42
+- ad blocking: with blocking on, `googletag` is undefined; with the site's ads turned off it loads
+- `file:` navigation from a web page is cancelled; zoom in/out/reset
+- per-site JavaScript off (CSP) and back on
+- a real pointer click on a download link saves the file and shows the download bubble
+- TLS warning page and "Continue anyway" load the site
+- internal pages (history, settings, new tab, TLS) in normal and private tabs
+- new tabs load their URL (URLs queued before the browser exists are loaded when it is created)
 
-1. Which default search engine: DuckDuckGo, Google, or another?
-2. Which filter lists: EasyList and EasyPrivacy, uBlock Origin lists, or a custom selection?
+Changed on purpose:
+- The sandbox is off for now (`no_sandbox` in `engine_cef.cc`, one place). Fix before release.
+- Global Privacy Control and third-party cookie refusal are not provided (WebKit-only settings).
+- Notifications permission is answered by the engine, not verified.
+- Build downloads the 450 MB runtime into ~/.cache/vibe-browser-cef on first run (`build.sh`).
+
+Not verified yet: mouse wheel scrolling, element hiding (cosmetic CSS) on the CEF engine, favicon in the tab on
+the real app, popups such as select menus (not painted), find-clear callbacks.
+
+Known issues:
+- A utility child reports "stack smashing detected" during a download; the download completes.
+- A GTK critical about widget unparenting appears at exit; origin not isolated.
+- Converter bug (tools/convert-filters.py): path rules with options keep the options as text and never match
+  (about 1,700 rules). Needs the original source lists to regenerate.

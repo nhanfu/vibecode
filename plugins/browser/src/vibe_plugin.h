@@ -1,17 +1,23 @@
 /*
- * Native plugin ABI, version 1. The app loads a plugin's library (plugin.json: "native"), looks up the three
+ * Native plugin ABI, version 2. The app loads a plugin's library (plugin.json: "native"), looks up the three
  * functions below, and passes the host's table to vibe_plugin_init. The plugin runs in the app's process, so
  * it uses only what the table gives it.
+ *
+ * Version 1 (plugins/ghostty/src/vibe_plugin.h) has the first three fields of vibe_host and nothing more. A
+ * plugin declares its version in plugin.json ("native": { "abi": 2 }); the app gives it the table for that
+ * version. Version 2 appends data_dir, so a version 1 plugin never reads past app_eval.
  */
 #ifndef VIBE_PLUGIN_H
 #define VIBE_PLUGIN_H
 
-#define VIBE_NATIVE_ABI 1
+#define VIBE_NATIVE_ABI 2
 
 typedef struct vibe_host {
-  int abi;                                 /* VIBE_NATIVE_ABI */
+  int abi;                                 /* the version this table was made for */
   void *(*app_overlay)(void);              /* the app window's GtkOverlay (a GtkWidget *) */
   void (*app_eval)(const char *script);    /* runs a script in the app window's page */
+  /* ABI 2: this plugin's private data folder (<userData>/plugin-data/<id>), NUL-terminated, already created. */
+  const char *data_dir;
 } vibe_host;
 
 /* Called once, before anything else. Returns 0 on success. */

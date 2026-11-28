@@ -1,12 +1,21 @@
 {
   "id": "browser",
   "name": "Browser",
-  "version": "0.1.0",
-  "description": "A web page in a panel, drawn by the system's WebKitGTK engine: address bar, back, forward, reload",
+  "version": "0.2.0",
+  "description": "Web browser in a panel, drawn by Chromium (CEF) off-screen into the app: tabs, history, bookmarks, ad and tracker blocking, private tabs, downloads",
   "license": "MIT",
-  "homepage": "https://webkitgtk.org",
-  "panel": { "title": "Browser", "icon": "globe" },
-  "native": { "library": "bin/libvibe-browser.so", "command": [] },
+  "homepage": "https://bitbucket.org/chromiumembedded/cef",
+  "panel": {
+    "title": "Browser",
+    "icon": "globe"
+  },
+  "native": {
+    "library": "bin/libvibe-browser.so",
+    "command": [],
+    "abi": 2
+  },
   "minAppVersion": "0.2.0",
-  "platforms": ["linux"]
+  "platforms": [
+    "linux"
+  ]
 }
