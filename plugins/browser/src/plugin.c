@@ -1578,6 +1578,7 @@ static void tab_refresh_strip(Tab *t) {
   gtk_label_set_text(GTK_LABEL(t->toggle_label), text);
   gtk_widget_set_visible(t->priv_icon, t->priv);
   gtk_widget_set_tooltip_text(t->strip_box, t->priv ? "Private" : text);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(t->tabw), GTK_ACCESSIBLE_PROPERTY_LABEL, text, -1);
   g_free(text);
 }
 
@@ -1626,6 +1627,7 @@ static void on_tab_pressed(GtkGestureClick *g, int n, double x, double y, gpoint
 }
 
 static void tab_close(Tab *t);
+static gboolean on_tab_key(GtkEventControllerKey *c, guint keyval, guint code, GdkModifierType st, gpointer data);
 
 static void on_tab_close(GtkButton *b, gpointer data) {
   (void)b;
@@ -2058,6 +2060,10 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
 
   t->tabw = gtk_overlay_new();
   gtk_widget_add_css_class(t->tabw, "vb-tab");
+  gtk_widget_set_focusable(t->tabw, TRUE);
+  GtkEventController *tab_keys = gtk_event_controller_key_new();
+  g_signal_connect(tab_keys, "key-pressed", G_CALLBACK(on_tab_key), t);
+  gtk_widget_add_controller(t->tabw, tab_keys);
   t->shape = gtk_drawing_area_new();
   gtk_widget_set_size_request(t->shape, 160, 32); /* the width is set by relayout_tabs */
   gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(t->shape), draw_tab, t, NULL);
@@ -2635,6 +2641,32 @@ static void open_internal(const char *page) {
 }
 
 /* Ctrl+1..8 select that tab; Ctrl+9 selects the last one (Chrome). A missing tab selects nothing. */
+/* Arrow keys on a focused tab go to its neighbours (Home and End to the ends); Enter or Space opens it; Delete closes it. */
+static gboolean on_tab_key(GtkEventControllerKey *c, guint keyval, guint code, GdkModifierType st, gpointer data) {
+  (void)c; (void)code;
+  Tab *t = data;
+  if (st & (GDK_CONTROL_MASK | GDK_ALT_MASK)) return FALSE;
+  guint at = 0;
+  for (guint i = 0; i < tabs->len; i++) if (tab_at(i) == t) at = i;
+  guint to = at;
+  switch (keyval) {
+    case GDK_KEY_Left: to = at > 0 ? at - 1 : at; break;
+    case GDK_KEY_Right: to = at + 1 < tabs->len ? at + 1 : at; break;
+    case GDK_KEY_Home: to = 0; break;
+    case GDK_KEY_End: to = tabs->len - 1; break;
+    case GDK_KEY_Return: case GDK_KEY_space: case GDK_KEY_KP_Enter:
+      tab_select(t);
+      if (t->view) engine_view_focus(t->view);
+      return TRUE;
+    case GDK_KEY_Delete: tab_close(t); return TRUE;
+    default: return FALSE;
+  }
+  Tab *n = tab_at(to);
+  tab_select(n);
+  gtk_widget_grab_focus(n->tabw);
+  return TRUE;
+}
+
 static void select_tab_at(guint i) {
   if (!tabs || tabs->len == 0) return;
   if (i >= tabs->len) i = tabs->len - 1;
@@ -2735,8 +2767,22 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
   if (alt && keyval == GDK_KEY_Left) { on_back(NULL, NULL); return TRUE; }
   if (alt && keyval == GDK_KEY_Right) { on_forward(NULL, NULL); return TRUE; }
   if (keyval == GDK_KEY_F5) { on_reload(NULL, NULL); return TRUE; }
+  if (keyval == GDK_KEY_F6 || (alt && k == 'd')) { gtk_widget_grab_focus(entry); gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1); return TRUE; }
+  if (alt && keyval == GDK_KEY_Home) { if (cur) tab_load(cur, "vibe:newtab"); return TRUE; }
   if (keyval == GDK_KEY_F12) { if (cur && !uri_is_internal(view_uri(cur->view))) engine_view_devtools(cur->view, 0, 0); return TRUE; }
   if (!ctrl) return FALSE;
+  if (keyval == GDK_KEY_Page_Down || keyval == GDK_KEY_Page_Up) {
+    int dir = keyval == GDK_KEY_Page_Down ? 1 : -1;
+    if (shift && cur) { /* Ctrl+Shift+PageUp/Down: move the tab */
+      guint at = 0;
+      for (guint i = 0; i < tabs->len; i++) if (tab_at(i) == cur) at = i;
+      if (dir > 0 && at + 1 < tabs->len) tab_move(cur, at + 2);
+      else if (dir < 0 && at > 0) tab_move(cur, at - 1);
+    } else {
+      next_tab(dir);
+    }
+    return TRUE;
+  }
   if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) { next_tab(shift || keyval == GDK_KEY_ISO_Left_Tab ? -1 : 1); return TRUE; }
   if (shift && k == 'n') { tab_new(NULL, TRUE, TRUE); return TRUE; }
   if (shift && k == 't') { reopen_closed(); return TRUE; }
@@ -2799,6 +2845,7 @@ static const char *LOOK_RULES =
   ".vb-browser .vb-tab-close { min-width: 16px; min-height: 16px; padding: 0; border: none;\n"
   "  box-shadow: none; background: transparent; border-radius: 50%; }\n"
   ".vb-browser .vb-tab-close { transition: background-color 100ms ease; }\n"
+  ".vb-browser .vb-tab:focus-visible { outline: 2px solid @vb_accent; outline-offset: -4px; border-radius: 14px; }\n"
   ".vb-browser .vb-tab-close:hover { background-color: alpha(@vb_fg, 0.12); }\n"
   ".vb-browser .vb-tab-close image { -gtk-icon-size: 12px; }\n"
   ".vb-browser .vb-tab-close { color: @vb_muted; }\n"
@@ -2911,6 +2958,7 @@ static GtkWidget *icon_button(const char *icon, const char *tip, GCallback cb, g
   GtkWidget *b = gtk_button_new_from_icon_name(icon);
   gtk_widget_add_css_class(b, "vb-icon");
   gtk_widget_set_tooltip_text(b, tip);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(b), GTK_ACCESSIBLE_PROPERTY_LABEL, tip, -1); /* what a screen reader says */
   if (cb) g_signal_connect(b, "clicked", cb, data);
   return b;
 }
