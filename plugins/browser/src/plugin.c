@@ -3390,7 +3390,7 @@ static GtkWidget *build_ui(void) {
   gtk_widget_add_css_class(bm_bar, "vb-bookmarks");
   bm_more = gtk_menu_button_new();
   gtk_menu_button_set_child(GTK_MENU_BUTTON(bm_more), gtk_label_new("\302\273")); /* >> */
-  gtk_widget_set_tooltip_text(bm_more, "More bookmarks")
+  gtk_widget_set_tooltip_text(bm_more, "More bookmarks");
   gtk_widget_add_css_class(bm_more, "vb-bm");
   gtk_widget_set_visible(bm_more, FALSE);
   GtkWidget *more_pop = gtk_popover_new();
