@@ -1185,16 +1185,38 @@ static void open_keybindings_file(void) {
     json_free(root);
 }
 
-static void toggle_theme(void) {
-    gboolean dark = FALSE;
-    GtkSettings *settings = gtk_settings_get_default();
-    g_object_get(settings, "gtk-application-prefer-dark-theme", &dark, NULL);
-    g_object_set(settings, "gtk-application-prefer-dark-theme", !dark, NULL);
+static GtkWidget *g_theme_btn; // the light / dark button in the title bar, left of the gear
+
+// The button shows the theme the app has now (a moon in the dark one, a sun in the light one); a click switches it.
+static void update_theme_button(void) {
+    if (!g_theme_btn) return;
+    int dark = vibe_app_prefers_dark();
+    static const char *const moon[] = {"weather-clear-night-symbolic", "night-light-symbolic", "display-brightness-symbolic"};
+    static const char *const sun[] = {"weather-clear-symbolic", "display-brightness-symbolic", "daytime-sunset-symbolic"};
+    GIcon *icon = g_themed_icon_new_from_names((char **)(dark ? moon : sun), 3);
+    gtk_image_set_from_gicon(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(g_theme_btn))), icon);
+    g_object_unref(icon);
+    gtk_widget_set_tooltip_text(g_theme_btn, dark ? "Dark theme: switch to light" : "Light theme: switch to dark");
+}
+
+// Sets the theme of the whole app: the shell's own widgets, the native panels (told by the settings command), and the
+// page panels, which are loaded again so their page follows it (their address carries the theme).
+static void apply_theme(int dark) {
+    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", dark ? TRUE : FALSE, NULL);
     char payload[64];
-    snprintf(payload, sizeof payload, "{\"patch\":{\"theme\":\"%s\"}}", dark ? "light" : "dark");
+    snprintf(payload, sizeof payload, "{\"patch\":{\"theme\":\"%s\"}}", dark ? "dark" : "light");
     char answer[256];
     vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
+    for (int i = 0; i < g_panel_count; i++) {
+        Panel *p = &g_panels[i];
+        if (p->kind == PANEL_KIND_PAGE && p->web && !p->starting) start_page(i);
+    }
+    update_theme_button();
 }
+
+static void toggle_theme(void) { apply_theme(!vibe_app_prefers_dark()); }
+
+static void on_theme_clicked(GtkButton *b, gpointer d) { (void)b; (void)d; toggle_theme(); }
 
 // Runs a command named by a key rule (keys.c). Returns 0 for a name the shell does not know.
 static void run_command(const char *name) {
@@ -1286,6 +1308,16 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_widget_set_tooltip_text(g_gear, "Settings: plugins, keyboard shortcuts, processes");
     g_signal_connect(g_gear, "clicked", G_CALLBACK(on_gear_clicked), NULL);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(g_bar), g_gear);
+    g_theme_btn = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(g_theme_btn), gtk_image_new());
+    gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(g_theme_btn))), 13);
+    gtk_widget_add_css_class(g_theme_btn, "stack-btn");
+    gtk_widget_add_css_class(g_theme_btn, "flat");
+    g_signal_connect(g_theme_btn, "clicked", G_CALLBACK(on_theme_clicked), NULL);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(g_bar), g_theme_btn); /* packed after the gear: it sits to its left */
+    /* the shell's widgets start in the theme the app's setting says, as its pages and native panels do */
+    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", vibe_app_prefers_dark() ? TRUE : FALSE, NULL);
+    update_theme_button();
     build_settings();
     gtk_window_set_titlebar(GTK_WINDOW(g_window), g_bar);
 
