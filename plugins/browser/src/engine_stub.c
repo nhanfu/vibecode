@@ -63,6 +63,10 @@ void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(vo
   (void)v; (void)png_path;
   if (done) done(user, FALSE);
 }
+void engine_fetch(const char *url, void (*done)(void *user, const char *data, gsize len), void *user) {
+  (void)url;
+  if (done) done(user, NULL, 0);
+}
 void engine_view_focus(EngineView *v) { (void)v; }
 void engine_dialog_answer(guint64 request_id, gboolean ok, const char *text) { (void)request_id; (void)ok; (void)text; }
 void engine_file_answer(guint64 request_id, const char *const *paths) { (void)request_id; (void)paths; }

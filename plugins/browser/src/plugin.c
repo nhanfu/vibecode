@@ -600,6 +600,80 @@ static char *thumb_data_uri(const char *host) {
   return uri;
 }
 
+/* ---- the picture of the day behind the New Tab page (Bing's daily image; cached, renewed twice a day) ---- */
+
+static char *bg_path(const char *name) {
+  const char *dir = browser_data_dir();
+  return dir ? g_strdup_printf("%s/ntp-bg/%s", dir, name) : NULL;
+}
+
+static void bg_img_done(void *user, const char *data, gsize len) {
+  char *copyright = user;
+  char *img = bg_path("bg.jpg"), *txt = bg_path("bg.txt");
+  if (img && txt && data && len > 1000) {
+    char *dir = g_path_get_dirname(img);
+    g_mkdir_with_parents(dir, 0700);
+    g_free(dir);
+    if (g_file_set_contents(img, data, (gssize)len, NULL)) {
+      g_file_set_contents(txt, copyright ? copyright : "", -1, NULL);
+      if (cur && g_strcmp0(view_uri(cur->view), "vibe:newtab") == 0) engine_view_reload(cur->view); /* show it now */
+    }
+  }
+  g_free(img); g_free(txt); g_free(copyright);
+}
+
+/* The answer is JSON: the address of today's picture (1920x1080) and its caption. */
+static char *json_field(const char *json, const char *key) {
+  char *pat = g_strdup_printf("\"%s\":\"", key);
+  const char *p = strstr(json, pat);
+  g_free(pat);
+  if (!p) return NULL;
+  p = strchr(p, ':') + 2;
+  const char *e = p;
+  while (*e && !(*e == '"' && e[-1] != '\\')) e++;
+  return g_strndup(p, (gsize)(e - p));
+}
+
+static void bg_json_done(void *user, const char *data, gsize len) {
+  (void)user;
+  if (!data) return;
+  char *json = g_strndup(data, len);
+  char *url = json_field(json, "url"), *copy = json_field(json, "copyright");
+  if (url && url[0] == '/' && strstr(url, "id=OHR")) {
+    char *full = g_strconcat("https://www.bing.com", url, NULL);
+    engine_fetch(full, bg_img_done, copy);
+    g_free(full);
+    copy = NULL; /* owned by the request now */
+  }
+  g_free(url); g_free(copy); g_free(json);
+}
+
+static gboolean bg_refresh_timeout(gpointer d) {
+  (void)d;
+  if (!setting_bool("ntp-bg", TRUE)) return G_SOURCE_REMOVE;
+  char *img = bg_path("bg.jpg");
+  GStatBuf st;
+  gboolean fresh = img && g_stat(img, &st) == 0 && g_get_real_time() / G_USEC_PER_SEC - st.st_mtime < 12 * 3600;
+  g_free(img);
+  if (!fresh) engine_fetch("https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1&mkt=en-US", bg_json_done, NULL);
+  return G_SOURCE_REMOVE;
+}
+
+static char *bg_data_uri(char **caption) {
+  *caption = NULL;
+  if (!setting_bool("ntp-bg", TRUE)) return NULL;
+  char *img = bg_path("bg.jpg"), *txt = bg_path("bg.txt"), *data = NULL, *uri = NULL;
+  gsize len = 0;
+  if (img && g_file_get_contents(img, &data, &len, NULL) && len > 1000) {
+    char *b64 = g_base64_encode((const guchar *)data, len);
+    uri = g_strconcat("data:image/jpeg;base64,", b64, NULL);
+    g_free(b64);
+    if (txt) g_file_get_contents(txt, caption, NULL, NULL);
+  }
+  g_free(data); g_free(img); g_free(txt);
+  return uri;
+}
+
 static char *page_html(const char *name, const char *query) {
   GString *o = g_string_new(look_dark ? "<!doctype html><html data-theme='dark'><head><meta charset='utf-8'>"
                                         "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='color-scheme' content='light dark'>"
@@ -616,6 +690,23 @@ static char *page_html(const char *name, const char *query) {
   g_string_append_printf(o, "<title>%s</title><style>%s</style></head><body><div class='%s'>", title_text, PAGE_STYLE, wrap);
 
   if (g_strcmp0(name, "newtab") == 0) {
+    char *bgcap = NULL;
+    char *bg = bg_data_uri(&bgcap);
+    if (bg) {
+      g_string_append_printf(o, "<style>html,body{background:transparent!important}body::before{content:'';position:fixed;inset:0;z-index:-1;background:linear-gradient(rgba(0,0,0,.18),rgba(0,0,0,.5)),url(%s) center/cover no-repeat}"
+                                ".ntp .tile{background:rgba(32,33,36,.55);backdrop-filter:blur(12px);color:#fff}"
+                                ".ntp .tile:hover{background:rgba(32,33,36,.75)}.ntp .tt{color:#fff}"
+                                ".ntp .logo{text-shadow:0 2px 12px rgba(0,0,0,.45)}"
+                                ".ntp .search{background:rgba(255,255,255,.92);box-shadow:0 2px 14px rgba(0,0,0,.35)}"
+                                ".ntp .search input{color:#202124}.ntp .search input::placeholder{color:#5f6368}"
+                                ".credit{position:fixed;left:16px;bottom:10px;color:rgba(255,255,255,.85);font-size:12px;text-shadow:0 1px 3px rgba(0,0,0,.6)}</style>", bg);
+      if (bgcap && *bgcap) {
+        g_string_append(o, "<div class='credit'>");
+        append_escaped(o, bgcap);
+        g_string_append(o, "</div>");
+      }
+    }
+    g_free(bg); g_free(bgcap);
     char *eng = setting_string("search-engine", "google");
     const char *engname = g_strcmp0(eng, "duckduckgo") == 0 ? "DuckDuckGo" : g_strcmp0(eng, "bing") == 0 ? "Bing" : "Google";
     g_free(eng);
@@ -723,7 +814,7 @@ static char *page_html(const char *name, const char *query) {
     char *eng = setting_string("search-engine", "google");
     gboolean ads = setting_bool("block-ads", TRUE);
     g_string_append(o, "<h1>Settings</h1><div class='layout'><nav class='side'>"
-                       "<a href='#search'>Search engine</a><a href='#ads'>Ads and trackers</a>"
+                       "<a href='#search'>Search engine</a><a href='#ads'>Ads and trackers</a><a href='#newtab'>New tab</a>"
                        "<a href='#data'>Browsing data</a></nav><div class='main'>");
     g_string_append(o, "<section id='search'><h2>Search engine</h2><div class='row' style='border:0'><span>Used for addresses that are not URLs</span><div>");
     const char *engines[] = {"google", "duckduckgo", "bing"};
@@ -736,6 +827,13 @@ static char *page_html(const char *name, const char *query) {
                               "<span class='note'>EasyList, EasyPrivacy and uBlock Origin rules, plus element hiding</span></div>"
                               "<div><a class='pill%s' href='vibe:action?do=block-ads&value=%d&then=settings'>%s</a></div></div></section>",
         ads ? " on" : "", ads ? 0 : 1, ads ? "On" : "Off");
+    {
+      gboolean bgon = setting_bool("ntp-bg", TRUE);
+      g_string_append_printf(o, "<section id='newtab'><h2>New tab</h2><div class='row' style='border:0'><div><span>Picture of the day</span>"
+                                "<span class='note'>Bing's daily picture behind the New Tab page; it is downloaded from bing.com</span></div>"
+                                "<div><a class='pill%s' href='vibe:action?do=ntp-bg&value=%d&then=settings'>%s</a></div></div></section>",
+          bgon ? " on" : "", bgon ? 0 : 1, bgon ? "On" : "Off");
+    }
     g_string_append(o, "<section id='data'><h2>Browsing data</h2><div class='row' style='border:0'><div><span>Clear history</span>"
                        "<span class='note'>Removes the history list. Bookmarks stay.</span></div>"
                        "<div><a class='pill danger' href='vibe:action?do=clear-history&then=settings'>Clear history</a></div></div></section>");
@@ -1512,6 +1610,9 @@ static gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user
     } else if (g_strcmp0(act, "engine") == 0 && val) {
       setting_set_string("search-engine", val);
       update_placeholder();
+    } else if (g_strcmp0(act, "ntp-bg") == 0 && val) {
+      setting_set_bool("ntp-bg", g_strcmp0(val, "1") == 0);
+      if (g_strcmp0(val, "1") == 0) g_timeout_add(100, bg_refresh_timeout, NULL);
     } else if (g_strcmp0(act, "block-ads") == 0 && val) {
       setting_set_bool("block-ads", g_strcmp0(val, "1") == 0);
       g_atomic_int_set(&ads_on, setting_bool("block-ads", TRUE));
@@ -3499,6 +3600,7 @@ int vibe_panel_open(char **argv) {
   g_atomic_int_set(&ads_on, setting_bool("block-ads", TRUE));
   load_cosmetic();
   blocklist_start();
+  g_timeout_add(2000, bg_refresh_timeout, NULL); /* the picture of the day, once the engine is up */
   restore_pinned();
   start_control();
   return 0;

@@ -428,3 +428,11 @@ day per site, about 5 KB each); tiles without one show the first letter. The thu
 Checked with screenshots (4 sites). Not done: removing a tile, pinning a tile, a tile for "add shortcut".
 The address bar's entry is also centred vertically (a report of its placeholder being clipped at the top could not be
 reproduced here; it may depend on the desktop's fonts or scale).
+
+### 10.13 Picture of the day behind the New Tab page
+Bing's daily picture (Microsoft; Google has no public one) is the background of `vibe:newtab`, with a dark veil, frosted
+tiles, a white search box and the picture's caption bottom left. It is fetched 2 s after the panel opens, at most twice
+a day, by the engine's network stack (new `engine_fetch`, bounded to 8 MB), kept as `<data>/ntp-bg/bg.jpg` and
+`bg.txt`, and put in the page as a data URI; the open New Tab reloads when a new picture arrives. Settings > New tab turns
+it off (`ntp-bg`); nothing is fetched then. This is the only request the browser makes by itself (to bing.com).
+Checked with screenshots in light and dark.

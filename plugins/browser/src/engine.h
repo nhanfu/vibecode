@@ -154,6 +154,9 @@ void engine_view_set_css(EngineView *v, const char *css);
 /* Runs script in the page. done gets the result as text, or error (both may be NULL on success). */
 void engine_view_eval(EngineView *v, const char *script,
                       void (*done)(void *user, const char *result, const char *error), void *user);
+/* Downloads a web address into memory (a small file: an image, a JSON answer), by the browser's own network stack.
+ * done gets the bytes, or NULL and 0 when it failed; it runs on the main thread. Call it from the main thread. */
+void engine_fetch(const char *url, void (*done)(void *user, const char *data, gsize len), void *user);
 /* Saves the visible part of the page as PNG. */
 void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(void *user, gboolean ok), void *user);
 void engine_view_focus(EngineView *v);

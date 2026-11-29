@@ -832,6 +832,34 @@ class FaviconFetch : public CefURLRequestClient {
   std::string data_;
 };
 
+class PlainFetch : public CefURLRequestClient {
+ public:
+  PlainFetch(void (*done)(void*, const char*, gsize), void* user) : done_(done), user_(user) {}
+  void OnRequestComplete(CefRefPtr<CefURLRequest> request) override {
+    bool ok = request->GetRequestStatus() == UR_SUCCESS && request->GetResponse() && request->GetResponse()->GetStatus() == 200 &&
+              !data_.empty();
+    if (done_) done_(user_, ok ? data_.data() : nullptr, ok ? data_.size() : 0);
+    request_ = nullptr;  // breaks the reference cycle with the request
+  }
+  void OnUploadProgress(CefRefPtr<CefURLRequest>, int64_t, int64_t) override {}
+  void OnDownloadProgress(CefRefPtr<CefURLRequest>, int64_t, int64_t) override {}
+  void OnDownloadData(CefRefPtr<CefURLRequest>, const void* data, size_t size) override {
+    if (data_.size() + size <= (size_t)8 * 1024 * 1024) data_.append(static_cast<const char*>(data), size);  // bounded
+  }
+  bool GetAuthCredentials(bool, const CefString&, int, const CefString&, const CefString&,
+                          CefRefPtr<CefAuthCallback>) override {
+    return false;
+  }
+
+  CefRefPtr<CefURLRequest> request_;
+  IMPLEMENT_REFCOUNTING(PlainFetch);
+
+ private:
+  void (*done_)(void*, const char*, gsize);
+  void* user_;
+  std::string data_;
+};
+
 void start_favicon(ViewClient* c, const std::string& url) {
   if (!c->browser) return;
   CefRefPtr<CefRequest> req = CefRequest::Create();
@@ -1797,6 +1825,14 @@ void engine_view_eval(EngineView *v, const char *script,
   c->evals[id] = PendingEval{done, user};
   c->browser->GetMainFrame()->ExecuteJavaScript(CefString(eval_wrapper(id, script ? script : "")),
                                                 CefString("vibe://eval"), 0);
+}
+
+void engine_fetch(const char *url, void (*done)(void *, const char *, gsize), void *user) {
+  CefRefPtr<CefRequest> req = CefRequest::Create();
+  req->SetURL(url);
+  req->SetMethod("GET");
+  CefRefPtr<PlainFetch> fetch(new PlainFetch(done, user));
+  fetch->request_ = CefURLRequest::Create(req, fetch, CefRequestContext::GetGlobalContext());
 }
 
 void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(void *user, gboolean ok), void *user) {
