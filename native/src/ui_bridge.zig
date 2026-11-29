@@ -91,9 +91,10 @@ export fn vibe_plugin_panel_count() c_int {
     return @intCast(list.len);
 }
 
-/// The id and panel title of the panel at `index`. `kind` is 1 for a native panel (drawn by its library), 2 for a
+/// The id, panel title and icon name (lucide names: code, database, globe, folder, bot, terminal, puzzle) of the
+/// panel at `index`. `kind` is 1 for a native panel (drawn by its library), 2 for a
 /// page (its sidecar's web page). Returns 0, or -1 when out of range.
-export fn vibe_plugin_panel_info(index: usize, id: [*]u8, id_cap: usize, title: [*]u8, title_cap: usize, kind: *c_int) c_int {
+export fn vibe_plugin_panel_info(index: usize, id: [*]u8, id_cap: usize, title: [*]u8, title_cap: usize, icon: [*]u8, icon_cap: usize, kind: *c_int) c_int {
     vibe_ui_init();
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
@@ -103,6 +104,7 @@ export fn vibe_plugin_panel_info(index: usize, id: [*]u8, id_cap: usize, title: 
     const shown = if (p.manifest.panel) |panel| panel.title else p.manifest.name;
     copyTo(id[0..id_cap], p.manifest.id);
     copyTo(title[0..title_cap], shown);
+    copyTo(icon[0..icon_cap], if (p.manifest.panel) |panel| panel.icon else "");
     kind.* = if (p.manifest.native != null) 1 else if (p.manifest.sidecar != null) 2 else 0;
     return 0;
 }

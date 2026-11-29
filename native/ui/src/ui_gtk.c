@@ -1,6 +1,6 @@
 // Native UI (GTK4): the window shell, the CPU/Memory meter with its hover list, and the process tree (Ctrl+Shift+Esc).
 // It calls the Zig command layer in-process through native/src/ui_bridge.zig; there is no webview here.
-// Plugins are the panels: the sidebar lists the native plugins (plugin.json "native") and each one draws its own
+// Plugins are the panels: the title bar has an icon for each one (plugin.json "panel"); native panels draw their own
 // panel on the content area. Screens still to move (chats, editor, settings) are added one at a time (docs/native-ui-plan.md).
 
 #include <gtk/gtk.h>
@@ -29,7 +29,7 @@ void vibe_ui_init(void);
 int vibe_app_snapshot(CProc *procs, size_t cap, CTotals *totals);
 void vibe_ui_set_host(void *(*overlay)(void), void (*eval)(const char *script));
 int vibe_plugin_panel_count(void);
-int vibe_plugin_panel_info(size_t index, char *id, size_t id_cap, char *title, size_t title_cap, int *kind);
+int vibe_plugin_panel_info(size_t index, char *id, size_t id_cap, char *title, size_t title_cap, char *icon, size_t icon_cap, int *kind);
 int vibe_plugin_page_url(const char *id, int dark, char *out, size_t cap);
 void vibe_plugin_stop_all(void);
 void vibe_plugin_warm_up(void);
@@ -48,7 +48,8 @@ static CTotals g_totals;
 static size_t g_count;
 
 static GtkWidget *g_window;
-static GtkWidget *g_cpu_bar, *g_cpu_text, *g_mem_bar, *g_mem_text, *g_popover;
+static GtkWidget *g_cpu_bar, *g_mem_bar, *g_meter_text, *g_popover;
+static double g_cpu_pct, g_mem_pct;  // the two meter values, 0..100
 static GtkWidget *g_tree_window, *g_tree_view;
 static GtkTreeStore *g_tree_store;
 static GHashTable *g_expanded; // pid -> TRUE for the rows the user opened
@@ -80,17 +81,16 @@ static double mem_fraction(void) {
     return (double)g_totals.mem_bytes / (double)g_totals.mem_total * 100.0;
 }
 
+// Each bar shows the share of the machine (CPU) or of the memory total: 10 segments, as the old app drew them.
 static void update_meter(void) {
-    char buf[64];
-    double cpu = g_totals.cpu > 100.0 ? 100.0 : g_totals.cpu;
-    gtk_level_bar_set_value(GTK_LEVEL_BAR(g_cpu_bar), cpu);
-    snprintf(buf, sizeof buf, "%.1f%%", g_totals.cpu);
-    gtk_label_set_text(GTK_LABEL(g_cpu_text), buf);
-
-    char mem[32];
+    char mem[32], text[64];
     fmt_bytes(mem, sizeof mem, g_totals.mem_bytes);
-    gtk_level_bar_set_value(GTK_LEVEL_BAR(g_mem_bar), mem_fraction());
-    gtk_label_set_text(GTK_LABEL(g_mem_text), mem);
+    g_cpu_pct = g_totals.cpu > 100.0 ? 100.0 : g_totals.cpu;
+    g_mem_pct = mem_fraction();
+    gtk_widget_queue_draw(g_cpu_bar);
+    gtk_widget_queue_draw(g_mem_bar);
+    snprintf(text, sizeof text, "%.0f%% · %s", g_totals.cpu, mem);
+    gtk_label_set_text(GTK_LABEL(g_meter_text), text);
 }
 
 // The hover list: the busiest processes of the app, name first.
@@ -306,19 +306,45 @@ static void open_tree(void) {
 
 // ---- meter ----
 
-static GtkWidget *meter_item(const char *caption, GtkWidget **bar, GtkWidget **text) {
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget *label = gtk_label_new(caption);
-    gtk_widget_add_css_class(label, "dim-label");
-    *bar = gtk_level_bar_new_for_interval(0.0, 100.0);
-    gtk_widget_set_size_request(*bar, 72, -1);
-    gtk_widget_set_valign(*bar, GTK_ALIGN_CENTER);
-    *text = gtk_label_new("0");
-    gtk_label_set_width_chars(GTK_LABEL(*text), 8);
-    gtk_label_set_xalign(GTK_LABEL(*text), 0.0f);
-    gtk_box_append(GTK_BOX(box), label);
-    gtk_box_append(GTK_BOX(box), *bar);
-    gtk_box_append(GTK_BOX(box), *text);
+static const char *const CPU_ICONS[] = {"computer-symbolic", "utilities-system-monitor-symbolic", "processor-symbolic"};
+static const char *const MEM_ICONS[] = {"media-flash-symbolic", "drive-harddisk-symbolic", "memory-symbolic"};
+
+#define SEGMENTS 10
+
+// Draws the segments: lit up to the value, colored by level (green, then yellow from 60%, red from 85%).
+static void draw_segments(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer data) {
+    (void)area;
+    double pct = *(double *)data;
+    int lit = (int)(pct / 10.0 + 0.5);
+    double r = 0.2, g = 0.75, b = 0.35;
+    if (pct >= 85.0) { r = 0.9; g = 0.3; b = 0.3; }
+    else if (pct >= 60.0) { r = 0.95; g = 0.75; b = 0.2; }
+    double gap = 2.0;
+    double seg = (width - gap * (SEGMENTS - 1)) / SEGMENTS;
+    for (int i = 0; i < SEGMENTS; i++) {
+        double x = i * (seg + gap);
+        cairo_rectangle(cr, x, 0, seg, height);
+        if (i < lit) cairo_set_source_rgb(cr, r, g, b);
+        else cairo_set_source_rgba(cr, 0.5, 0.5, 0.5, 0.25);
+        cairo_fill(cr);
+    }
+}
+
+// An icon (the first of the names the theme has) and the 10 segments beside it.
+static GtkWidget *meter_part(const char *const *names, int count, GtkWidget **area, double *value) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    GIcon *icon = g_themed_icon_new_from_names((char **)names, count);
+    GtkWidget *img = gtk_image_new_from_gicon(icon);
+    g_object_unref(icon);
+    gtk_image_set_pixel_size(GTK_IMAGE(img), 13);
+    gtk_widget_add_css_class(img, "dim-label");
+    *area = gtk_drawing_area_new();
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(*area), 58);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(*area), 11);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(*area), draw_segments, value, NULL);
+    gtk_widget_set_valign(*area, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(box), img);
+    gtk_box_append(GTK_BOX(box), *area);
     return box;
 }
 
@@ -334,9 +360,14 @@ static void on_meter_leave(GtkEventControllerMotion *c, gpointer d) {
 }
 
 static GtkWidget *build_meter(void) {
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
-    gtk_box_append(GTK_BOX(box), meter_item("CPU", &g_cpu_bar, &g_cpu_text));
-    gtk_box_append(GTK_BOX(box), meter_item("Memory", &g_mem_bar, &g_mem_text));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_hexpand(box, FALSE);
+    gtk_widget_add_css_class(box, "res-meter");
+    gtk_box_append(GTK_BOX(box), meter_part(CPU_ICONS, 3, &g_cpu_bar, &g_cpu_pct));
+    gtk_box_append(GTK_BOX(box), meter_part(MEM_ICONS, 3, &g_mem_bar, &g_mem_pct));
+    g_meter_text = gtk_label_new("…");
+    gtk_widget_add_css_class(g_meter_text, "res-text");
+    gtk_box_append(GTK_BOX(box), g_meter_text);
 
     g_popover = gtk_popover_new();
     gtk_popover_set_autohide(GTK_POPOVER(g_popover), FALSE);
@@ -347,6 +378,20 @@ static GtkWidget *build_meter(void) {
     g_signal_connect(motion, "leave", G_CALLBACK(on_meter_leave), NULL);
     gtk_widget_add_controller(box, motion);
     return box;
+}
+
+// The look of the title bar: icon tabs, a compact meter (the old app's title bar).
+static void install_css(void) {
+    static const char css[] =
+        ".stack-btn { min-height: 24px; min-width: 28px; padding: 0 6px; border-radius: 6px; }"
+        ".stack-btn.on { background-color: alpha(@theme_fg_color, 0.12); color: @theme_fg_color; }"
+        ".res-text { font-size: 12px; font-variant-numeric: tabular-nums; }"
+        "";
+    GtkCssProvider *provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(provider, css);
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(provider),
+                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
 }
 
 // ---- timer and window ----
@@ -397,7 +442,8 @@ static double g_frame[4];
 static GtkWidget *g_overlay;  // the window's GtkOverlay: native panels are added here
 static GtkWidget *g_slot;     // the content area: page views are added here, status on top
 static GtkWidget *g_status;   // the status line: nothing chosen, starting, or an error
-static GtkWidget *g_list;     // the panels in the sidebar
+static GtkWidget *g_tabs;     // the panel buttons (icons) in the title bar
+static GtkWidget *g_tab_buttons[MAX_PANELS];
 
 // What a plugin gets as its host (vibe_host): the overlay to add its panel to, and script calls. The page-based
 // app runs such scripts in its page; this shell has no page, so the keys and focus they carried are handled by
@@ -509,6 +555,14 @@ static void start_page(int index) {
     g_async_queue_push(g_page_queue, job);
 }
 
+static void mark_tab(int index) {
+    for (int i = 0; i < g_panel_count; i++) {
+        if (!g_tab_buttons[i]) continue;
+        if (i == index) gtk_widget_add_css_class(g_tab_buttons[i], "on");
+        else gtk_widget_remove_css_class(g_tab_buttons[i], "on");
+    }
+}
+
 static void show_panel(int index) {
     if (g_active >= 0 && g_active != index) {
         const Panel *old = &g_panels[g_active];
@@ -517,8 +571,9 @@ static void show_panel(int index) {
     }
     g_active = index;
     g_frame_known = 0;
+    mark_tab(index);
     if (index < 0) {
-        set_status("Choose a panel on the left");
+        set_status("Choose a panel");
         return;
     }
     Panel *p = &g_panels[index];
@@ -529,11 +584,32 @@ static void show_panel(int index) {
     refresh_status(index);
 }
 
-static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer data) {
-    (void)box; (void)data;
-    show_panel(gtk_list_box_row_get_index(row));
+static void on_tab_clicked(GtkButton *button, gpointer data) {
+    (void)data;
+    show_panel(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "index")));
 }
 
+// Icon names: the first one the theme has is used (the lucide names of the old app, as GTK names).
+static GIcon *panel_icon(const char *name) {
+    static const char *const code[] = {"applications-development-symbolic", "text-x-script-symbolic"};
+    static const char *const database[] = {"drive-harddisk-symbolic", "network-server-symbolic"};
+    static const char *const globe[] = {"applications-internet-symbolic", "web-browser-symbolic"};
+    static const char *const folder[] = {"folder-symbolic"};
+    static const char *const bot[] = {"applications-science-symbolic", "face-smile-symbolic"};
+    static const char *const terminal[] = {"utilities-terminal-symbolic", "terminal-symbolic"};
+    static const char *const puzzle[] = {"application-x-addon-symbolic", "application-x-executable-symbolic"};
+    const char *const *names = puzzle;
+    int count = 2;
+    if (!strcmp(name, "code")) { names = code; count = 2; }
+    else if (!strcmp(name, "database")) { names = database; count = 2; }
+    else if (!strcmp(name, "globe")) { names = globe; count = 2; }
+    else if (!strcmp(name, "folder")) { names = folder; count = 1; }
+    else if (!strcmp(name, "bot")) { names = bot; count = 2; }
+    else if (!strcmp(name, "terminal")) { names = terminal; count = 2; }
+    return g_themed_icon_new_from_names((char **)names, count);
+}
+
+// One icon button per panel, in the title bar. Native panels are drawn by their library; page panels show their page.
 static void load_panels(void) {
     g_panel_count = vibe_plugin_panel_count();
     if (g_panel_count > MAX_PANELS) g_panel_count = MAX_PANELS;
@@ -541,17 +617,27 @@ static void load_panels(void) {
     for (int i = 0; i < g_panel_count; i++) {
         Panel *p = &g_panels[shown];
         int kind = 0;
-        if (vibe_plugin_panel_info((size_t)i, p->id, sizeof p->id, p->title, sizeof p->title, &kind) != 0) continue;
+        char icon[32] = "";
+        if (vibe_plugin_panel_info((size_t)i, p->id, sizeof p->id, p->title, sizeof p->title, icon, sizeof icon, &kind) != 0) continue;
         p->kind = kind;
         if (p->kind == PANEL_KIND_NATIVE && vibe_plugin_native_open(p->id) != 0) {
             fprintf(stderr, "plugin %s: its panel could not be opened\n", p->id);
         }
-        GtkWidget *row = gtk_label_new(p->title);
-        gtk_label_set_xalign(GTK_LABEL(row), 0.0f);
-        gtk_widget_set_margin_start(row, 12);
-        gtk_widget_set_margin_top(row, 8);
-        gtk_widget_set_margin_bottom(row, 8);
-        gtk_list_box_append(GTK_LIST_BOX(g_list), row);
+        GIcon *gicon = panel_icon(icon);
+        GtkWidget *img = gtk_image_new_from_gicon(gicon);
+        g_object_unref(gicon);
+        gtk_image_set_pixel_size(GTK_IMAGE(img), 13);
+        GtkWidget *btn = gtk_button_new();
+        gtk_button_set_child(GTK_BUTTON(btn), img);
+        gtk_widget_add_css_class(btn, "stack-btn");
+        gtk_widget_add_css_class(btn, "flat");
+        char tip[160];
+        snprintf(tip, sizeof tip, "%s: click to show it", p->title);
+        gtk_widget_set_tooltip_text(btn, tip);
+        g_object_set_data(G_OBJECT(btn), "index", GINT_TO_POINTER(shown));
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_tab_clicked), NULL);
+        gtk_box_append(GTK_BOX(g_tabs), btn);
+        g_tab_buttons[shown] = btn;
         shown++;
     }
     g_panel_count = shown;
@@ -563,32 +649,20 @@ static void on_activate(GtkApplication *app, gpointer data) {
     vibe_ui_set_host(shell_overlay, shell_eval);
     g_page_queue = g_async_queue_new();
     g_thread_unref(g_thread_new("vibe-page", page_worker, NULL));
+    install_css();
 
     g_window = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(g_window), "VIBE CODE");
     gtk_window_set_default_size(GTK_WINDOW(g_window), 1100, 700);
 
     GtkWidget *bar = gtk_header_bar_new();
-    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(bar), gtk_label_new("VIBE CODE"));
+    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(bar), gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
+    g_tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(bar), g_tabs);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(bar), build_meter());
     gtk_window_set_titlebar(GTK_WINDOW(g_window), bar);
 
     g_overlay = gtk_overlay_new();
-    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    GtkWidget *side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_set_size_request(side, 220, -1);
-    GtkWidget *heading = gtk_label_new("Panels");
-    gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
-    gtk_widget_set_margin_start(heading, 12);
-    gtk_widget_set_margin_top(heading, 10);
-    gtk_widget_set_margin_bottom(heading, 6);
-    gtk_widget_add_css_class(heading, "dim-label");
-    gtk_box_append(GTK_BOX(side), heading);
-    g_list = gtk_list_box_new();
-    gtk_list_box_set_selection_mode(GTK_LIST_BOX(g_list), GTK_SELECTION_SINGLE);
-    g_signal_connect(g_list, "row-activated", G_CALLBACK(on_row_activated), NULL);
-    gtk_box_append(GTK_BOX(side), g_list);
-
     g_slot = gtk_overlay_new();
     gtk_widget_set_hexpand(g_slot, TRUE);
     gtk_widget_set_vexpand(g_slot, TRUE);
@@ -602,10 +676,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_widget_set_valign(g_status, GTK_ALIGN_CENTER);
     gtk_overlay_add_overlay(GTK_OVERLAY(g_slot), g_status);
     gtk_widget_add_tick_callback(g_slot, on_slot_tick, NULL, NULL);
-
-    gtk_box_append(GTK_BOX(body), side);
-    gtk_box_append(GTK_BOX(body), g_slot);
-    gtk_overlay_set_child(GTK_OVERLAY(g_overlay), body);
+    gtk_overlay_set_child(GTK_OVERLAY(g_overlay), g_slot);
     gtk_window_set_child(GTK_WINDOW(g_window), g_overlay);
 
     build_tree_window(app);
@@ -620,13 +691,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     on_tick(NULL);
     g_timeout_add(METER_TICK_MS, on_tick, NULL);
 
-    if (g_panel_count > 0) {
-        GtkListBoxRow *first = gtk_list_box_get_row_at_index(GTK_LIST_BOX(g_list), 0);
-        gtk_list_box_select_row(GTK_LIST_BOX(g_list), first);
-        show_panel(0);
-    } else {
-        show_panel(-1);
-    }
+    show_panel(g_panel_count > 0 ? 0 : -1);
 }
 
 static void on_shutdown(GApplication *app, gpointer data) {

@@ -52,11 +52,11 @@ Known gaps in the plugin contract:
   draws. Check whether the page-based app shows the same before changing anything.
 
 Built and checked (Linux, X11 through XWayland), with all plugins enabled in a scratch user data folder
-(`STUDIO_USER_DATA`): the sidebar lists Browser, Database, Terminal and VS Code; the browser (CEF), dbx,
+(`STUDIO_USER_DATA`): the title bar has icons for Browser, Database, Terminal and VS Code; the browser (CEF), dbx,
 vscode pages and the terminal panel (the user's shell) draw in the shell. Clicks sent with XTest do not reach
 GTK windows in this session, so each panel was checked by starting the shell with it selected.
 
-Panel rules: the sidebar lists enabled plugins that have a panel and are available on this system. The
+Panel rules: the title bar has an icon for each enabled plugin that has a panel and is available on this system (the old app's layout: icons only, the selected one lit). The CPU and memory meter is compact: two 10-segment bars with a text beside them, and a hover list. The
 shell follows the app's theme setting (`light`; anything else is shown dark, until the shell reads the desktop
 theme). A page starts when its panel is first chosen, and stays up after that (its state is kept).
 
@@ -70,7 +70,7 @@ Each screen ends with a check in the running window and the perf numbers from
 written in `docs/perf/`.
 
 1. **Shell.** Done in `native/ui`: window, title bar with the CPU/Memory bars and text, hover list,
-   sidebar, content placeholder. Ctrl+Shift+Esc opens the process tree (name first, then tab, CPU,
+   content area. Ctrl+Shift+Esc opens the process tree (name first, then tab, CPU,
    memory, ID, path). Not yet: the keyboard shortcut was not tested with synthetic input (the test
    tool did not deliver the keys on this session); the tree was checked by opening it at start.
    The app still runs on zero-native until the screens move (steps 2–6).
