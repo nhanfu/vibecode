@@ -50,7 +50,6 @@ The sidecar `command` must stay inside the plugin's folder.
   title-bar button while it is on and can run: `title` is its label and `icon` one of `code`, `database`,
   `globe`, `folder`, `bot`, `terminal`, `puzzle` (default). The panel shows while the plugin is on and its
   page is up. `"folder": true` opens the page on the project folder the sidebar shows (`?folder=`).
-- **`launch`** — a program the app opens in its own window, with the plugin's **Open in window** button: `command` is the argv (the first item is looked up on `PATH`; the plugin is not available without it), and `unsetEnv` lists environment prefixes not to pass on (for example `"HERDR_"` inside a herdr pane). The program is detached: it is not stopped with the app.
 - **`sidecar.theme`** — `{ file, key, dark, light }`: before the sidecar starts, and when the app's theme
   changes, the setting `key` in `file` (relative to the plugin's data folder) is set to the `dark` or `light`
   value, keeping the rest of the file. The file must be plain JSON (no comments).

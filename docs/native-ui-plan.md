@@ -31,8 +31,11 @@ already expects, so **plugin code does not change**. The three kinds of panel:
 | Kind | Contract (docs/plugins.md) | In the native shell |
 | --- | --- | --- |
 | `native` | `vibe_host` ABI 1 and 2 (`plugins/*/src/vibe_plugin.h`) | Done. `app_overlay` is the shell's GtkOverlay; `app_eval` is accepted and dropped (see below). ghostty and browser run unchanged. |
-| `sidecar` + `panel` | a web page at `http://127.0.0.1:<port>` | Not yet. The shell needs a WebKitGTK view for the page (dbx, vscode). |
-| `launch` | a program opened in its own window | Not yet (the same program start as the Zig core). |
+| `sidecar` + `panel` | a web page at `http://127.0.0.1:<port>` (plus `vibeTheme`, `vibeSettings`) | Done. The shell starts the sidecar on a worker thread and shows the page in a WebKitGTK view (dbx, vscode checked). |
+| `native` + `panel` | `vibe_host` ABI 1 and 2 (`plugins/*/src/vibe_plugin.h`) | Done. `app_overlay` is the shell's GtkOverlay; `app_eval` is accepted and dropped (see below). ghostty and browser run unchanged. |
+
+The `launch` contract (a program opened in its own window) is removed: no shipped plugin used it, and the
+Open button in the manager is gone with it.
 
 Other contracts, in the Zig core and not the shell: sidecar supervisor, `mcp`, `theme`, install and
 registry (`native/src/commands/plugins.zig`). The shell calls them directly (no JSON), as it does for the
@@ -48,10 +51,17 @@ Known gaps in the plugin contract:
 - The browser plugin's CEF GPU process exits with code 139 under the shell in this session. The page still
   draws. Check whether the page-based app shows the same before changing anything.
 
-Built and checked (Linux, X11 through XWayland): the shell lists the two native plugins in the sidebar,
-opens the browser panel (CEF page drawn) and the terminal panel (prompt from the user's shell). Clicks sent
-with XTest do not reach GTK windows in this session, so switching was checked by starting with the Terminal
-panel selected, not by clicking.
+Built and checked (Linux, X11 through XWayland), with all plugins enabled in a scratch user data folder
+(`STUDIO_USER_DATA`): the sidebar lists Browser, Database, Terminal and VS Code; the browser (CEF), dbx,
+vscode pages and the terminal panel (the user's shell) draw in the shell. Clicks sent with XTest do not reach
+GTK windows in this session, so each panel was checked by starting the shell with it selected.
+
+Panel rules: the sidebar lists enabled plugins that have a panel and are available on this system. The
+shell follows the app's theme setting (`light`; anything else is shown dark, until the shell reads the desktop
+theme). A page starts when its panel is first chosen, and stays up after that (its state is kept).
+
+Not yet in the shell: a folder for `"folder": true` panels (the React pane passes the project folder), and
+restart or stop buttons for a page (the Zig core has both).
 
 ## Steps
 

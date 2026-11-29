@@ -6,6 +6,7 @@ const std = @import("std");
 const cmd = @import("commands/root.zig");
 const appcmds = @import("commands/appcmds.zig");
 const plugins = @import("commands/plugins.zig");
+const settings = @import("commands/settings.zig");
 const native_plugins = @import("commands/native_plugins.zig");
 
 /// One process as C sees it. Strings are copied into fixed buffers, NUL-terminated and cut to fit.
@@ -81,27 +82,56 @@ export fn vibe_ui_set_host(overlay: ?native_plugins.OverlayFn, eval: ?native_plu
     native_plugins.shell_eval = eval;
 }
 
-/// How many discovered plugins bring a native library.
-export fn vibe_plugin_native_count() c_int {
+/// How many plugins the shell lists as panels (enabled, with a panel, available).
+export fn vibe_plugin_panel_count() c_int {
     vibe_ui_init();
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
-    const list = plugins.nativePlugins(arena.allocator()) catch return -1;
+    const list = plugins.panelPlugins(arena.allocator()) catch return -1;
     return @intCast(list.len);
 }
 
-/// The id and panel title of the native plugin at `index` (copied into the buffers). Returns 0, or -1 when out of range.
-export fn vibe_plugin_native_info(index: usize, id: [*]u8, id_cap: usize, title: [*]u8, title_cap: usize) c_int {
+/// The id and panel title of the panel at `index`. `kind` is 1 for a native panel (drawn by its library), 2 for a
+/// page (its sidecar's web page). Returns 0, or -1 when out of range.
+export fn vibe_plugin_panel_info(index: usize, id: [*]u8, id_cap: usize, title: [*]u8, title_cap: usize, kind: *c_int) c_int {
     vibe_ui_init();
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
-    const list = plugins.nativePlugins(arena.allocator()) catch return -1;
+    const list = plugins.panelPlugins(arena.allocator()) catch return -1;
     if (index >= list.len) return -1;
     const p = list[index];
     const shown = if (p.manifest.panel) |panel| panel.title else p.manifest.name;
     copyTo(id[0..id_cap], p.manifest.id);
     copyTo(title[0..title_cap], shown);
+    kind.* = if (p.manifest.native != null) 1 else if (p.manifest.sidecar != null) 2 else 0;
     return 0;
+}
+
+/// Starts the page of plugin `id` (its sidecar, if needed) and writes its address to `out`. Returns 0 with the
+/// address, or -1 with the reason in `out`. Blocks while the sidecar starts: call it off the UI thread.
+export fn vibe_plugin_page_url(id: [*:0]const u8, dark: c_int, out: [*]u8, cap: usize) c_int {
+    vibe_ui_init();
+    var arena = std.heap.ArenaAllocator.init(cmd.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = plugins.pageUrl(a, std.mem.span(id), dark != 0);
+    if (result.url) |url| {
+        copyTo(out[0..cap], url);
+        return 0;
+    }
+    copyTo(out[0..cap], result.message);
+    return -1;
+}
+
+/// Stops the sidecars the app started (the app is closing).
+export fn vibe_plugin_stop_all() void {
+    plugins.stopAll();
+}
+
+/// Stops sidecars a previous run left behind. Call once, before the panels are listed.
+export fn vibe_plugin_warm_up() void {
+    vibe_ui_init();
+    plugins.warmUp();
 }
 
 /// Creates the panel of the native plugin `id` (hidden until framed). Returns 0 on success, -1 otherwise.
@@ -124,4 +154,11 @@ export fn vibe_plugin_native_open(id: [*:0]const u8) c_int {
 /// Places the open panel of plugin `id` over the window at (x, y), in CSS pixels; hidden when `visible` is 0.
 export fn vibe_plugin_native_frame(id: [*:0]const u8, x: f64, y: f64, width: f64, height: f64, visible: c_int) void {
     native_plugins.frameNative(std.mem.span(id), x, y, width, height, visible != 0);
+}
+
+/// 1 when the app's theme is dark (the setting "light" is the only light one; "system" is shown dark until the
+/// shell follows the desktop's theme).
+export fn vibe_app_prefers_dark() c_int {
+    vibe_ui_init();
+    return if (std.mem.eql(u8, settings.get().theme, "light")) 0 else 1;
 }

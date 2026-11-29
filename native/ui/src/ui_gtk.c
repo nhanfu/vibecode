@@ -5,6 +5,7 @@
 
 #include <gtk/gtk.h>
 #include <graphene.h>
+#include <webkit/webkit.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,10 +28,14 @@ typedef struct {
 void vibe_ui_init(void);
 int vibe_app_snapshot(CProc *procs, size_t cap, CTotals *totals);
 void vibe_ui_set_host(void *(*overlay)(void), void (*eval)(const char *script));
-int vibe_plugin_native_count(void);
-int vibe_plugin_native_info(size_t index, char *id, size_t id_cap, char *title, size_t title_cap);
+int vibe_plugin_panel_count(void);
+int vibe_plugin_panel_info(size_t index, char *id, size_t id_cap, char *title, size_t title_cap, int *kind);
+int vibe_plugin_page_url(const char *id, int dark, char *out, size_t cap);
+void vibe_plugin_stop_all(void);
+void vibe_plugin_warm_up(void);
 int vibe_plugin_native_open(const char *id);
 void vibe_plugin_native_frame(const char *id, double x, double y, double width, double height, int visible);
+int vibe_app_prefers_dark(void);
 
 #define MAX_PROCS 4096
 #define METER_TICK_MS 1000
@@ -365,24 +370,33 @@ static gboolean on_main_key(GtkEventControllerKey *c, guint key, guint code, Gdk
     return FALSE;
 }
 
-// ---- plugins: the shell is their host (docs/plugins.md, "native") ----
+// ---- panels: the shell is their host (docs/plugins.md) ----
+// A native plugin draws its own panel: its library adds it to the window's overlay and the shell places it. A
+// page plugin is its sidecar's web page, shown in a WebKitGTK view on the content area. The status line in the
+// content area (chosen panel, starting, error) is native too.
 
-#define MAX_PLUGINS 32
+#define MAX_PANELS 32
+#define PANEL_KIND_NATIVE 1
+#define PANEL_KIND_PAGE 2
 
 typedef struct {
     char id[64];
     char title[64];
-} PluginEntry;
+    int kind;
+    GtkWidget *web;   // page panels: the WebKitGTK view, made when the page first loads
+    int starting;     // page panels: the sidecar is starting
+    char error[512];  // page panels: why the page could not start ("" when it did)
+} Panel;
 
-static PluginEntry g_plugins[MAX_PLUGINS];
-static int g_plugin_count;
+static Panel g_panels[MAX_PANELS];
+static int g_panel_count;
 static int g_active = -1;
 static int g_frame_known;
 static double g_frame[4];
 
-static GtkWidget *g_overlay;  // the window's GtkOverlay: plugin panels are added here
-static GtkWidget *g_slot;     // the area a plugin panel fills
-static GtkWidget *g_empty;    // shown when no panel is chosen
+static GtkWidget *g_overlay;  // the window's GtkOverlay: native panels are added here
+static GtkWidget *g_slot;     // the content area: page views are added here, status on top
+static GtkWidget *g_status;   // the status line: nothing chosen, starting, or an error
 static GtkWidget *g_list;     // the panels in the sidebar
 
 // What a plugin gets as its host (vibe_host): the overlay to add its panel to, and script calls. The page-based
@@ -398,62 +412,157 @@ void *zero_native_gtk_app_overlay(void) { return NULL; }
 void zero_native_gtk_app_eval(const char *script) __attribute__((weak));
 void zero_native_gtk_app_eval(const char *script) { (void)script; }
 
-static void frame_active(int visible) {
-    if (g_active < 0) return;
-    vibe_plugin_native_frame(g_plugins[g_active].id, g_frame[0], g_frame[1], g_frame[2], g_frame[3], visible);
+static void hide_native_frame(const Panel *p) {
+    vibe_plugin_native_frame(p->id, 0, 0, 0, 0, 0);
 }
 
-// Runs every frame: keeps the active panel on the content area. Sends a new frame only when the area moved.
+// Runs every frame: keeps the active native panel on the content area. Sends a new frame only when the area moved.
 static gboolean on_slot_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
     (void)w; (void)clock; (void)data;
-    if (g_active < 0) return G_SOURCE_CONTINUE;
+    if (g_active < 0 || g_panels[g_active].kind != PANEL_KIND_NATIVE) return G_SOURCE_CONTINUE;
     graphene_rect_t r;
     if (!gtk_widget_compute_bounds(g_slot, g_overlay, &r)) return G_SOURCE_CONTINUE;
     double now[4] = {graphene_rect_get_x(&r), graphene_rect_get_y(&r), graphene_rect_get_width(&r), graphene_rect_get_height(&r)};
     if (g_frame_known && memcmp(now, g_frame, sizeof now) == 0) return G_SOURCE_CONTINUE;
     memcpy(g_frame, now, sizeof now);
     g_frame_known = 1;
-    frame_active(1);
+    vibe_plugin_native_frame(g_panels[g_active].id, now[0], now[1], now[2], now[3], 1);
     return G_SOURCE_CONTINUE;
 }
 
-static void show_plugin(int index) {
+static void set_status(const char *text) {
+    gtk_label_set_text(GTK_LABEL(g_status), text);
+    gtk_widget_set_visible(g_status, TRUE);
+}
+
+// The status line is shown unless the panel is a native one or its page is up.
+static void refresh_status(int index) {
+    const Panel *p = &g_panels[index];
+    if (p->kind == PANEL_KIND_NATIVE || (p->web && !p->starting)) {
+        gtk_widget_set_visible(g_status, FALSE);
+        return;
+    }
+    if (p->error[0]) {
+        set_status(p->error);
+    } else {
+        char text[160];
+        snprintf(text, sizeof text, "Starting %s…", p->title);
+        set_status(text);
+    }
+}
+
+typedef struct {
+    char id[64];
+    int index;
+    int dark;
+    int ok;
+    char text[1024];
+} PageJob;
+
+static gboolean page_ready(gpointer data);
+
+// One long-lived worker runs every page start. A sidecar is spawned from this thread and dies when it exits (its
+// parent-death signal), so the thread must outlive the sidecars: it stops only at shutdown (a NULL job).
+static GAsyncQueue *g_page_queue;
+
+static gpointer page_worker(gpointer data) {
+    (void)data;
+    for (;;) {
+        PageJob *job = g_async_queue_pop(g_page_queue);
+        if (!job) break;
+        job->ok = vibe_plugin_page_url(job->id, job->dark, job->text, sizeof job->text) == 0;
+        g_idle_add(page_ready, job);
+    }
+    return NULL;
+}
+
+static gboolean page_ready(gpointer data) {
+    PageJob *job = data;
+    Panel *p = &g_panels[job->index];
+    p->starting = 0;
+    if (job->ok) {
+        p->error[0] = 0;
+        if (!p->web) {
+            p->web = GTK_WIDGET(webkit_web_view_new());
+            gtk_widget_set_hexpand(p->web, TRUE);
+            gtk_widget_set_vexpand(p->web, TRUE);
+            gtk_overlay_add_overlay(GTK_OVERLAY(g_slot), p->web);
+        }
+        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(p->web), job->text);
+        gtk_widget_set_visible(p->web, g_active == job->index);
+    } else {
+        snprintf(p->error, sizeof p->error, "%s", job->text);
+    }
+    if (g_active == job->index) refresh_status(job->index);
+    g_free(job);
+    return G_SOURCE_REMOVE;
+}
+
+static void start_page(int index) {
+    Panel *p = &g_panels[index];
+    p->starting = 1;
+    p->error[0] = 0;
+    PageJob *job = g_new0(PageJob, 1);
+    snprintf(job->id, sizeof job->id, "%s", p->id);
+    job->index = index;
+    job->dark = vibe_app_prefers_dark();
+    g_async_queue_push(g_page_queue, job);
+}
+
+static void show_panel(int index) {
     if (g_active >= 0 && g_active != index) {
-        frame_active(0);
+        const Panel *old = &g_panels[g_active];
+        if (old->kind == PANEL_KIND_NATIVE) hide_native_frame(old);
+        else if (old->web) gtk_widget_set_visible(old->web, FALSE);
     }
     g_active = index;
     g_frame_known = 0;
-    gtk_widget_set_visible(g_empty, index < 0);
-    if (index >= 0) gtk_widget_set_visible(g_slot, TRUE);
+    if (index < 0) {
+        set_status("Choose a panel on the left");
+        return;
+    }
+    Panel *p = &g_panels[index];
+    if (p->kind == PANEL_KIND_PAGE) {
+        if (p->web) gtk_widget_set_visible(p->web, TRUE);
+        else if (!p->starting) start_page(index);
+    }
+    refresh_status(index);
 }
 
 static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer data) {
     (void)box; (void)data;
-    show_plugin(gtk_list_box_row_get_index(row));
+    show_panel(gtk_list_box_row_get_index(row));
 }
 
-static void load_plugins(void) {
-    g_plugin_count = vibe_plugin_native_count();
-    if (g_plugin_count > MAX_PLUGINS) g_plugin_count = MAX_PLUGINS;
-    for (int i = 0; i < g_plugin_count; i++) {
-        PluginEntry *e = &g_plugins[i];
-        if (vibe_plugin_native_info((size_t)i, e->id, sizeof e->id, e->title, sizeof e->title) != 0) {
-            e->id[0] = e->title[0] = 0;
-            continue;
+static void load_panels(void) {
+    g_panel_count = vibe_plugin_panel_count();
+    if (g_panel_count > MAX_PANELS) g_panel_count = MAX_PANELS;
+    int shown = 0;
+    for (int i = 0; i < g_panel_count; i++) {
+        Panel *p = &g_panels[shown];
+        int kind = 0;
+        if (vibe_plugin_panel_info((size_t)i, p->id, sizeof p->id, p->title, sizeof p->title, &kind) != 0) continue;
+        p->kind = kind;
+        if (p->kind == PANEL_KIND_NATIVE && vibe_plugin_native_open(p->id) != 0) {
+            fprintf(stderr, "plugin %s: its panel could not be opened\n", p->id);
         }
-        if (vibe_plugin_native_open(e->id) != 0) fprintf(stderr, "plugin %s: its panel could not be opened\n", e->id);
-        GtkWidget *row = gtk_label_new(e->title);
+        GtkWidget *row = gtk_label_new(p->title);
         gtk_label_set_xalign(GTK_LABEL(row), 0.0f);
         gtk_widget_set_margin_start(row, 12);
         gtk_widget_set_margin_top(row, 8);
         gtk_widget_set_margin_bottom(row, 8);
         gtk_list_box_append(GTK_LIST_BOX(g_list), row);
+        shown++;
     }
+    g_panel_count = shown;
 }
 
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
+    vibe_plugin_warm_up();
     vibe_ui_set_host(shell_overlay, shell_eval);
+    g_page_queue = g_async_queue_new();
+    g_thread_unref(g_thread_new("vibe-page", page_worker, NULL));
 
     g_window = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(g_window), "VIBE CODE");
@@ -483,11 +592,15 @@ static void on_activate(GtkApplication *app, gpointer data) {
     g_slot = gtk_overlay_new();
     gtk_widget_set_hexpand(g_slot, TRUE);
     gtk_widget_set_vexpand(g_slot, TRUE);
-    g_empty = gtk_label_new("Choose a panel on the left");
-    gtk_widget_add_css_class(g_empty, "dim-label");
-    gtk_widget_set_hexpand(g_empty, TRUE);
-    gtk_widget_set_vexpand(g_empty, TRUE);
-    gtk_overlay_set_child(GTK_OVERLAY(g_slot), g_empty);
+    GtkWidget *blank = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(blank, TRUE);
+    gtk_widget_set_vexpand(blank, TRUE);
+    gtk_overlay_set_child(GTK_OVERLAY(g_slot), blank);
+    g_status = gtk_label_new("");
+    gtk_widget_add_css_class(g_status, "dim-label");
+    gtk_widget_set_halign(g_status, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(g_status, GTK_ALIGN_CENTER);
+    gtk_overlay_add_overlay(GTK_OVERLAY(g_slot), g_status);
     gtk_widget_add_tick_callback(g_slot, on_slot_tick, NULL, NULL);
 
     gtk_box_append(GTK_BOX(body), side);
@@ -496,7 +609,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_window_set_child(GTK_WINDOW(g_window), g_overlay);
 
     build_tree_window(app);
-    load_plugins();
+    load_panels();
 
     GtkEventController *keys = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
@@ -507,11 +620,19 @@ static void on_activate(GtkApplication *app, gpointer data) {
     on_tick(NULL);
     g_timeout_add(METER_TICK_MS, on_tick, NULL);
 
-    if (g_plugin_count > 0) {
+    if (g_panel_count > 0) {
         GtkListBoxRow *first = gtk_list_box_get_row_at_index(GTK_LIST_BOX(g_list), 0);
         gtk_list_box_select_row(GTK_LIST_BOX(g_list), first);
-        show_plugin(0);
+        show_panel(0);
+    } else {
+        show_panel(-1);
     }
+}
+
+static void on_shutdown(GApplication *app, gpointer data) {
+    (void)app; (void)data;
+    g_async_queue_push(g_page_queue, NULL);
+    vibe_plugin_stop_all();
 }
 
 // Entry point called from ui/src/main.zig.
@@ -519,6 +640,7 @@ int vibe_ui_main(int argc, char **argv) {
     vibe_ui_init();
     GtkApplication *app = gtk_application_new("vn.tinjs.vibecode.ui", G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
+    g_signal_connect(app, "shutdown", G_CALLBACK(on_shutdown), NULL);
     int status = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
     return status;

@@ -21,8 +21,6 @@ export const api = {
     start: (id: string, light?: boolean): Promise<{ url: string; settings?: string }> => invoke('plugin_start', { id, light: light ?? null }),
     /** the plugin's settings file (created when missing) */
     settingsFile: (id: string): Promise<string> => invoke('plugin_settings_file', { id }),
-    /** opens the plugin's launch command in its own window (detached from the app) */
-    launch: (id: string): Promise<void> => invoke('plugin_launch', { id }),
     stop: (id: string): Promise<void> => invoke('plugin_stop', { id }),
     restart: (id: string): Promise<void> => invoke('plugin_restart', { id }),
     /** turn on / off, or choose whether it starts with the app */

@@ -102,6 +102,7 @@ pub fn build(b: *std.Build) void {
     ui_mod.addImport("ui_bridge", bridge_mod);
     ui_mod.addCSourceFile(.{ .file = b.path("ui/src/ui_gtk.c"), .flags = &.{ "-std=c11", "-Wno-deprecated-declarations" } });
     ui_mod.linkSystemLibrary("gtk4", .{});
+    ui_mod.linkSystemLibrary("webkitgtk-6.0", .{});
     ui_mod.link_libc = true;
     const ui_exe = b.addExecutable(.{ .name = "vibe-ui", .root_module = ui_mod });
     const ui_step = b.step("ui", "Build the native UI (GTK4)");
