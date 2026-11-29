@@ -447,8 +447,15 @@ Checked with screenshots in light and dark.
 Done: Ctrl+PgUp/PgDn (tabs), Ctrl+Shift+PgUp/PgDn (move the tab), F6 and Alt+D (address bar), Alt+Home (start page);
 accessible names on the icon buttons and the tabs; arrow keys, Home, End, Enter and Delete on a focused tab, with a
 visible focus ring; visible focus on the internal pages, `lang`, and reduced motion; New Tab shortcuts can be removed
-(Settings > New tab restores them). `browser-ctl` gained `type`, `viewsource`, `devtools` and `theme`.
-Not done: Ctrl+P (the engine has no print handler for the off-screen view; it needs CEF's print support), the
-"add shortcut" tile, a real-pointer check of the drag and drop items (tabs, bookmarks) and the bookmark right-click
-menu, and everything listed under "unverified" in 10.6-10.8 (file picker, non-Latin layouts, theme change in the running
-app). These need a real desktop session.
+(Settings > New tab restores them) and added (the "Add shortcut" tile; the user's own come first); Ctrl+P prints the
+page to a PDF in the download folder (CEF PrintToPDF; the downloads bubble offers Open and Show in folder; also in the
+menu). `browser-ctl` gained `type`, `print`, `viewsource`, `devtools` and `theme`.
+
+Checked with a real (synthetic X) pointer and keyboard under Xvfb, using XTest from a small script: tab drag reorders
+(and shows the tab as the drag image); the bookmark right-click menu opens and Remove works; dragging a bookmark
+reorders; Ctrl+PgUp/PgDn go to the previous/next tab and wrap; Backspace removes the inline completion and Enter opens the
+completed address.
+
+Still unverified, because it needs a real desktop session: the file chooser (GtkFileDialog closes at once under Xvfb),
+shortcuts on a non-Latin keyboard layout, a theme change while the whole app runs (checked only through the plugin's own
+socket), and the report of the address bar placeholder clipped at the top (not reproduced).
