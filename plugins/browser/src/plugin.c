@@ -741,7 +741,8 @@ static gboolean bg_refresh_timeout(gpointer d) {
     while ((n = g_dir_read_name(dd))) {
       char *f = g_build_filename(dir, n, NULL);
       GStatBuf st;
-      if (g_str_has_suffix(n, ".jpg") && g_stat(f, &st) == 0 && st.st_mtime > newest) newest = st.st_mtime;
+      /* only <yyyymmdd>.jpg counts: an old bg.jpg from a previous version must not delay the next fetch */
+      if (g_str_has_suffix(n, ".jpg") && strlen(n) == 12 && g_stat(f, &st) == 0 && st.st_mtime > newest) newest = st.st_mtime;
       g_free(f);
     }
     g_dir_close(dd);
