@@ -442,3 +442,13 @@ Checked with screenshots in light and dark.
 - C4 permissions: a bubble under the padlock (one at a time, queued), Allow / Block, "Remember for this site" (kept per permission kind in the settings; a remembered choice answers at once); withdrawn requests close it. Checked with a geolocation request.
 - C1 bookmarks: what does not fit goes behind a ">>" button (checked with 19 bookmarks); dragging a bookmark reorders (not checked: no pointer under Xvfb).
 - C5 tabs: an accent marker shows where the dragged tab would go, and the tab itself is the drag image (not checked: same reason). Pinned tabs already stayed in front.
+
+### 10.15 Wave 5 and the end of the plan
+Done: Ctrl+PgUp/PgDn (tabs), Ctrl+Shift+PgUp/PgDn (move the tab), F6 and Alt+D (address bar), Alt+Home (start page);
+accessible names on the icon buttons and the tabs; arrow keys, Home, End, Enter and Delete on a focused tab, with a
+visible focus ring; visible focus on the internal pages, `lang`, and reduced motion; New Tab shortcuts can be removed
+(Settings > New tab restores them). `browser-ctl` gained `type`, `viewsource`, `devtools` and `theme`.
+Not done: Ctrl+P (the engine has no print handler for the off-screen view; it needs CEF's print support), the
+"add shortcut" tile, a real-pointer check of the drag and drop items (tabs, bookmarks) and the bookmark right-click
+menu, and everything listed under "unverified" in 10.6-10.8 (file picker, non-Latin layouts, theme change in the running
+app). These need a real desktop session.

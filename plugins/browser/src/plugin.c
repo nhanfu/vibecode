@@ -439,7 +439,10 @@ static const char *PAGE_STYLE =
   ".err .code{color:var(--mut);font-size:12px;margin-top:-6px}\n"
   "details{margin-top:24px;border-top:1px solid var(--line);padding-top:14px}\n"
   "summary{cursor:pointer;color:var(--acc);font-weight:500}\n"
-  ".empty{color:var(--mut);padding:12px 8px}\n";
+  ".empty{color:var(--mut);padding:12px 8px}\n"
+  "a:focus-visible,summary:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:8px}\n"
+  ".search:focus-within,.filter:focus{box-shadow:0 0 0 2px var(--acc)}\n"
+  "@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}\n";
 
 /* "Today", "Yesterday" or the full date, for grouping the history list. */
 static char *day_label(gint64 when) {
@@ -682,9 +685,9 @@ static char *bg_data_uri(char **caption) {
 }
 
 static char *page_html(const char *name, const char *query) {
-  GString *o = g_string_new(look_dark ? "<!doctype html><html data-theme='dark'><head><meta charset='utf-8'>"
+  GString *o = g_string_new(look_dark ? "<!doctype html><html lang='en' data-theme='dark'><head><meta charset='utf-8'>"
                                         "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='color-scheme' content='light dark'>"
-                            : "<!doctype html><html data-theme='light'><head><meta charset='utf-8'>"
+                            : "<!doctype html><html lang='en' data-theme='light'><head><meta charset='utf-8'>"
                               "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='color-scheme' content='light dark'>");
   const char *title_text = g_strcmp0(name, "newtab") == 0 ? "New Tab"
       : g_strcmp0(name, "history") == 0 ? "History"
