@@ -344,3 +344,39 @@ Not a result of wave 2: with Xvfb and the software renderer the browser's main t
 in the build before wave 2 too (an empty GTK4 window does not). The app on a real desktop does not. It is a test
 environment effect that is not understood: a first look with `LD_PRELOAD` counters shows GTK-internal zero-interval
 timeouts at about 60 a second, not our code. Check on a real desktop before wave 3.
+
+### 10.8 Status of wave 3 (the five visual points)
+
+Built and checked in Xvfb with `vibe-browser` (light and dark), and the app side checked end to end (see the last item):
+1. The tab-search drop-down at the left is gone (button, popover and `tabsearch_*` code). `tab_space` is now 56.
+2. Rounder tabs: top corners radius 12, concave feet are quarter circles of radius 10 (cairo arcs instead of bezier
+   curves); the shape scales down in narrow tabs (pinned, many tabs). The close button is 16 px and the content keeps
+   18 px from the sides (foot + 8), so it no longer touches the curve; a tab narrower than 80 px shows its icon alone,
+   centred, with no close button. The close button has the muted text colour (it was nearly invisible in light).
+3. The "+" button follows the last tab: the strip is as wide as its tabs (natural width), a spacer fills the rest; on
+   overflow the strip scrolls and "+" stays at the right. A drop past the last tab still moves a tab last (the drop
+   target is the whole row now); a double-click on the spacer opens a tab.
+4. Thin icons: `plugins/browser/icons/` (Material paths, Apache-2.0, 24 px, `-symbolic` so GTK colours them): back,
+   forward, reload, close, add, star. The reload button becomes a stop button (an X) while a page loads; a bookmarked
+   page has an accent-coloured filled star.
+5. Pages follow the app's theme. The dark-look button and the GSettings-only lookup are gone from the toolbar logic:
+   - The plugin exports an optional `vibe_plugin_set_theme(dark)` (documented in `vibe_plugin.h`; ABI structs are not
+     changed, so plugins without it are fine). The host calls it when it loads a plugin, before the panel opens, and from
+     `appSetSettings` when the theme setting changes (`native_plugins.setThemeAll`; the list of entry points is append-only
+     and read with acquire/release, no lock). "light" is light, every other value is dark, as the app's own
+     `vibe_app_prefers_dark` already said.
+   - The engine puts every view in the theme through the DevTools protocol (`Emulation.setEmulatedMedia` with
+     prefers-color-scheme, and `Emulation.setAutoDarkModeOverride` for dark): sites with a dark style use it; sites
+     without one are darkened. It applies to new views and to the open ones at once, without reloading them. The auto
+     dark mode worked on this CEF build, so the fallback of the plan (a command line switch) was not needed.
+   - The panel's palette, the internal pages (the open ones are reloaded) and the web content change together.
+   - `vibe-browser --theme light|dark|system` (default: the desktop's, read from GTK, and followed when it changes).
+     `browser-ctl`'s socket has `theme light|dark` to try a switch.
+   - Checked: panel and pages light and dark; a switch while running (panel, page without reload, open New Tab page);
+     the app (own D-Bus session) with the setting `light` gives pages that see `prefers-color-scheme: light`, with `dark`
+     gives `dark`. Not checked: changing the theme through the app's `appSetSettings` while it runs (compiled, and it
+     calls the same function the socket command does); the app's window itself showed black under Xvfb, which is why the
+     app was checked through the plugin's socket and not by a screenshot.
+
+Left for wave 4 (seen again in the screenshots): the empty bookmarks bar still takes 40 px under the toolbar; the
+padlock on internal pages; the address bar of a `view-source:` tab.

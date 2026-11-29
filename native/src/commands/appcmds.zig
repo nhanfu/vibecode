@@ -3,6 +3,7 @@
 const std = @import("std");
 const cmd = @import("root.zig");
 const settings = @import("settings.zig");
+const native_plugins = @import("native_plugins.zig");
 
 // ---------------- settings ----------------
 
@@ -28,6 +29,8 @@ pub fn appSetSettings(invocation: cmd.Invocation, output: []u8) ![]const u8 {
         else => return cmd.fail(output, "patch must be an object"),
     }
     const next = settings.update(clean) catch |err| return cmd.fail(output, @errorName(err));
+    // A native plugin that follows the theme (the browser) is told the new one at once.
+    if (clean.contains("theme")) native_plugins.setThemeAll(!std.mem.eql(u8, next.theme, "light"));
     return cmd.json(output, next);
 }
 

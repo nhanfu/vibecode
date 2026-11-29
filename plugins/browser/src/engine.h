@@ -115,6 +115,9 @@ void engine_set_nav_filter(EngineNavFilter fn, void *user);
 void engine_set_page_provider(EnginePageProvider fn, void *user);
 void engine_set_block_filter(EngineBlockFilter fn, void *user);
 void engine_set_download_dir(const char *dir);
+/* The theme of the pages: dark or light. Sites that have a dark style (prefers-color-scheme) use it; sites that have
+ * none are darkened by the engine's automatic dark mode. Applies to every view, open and future. */
+void engine_set_dark(gboolean dark);
 
 void engine_permission_answer(guint64 request_id, gboolean allow);
 /* lets the certificate for host through in every view (the user chose "continue") */

@@ -28,4 +28,9 @@ int vibe_panel_open(char **argv);
 /* Places the panel over the window at (x, y) with the size, in CSS pixels; hidden when not visible. */
 void vibe_panel_frame(double x, double y, double width, double height, int visible);
 
+/* Optional (any ABI): the app's theme, 1 for dark and 0 for light. The host looks this function up and calls it when
+ * the plugin is loaded (before vibe_panel_open) and whenever the theme setting changes; a plugin without it simply never
+ * hears about the theme. It may be called from any thread: a plugin hands the work to its own UI thread. */
+void vibe_plugin_set_theme(int dark);
+
 #endif

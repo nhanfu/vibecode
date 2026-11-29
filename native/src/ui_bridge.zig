@@ -163,7 +163,7 @@ export fn vibe_plugin_native_frame(id: [*:0]const u8, x: f64, y: f64, width: f64
 /// shell follows the desktop's theme).
 export fn vibe_app_prefers_dark() c_int {
     vibe_ui_init();
-    return if (std.mem.eql(u8, settings.get().theme, "light")) 0 else 1;
+    return native_plugins.appDark();
 }
 
 /// Runs the command `name` (commands/registry.zig) with the JSON `payload` and writes its JSON answer to `out`.

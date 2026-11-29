@@ -277,6 +277,7 @@ void* g_block_user = nullptr;
 std::set<std::string> g_allowed_hosts;
 std::map<guint64, PendingPerm> g_perms;
 std::map<guint64, PendingDialog> g_dialogs;
+bool g_dark = false;  // the theme the pages follow (engine_set_dark)
 guint64 g_next_dialog = 1;
 guint64 g_next_media_perm = kMediaPermBase;
 std::map<guint64, DownloadRec> g_downloads;
@@ -338,6 +339,24 @@ const char* cursor_name(cef_cursor_type_t t) {
     case CT_DND_MOVE: return "move";
     default: return "default";
   }
+}
+
+// Puts a browser in the theme: prefers-color-scheme says dark or light, and for dark the engine's automatic dark mode
+// darkens the sites that bring no dark style of their own (DevTools protocol, Emulation domain). UI thread.
+void apply_theme(CefRefPtr<CefBrowser> b) {
+  if (!b) return;
+  CefRefPtr<CefBrowserHost> host = b->GetHost();
+  CefRefPtr<CefDictionaryValue> feature = CefDictionaryValue::Create();
+  feature->SetString("name", "prefers-color-scheme");
+  feature->SetString("value", g_dark ? "dark" : "light");
+  CefRefPtr<CefListValue> features = CefListValue::Create();
+  features->SetDictionary(0, feature);
+  CefRefPtr<CefDictionaryValue> media = CefDictionaryValue::Create();
+  media->SetList("features", features);
+  host->ExecuteDevToolsMethod(0, "Emulation.setEmulatedMedia", media);
+  CefRefPtr<CefDictionaryValue> dark = CefDictionaryValue::Create();
+  if (g_dark) dark->SetBool("enabled", true);  // no parameter removes the override
+  host->ExecuteDevToolsMethod(0, "Emulation.setAutoDarkModeOverride", dark);
 }
 
 std::string uri_encode(const std::string& s) { return CefURIEncode(CefString(s), false).ToString(); }
@@ -957,6 +976,7 @@ void ViewClient::OnAfterCreated(CefRefPtr<CefBrowser> b) {
   browser_id = b->GetIdentifier();
   g_clients[browser_id] = this;
   EngineView* v = view;
+  apply_theme(b);
   if (v && v->hidden) b->GetHost()->WasHidden(true);
   if (v && !std::isnan(v->pending_zoom)) {
     b->GetHost()->SetZoomLevel(std::log(v->pending_zoom) / std::log(kZoomStep));
@@ -1558,6 +1578,13 @@ void engine_shutdown(void) {
   g_app = nullptr;
   g_initialized = false;
   g_context_ready = false;
+}
+
+void engine_set_dark(gboolean dark) {
+  if (g_dark == (dark != FALSE)) return;
+  g_dark = dark != FALSE;
+  for (auto &kv : g_clients)
+    if (kv.second->browser) apply_theme(kv.second->browser);
 }
 
 void engine_set_nav_filter(EngineNavFilter fn, void *user) {

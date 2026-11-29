@@ -7,6 +7,7 @@
 const std = @import("std");
 const cmd = @import("root.zig");
 const plugins = @import("plugins.zig");
+const settings = @import("settings.zig");
 
 const Host = extern struct {
     abi: c_int,
@@ -19,6 +20,9 @@ const Host = extern struct {
 const InitFn = *const fn (*const Host) callconv(.c) c_int;
 const OpenFn = *const fn ([*c][*c]u8) callconv(.c) c_int;
 const FrameFn = *const fn (f64, f64, f64, f64, c_int) callconv(.c) void;
+/// Optional entry point `vibe_plugin_set_theme(dark)`: the app's theme, 1 for dark. A plugin that does not export it
+/// just never hears about the theme. It may be called from any thread, so the plugin hands the work to its own UI thread.
+const ThemeFn = *const fn (c_int) callconv(.c) void;
 
 /// The host functions the native shell provides (native/ui): the window's overlay, and script calls (dropped:
 /// the shell has no page).
@@ -41,6 +45,24 @@ const Loaded = struct {
     open: OpenFn,
     frame: FrameFn,
 };
+
+/// The theme entry points of the loaded plugins. Only ever appended (by the thread that loads a plugin), and read by
+/// whichever thread changes the theme, so the count is published with release/acquire and no lock is needed.
+var theme_fns: [32]?ThemeFn = [_]?ThemeFn{null} ** 32;
+var theme_count: usize = 0;
+
+/// 1 when the app's theme is dark: every setting but "light" ("system" is shown dark until the shell follows the desktop).
+pub fn appDark() c_int {
+    return if (std.mem.eql(u8, settings.get().theme, "light")) 0 else 1;
+}
+
+/// Tells every loaded plugin that has a theme entry point the new theme.
+pub fn setThemeAll(dark: bool) void {
+    const n = @atomicLoad(usize, &theme_count, .acquire);
+    for (theme_fns[0..n]) |maybe| {
+        if (maybe) |f| f(@intFromBool(dark));
+    }
+}
 
 /// Loaded plugin libraries by id. A library stays loaded until the app exits.
 var loaded: std.StringHashMapUnmanaged(Loaded) = .empty;
@@ -67,6 +89,15 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
         .data_dir = data_dir.ptr,
     };
     if (init(host) != 0) return error.InitFailed;
+    // The theme comes before the panel opens, so the panel starts in the app's colours.
+    if (lib.lookup(ThemeFn, "vibe_plugin_set_theme")) |theme_fn| {
+        const n = @atomicLoad(usize, &theme_count, .monotonic);
+        if (n < theme_fns.len) {
+            theme_fns[n] = theme_fn;
+            @atomicStore(usize, &theme_count, n + 1, .release);
+        }
+        theme_fn(appDark());
+    }
 
     const key = try cmd.gpa.dupe(u8, id);
     try loaded.put(cmd.gpa, key, .{ .lib = lib, .open = open_fn, .frame = frame_fn });
