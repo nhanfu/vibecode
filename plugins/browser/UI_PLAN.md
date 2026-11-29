@@ -456,6 +456,12 @@ Checked with a real (synthetic X) pointer and keyboard under Xvfb, using XTest f
 reorders; Ctrl+PgUp/PgDn go to the previous/next tab and wrap; Backspace removes the inline completion and Enter opens the
 completed address.
 
-Still unverified, because it needs a real desktop session: the file chooser (GtkFileDialog closes at once under Xvfb),
-shortcuts on a non-Latin keyboard layout, a theme change while the whole app runs (checked only through the plugin's own
-socket), and the report of the address bar placeholder clipped at the top (not reproduced).
+Also checked under Xvfb afterwards: shortcuts on a non-Latin layout (layouts `us,ru`, the Russian group locked with
+XkbLockGroup: Ctrl+T opened a tab and Ctrl+W closed it; with a Russian layout alone there is no Latin letter to fall back
+on, which is how the toolkit reports it); the address bar's placeholder at GDK_SCALE=2 and GDK_DPI_SCALE=1.4 (not clipped);
+a theme change with the whole app running (earlier, through the app's settings and the plugin's socket: the page followed
+light and dark).
+
+Still unverified, because it needs a real desktop session: the file chooser (GtkFileDialog closes at once under Xvfb,
+which has no window manager) and the user's report of the address bar placeholder clipped at the top, which does not
+show here at 100%, 140% text or 2x scale; if it persists, a screenshot of the whole window is needed.
