@@ -64,3 +64,11 @@ void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(vo
   if (done) done(user, FALSE);
 }
 void engine_view_focus(EngineView *v) { (void)v; }
+void engine_dialog_answer(guint64 request_id, gboolean ok, const char *text) { (void)request_id; (void)ok; (void)text; }
+void engine_file_answer(guint64 request_id, const char *const *paths) { (void)request_id; (void)paths; }
+void engine_view_edit(EngineView *v, EngineEdit cmd) { (void)v; (void)cmd; }
+void engine_view_devtools(EngineView *v, double x, double y) { (void)v; (void)x; (void)y; }
+void engine_view_download(EngineView *v, const char *url) { (void)v; (void)url; }
+void engine_view_exit_fullscreen(EngineView *v) { (void)v; }
+void engine_view_click(EngineView *v, double x, double y, int button) { (void)v; (void)x; (void)y; (void)button; }
+void engine_view_set_hidden(EngineView *v, gboolean hidden) { (void)v; (void)hidden; }

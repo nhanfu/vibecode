@@ -220,3 +220,127 @@ Decisions (not done):
 
 Still open:
 - Popover shadows: Xvfb has no compositor; check on a real desktop.
+
+## 10. Review after the third pass: gaps found, and the work in waves
+
+A code review (plugin.c, store.c, engine_cef.cc) found that the panel looks like Chrome but lacks behaviour a Chrome
+user takes for granted. Each wave ends with screenshots (light and dark, Xvfb), `browser-ctl` checks, and an idle
+CPU check of the panel.
+
+### 10.1 Missing browser behaviour (wave 1)
+- A1 Cursor does not change (no `OnCursorChange`): hand over links, I-beam over text.
+- A2 No page context menu (no `ContextMenuHandler`): back/reload, copy, open link in new tab, save image, inspect.
+- A3 No HTML tooltips (`title=`, no `OnTooltip`).
+- A4 No UI for `alert/confirm/prompt/beforeunload` (no `JSDialogHandler`).
+- A5 No file chooser for `<input type=file>`.
+- A6 No HTML5 fullscreen (the video fullscreen button does nothing).
+- A7 No error page for network errors or a crashed renderer (CEF's plain page, or blank).
+- A8 No DevTools (F12) and no view-source.
+- A9 No middle-click to close a tab, no double-click on the empty strip to open a tab.
+- A10 `localhost:3000` is searched instead of opened (`to_url` needs a dot).
+
+### 10.2 Robustness and speed (wave 2)
+- Dropping any text on the tab strip casts it to `Tab *` (crash): validate the pointer; keep pinned tabs apart.
+- `window.open` without a user gesture opens a tab: block it with a "popup blocked" note.
+- CEF is pumped every 10 ms even when idle: use the external message pump.
+- Background tabs and a hidden panel keep rendering: `WasHidden(true)`.
+- Every sub-resource request hops to the UI thread (`BlockTask`): match on the IO thread, post only on a match.
+- `host_list_has` parses the string list on every call: cache it as a hash set.
+- `sync_toolbar` runs on every load-progress tick: split progress from URL state.
+- History is unbounded and the History page is built on the UI thread (3 GDateTime per row): group by day once, limit.
+- The tab context popover is parented to a tab that `tab_close` frees; engine callbacks may arrive after the Tab is freed.
+- Shortcuts compare the keyval, so they break on non-Latin layouts: use the Latin group.
+
+### 10.3 The five visual points from the user (wave 3)
+1. Remove the tab-search drop-down at the far left (and its popover and `tabsearch_*` leftovers); `tab_space` 88 → about 44.
+2. Rounder tabs (radius 12, concave feet drawn with arcs); close button 16 px with `margin_end = foot + 8`.
+3. The "+" button right after the last tab (no `hexpand` on the scroller; a spacer after it; pinned right on overflow).
+4. Thin back/forward/reload/star/menu icons: our own symbolic SVGs, 2 px stroke, in `plugins/browser/icons/`.
+5. Web content follows the app theme: ABI 3 `vibe_plugin_set_theme(dark)`; the engine sends
+   `Emulation.setEmulatedMedia` (prefers-color-scheme) and `Emulation.setAutoDarkModeOverride` through DevTools on
+   each tab and load; the dark-look button and the GSettings lookup go away. Spike first: the auto-dark override
+   may not work on this CEF build (fallback: `--enable-features=WebContentsForceDark`, restart on change).
+
+### 10.4 Address bar and other parts (wave 4)
+- B1 Padlock: neutral icon for `vibe:` and `about:` pages (now "not secure").
+- B2 First click in the address bar selects everything. B3 Domain bold, rest grey when not editing.
+- B4 Placeholder names the chosen search engine. B6 Starred bookmark in the accent colour. B7 Zoom indicator in the bar.
+- B5 Dropdown: width of the address bar, first row "search or open what was typed", no duplicates, inline completion.
+- C1 Bookmarks bar: overflow ">>" menu, right-click menu, drag to reorder, remembered toggle, only on New Tab by default.
+- C2 Find bar: "2/7", Shift+Enter for previous. C3 Downloads: hide the bubble when the last row is closed; cancel, open, show in folder.
+- C4 Permission prompts as a bubble under the padlock, with "Always allow". C5 Tab drop marker, drag image, pinned tabs stay in front.
+
+### 10.5 Internal pages, shortcuts, accessibility (wave 5)
+- The dark branch of `page_html` lacks the viewport meta; add `color-scheme`; visible focus; New Tab search focused; shortcut tiles with icons.
+- Ctrl+PgUp/PgDn, F6, Ctrl+P, Ctrl+U, F12. Accessible names on icon buttons; arrow keys between tabs.
+
+### 10.6 Status of wave 1
+
+Built and checked in Xvfb (a small harness loads `libvibe-browser.so` as the app does; `browser-ctl` and XTEST clicks
+drive it; screenshots in light and dark):
+- A1 Cursor: the engine passes CEF's cursor type to the page widget (`OnCursorChange` → CSS cursor name). Checked:
+  pointer over a link, text over an input (events seen). The cursor image itself is not in an Xvfb screenshot.
+- A2 Page context menu: our own popover (`RunContextMenu`): link (open in new tab in the background, copy, save as),
+  image, editable (cut, copy, paste, select all), selection (copy, search), plain page (back, forward, reload), and
+  View page source and Inspect. Checked: link menu, editable menu, open in background tab, dark palette.
+- A3 Tooltips: `OnTooltip` sets the widget tooltip; checked on screen ("This is the tooltip"). The tooltip is cleared on
+  an address change.
+- A4 `alert`, `confirm`, `prompt`, "leave site?": checked all three that a page can start by script (alert shows
+  "host says" and OK; confirm returned yes; prompt returned the typed default).
+- A5 File chooser: the event reaches the UI and a `GtkFileDialog` is opened; the answer path (cancel) is checked. The
+  picker itself cannot be checked under Xvfb (GTK dismisses it at once, also in a standalone test), so choosing a file
+  is still to be tried on a real desktop.
+- A6 Page full screen: the bars hide, the video fills the panel, Esc leaves and restores them (checked with
+  `requestFullscreen()` after a real click). Selecting another tab or closing the tab also leaves full screen.
+- A7 Error pages: `vibe:error` with the Chrome wording per error (name not resolved, refused, timed out, reset, no
+  internet, blocked by the filter) and "Aw, Snap!" for a killed renderer; Reload loads the failed address again (also
+  the toolbar Reload); the address bar keeps the failed address. Checked: name not resolved, a killed renderer.
+- A8 View source (Ctrl+U, menu) opens `view-source:URL` in a tab (CEF's own `ViewSource()` opens the system's text
+  editor, so it is not used). F12 and Inspect open CEF's DevTools in its own window (checked: the window appears; it
+  is not docked in the panel).
+- A9 Middle-click closes a tab; double-click on the empty strip opens a tab (both checked with real clicks).
+- A10 `localhost`, `localhost:3000`, `host:port`, IPv4 and `[IPv6]` open as addresses (http for localhost and IPs, https
+  for names); checked `localhost:8777/...`. `view-source:` is kept as typed.
+- The dark branch of the internal pages now has the viewport meta (it was only in the light branch).
+
+Known gaps and notes:
+- Address bar of a `view-source:` tab shows the page's address (the engine reports the underlying URL): wave 4.
+- The panel's popovers and tooltips have a black frame in Xvfb (no compositor), as noted before.
+- Wave 1 does not change the 10 ms pump or the request path: those are wave 2 (see 10.7).
+
+### 10.7 The browser without the app, and the status of wave 2
+
+**vibe-browser** (`tools/standalone.c`, built by `build.sh` into `bin/vibe-browser`, plus `bin/vibe-browser.desktop`):
+the plugin as a program of its own. It opens a window, gives the plugin the window's overlay, follows the window size,
+handles F11 and SIGINT/SIGTERM, and calls `engine_shutdown` on close so cookies and the cache are written. Data folder:
+`--data DIR`, default `~/.local/share/vibe-browser` (one program at a time per folder, so not the app's own folder while
+the app runs). Checked in Xvfb: starts, loads a page through the control socket, exits cleanly on SIGTERM.
+`build.sh` also links the runtime's `Resources/` (icudtl.dat, .pak files), which a fresh build lacked.
+
+Wave 2 (robustness and speed), checked in Xvfb with `vibe-browser`:
+- Message pump: `external_message_pump`. CEF says when it needs its loop (`OnScheduleMessagePumpWork`, any thread); one
+  GLib timeout carries the earliest request, and a 250 ms timer is a safety net. The plugin's 10 ms timer (100 wake-ups
+  a second, always) is gone. Measured with counters: idle, the loop ran 0 to 3 times a second. Alert, confirm, prompt,
+  page loads and tab switches all work with it.
+- Block filter: `OnBeforeResourceLoad` decides on CEF's network thread (`block_mu` guards `blocker_match`'s scratch
+  buffers; `host_list_has` reads a hash set under a lock; `ads_on` is atomic). Before, every request of a page went to
+  the GTK thread and back. A blocked page itself now shows "This page was blocked" (it used to do nothing).
+- `host_list_has`: hash sets built at start and when a list changes, not a settings-file parse per call.
+- Background tabs and a hidden panel: `WasHidden(true)` (`engine_view_set_hidden`); the shown tab of a shown panel
+  paints. Checked: a tab loaded in the background renders when selected; a background tab still answers `eval`.
+- `window.open` without a user gesture is blocked with "Popup blocked: host" in the status bubble (4 s); a click on a
+  `target=_blank` link opens the tab. Checked both.
+- Drop on the tab strip: only the address of one of our tabs is accepted (any other text was cast to a `Tab *`);
+  pinned tabs stay in front. Checked by reading and by build; a real drag of text onto the strip was not tried.
+- Load progress ticks no longer redo the toolbar (`sync_toolbar`, favicon, strip): only the bar moves; the rest runs when
+  loading starts and stops.
+- History: at most 20000 newest entries (the file is trimmed at start and in steps while running); the History page
+  makes a heading only when the calendar day changes (was 3 `GDateTime` per row).
+- The tab's right-click menu is unparented after its signal and with the tab; "Close tab" closes after the menu is gone.
+- Shortcuts use the key's Latin letter when the active layout gives none (Cyrillic, Greek, ...). Checked by build
+  only: no second layout in Xvfb.
+
+Not a result of wave 2: with Xvfb and the software renderer the browser's main thread uses a whole core even when idle,
+in the build before wave 2 too (an empty GTK4 window does not). The app on a real desktop does not. It is a test
+environment effect that is not understood: a first look with `LD_PRELOAD` counters shows GTK-internal zero-interval
+timeouts at about 60 a second, not our code. Check on a real desktop before wave 3.

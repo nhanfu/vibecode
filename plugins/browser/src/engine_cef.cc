@@ -25,6 +25,9 @@
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
+#include "include/cef_context_menu_handler.h"
+#include "include/cef_dialog_handler.h"
+#include "include/cef_jsdialog_handler.h"
 #include "include/cef_display_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_download_item.h"
@@ -221,6 +224,12 @@ struct PendingPerm {
   CefRefPtr<CefPermissionPromptCallback> prompt;
 };
 
+// A JavaScript dialog or a file chooser waiting for the UI's answer.
+struct PendingDialog {
+  CefRefPtr<CefJSDialogCallback> js;
+  CefRefPtr<CefFileDialogCallback> file;
+};
+
 }  // namespace
 
 // One tab: an OSR browser, the widget that paints it, and its controllers.
@@ -241,6 +250,9 @@ struct EngineView {
   int frame_scale = 1;
   double pending_zoom = NAN;
   bool load_when_created = false;  // engine_view_load ran before the browser existed
+  bool hidden = false;             // not on screen: a background tab or a hidden panel
+  int cursor_type = -1;            // the last cursor CEF asked for (skips repeated identical changes)
+  bool fullscreen = false;
 };
 
 namespace {
@@ -264,6 +276,8 @@ EngineBlockFilter g_block_filter = nullptr;
 void* g_block_user = nullptr;
 std::set<std::string> g_allowed_hosts;
 std::map<guint64, PendingPerm> g_perms;
+std::map<guint64, PendingDialog> g_dialogs;
+guint64 g_next_dialog = 1;
 guint64 g_next_media_perm = kMediaPermBase;
 std::map<guint64, DownloadRec> g_downloads;
 CefRefPtr<CefRequestContext> g_private_ctx;
@@ -280,6 +294,54 @@ void perms_add(guint64 id, PendingPerm p) { g_perms[id] = std::move(p); }
 
 std::string canon_internal(const std::string& url);
 
+// The CSS cursor name for a CEF cursor type.
+const char* cursor_name(cef_cursor_type_t t) {
+  switch (t) {
+    case CT_CROSS: return "crosshair";
+    case CT_HAND: return "pointer";
+    case CT_IBEAM: return "text";
+    case CT_WAIT: return "wait";
+    case CT_HELP: return "help";
+    case CT_EASTRESIZE: return "e-resize";
+    case CT_NORTHRESIZE: return "n-resize";
+    case CT_NORTHEASTRESIZE: return "ne-resize";
+    case CT_NORTHWESTRESIZE: return "nw-resize";
+    case CT_SOUTHRESIZE: return "s-resize";
+    case CT_SOUTHEASTRESIZE: return "se-resize";
+    case CT_SOUTHWESTRESIZE: return "sw-resize";
+    case CT_WESTRESIZE: return "w-resize";
+    case CT_NORTHSOUTHRESIZE: return "ns-resize";
+    case CT_EASTWESTRESIZE: return "ew-resize";
+    case CT_NORTHEASTSOUTHWESTRESIZE: return "nesw-resize";
+    case CT_NORTHWESTSOUTHEASTRESIZE: return "nwse-resize";
+    case CT_COLUMNRESIZE: return "col-resize";
+    case CT_ROWRESIZE: return "row-resize";
+    case CT_MIDDLEPANNING:
+    case CT_MIDDLE_PANNING_VERTICAL:
+    case CT_MIDDLE_PANNING_HORIZONTAL: return "all-scroll";
+    case CT_MOVE: return "move";
+    case CT_VERTICALTEXT: return "vertical-text";
+    case CT_CELL: return "cell";
+    case CT_CONTEXTMENU: return "context-menu";
+    case CT_ALIAS: return "alias";
+    case CT_PROGRESS: return "progress";
+    case CT_NODROP:
+    case CT_DND_NONE: return "no-drop";
+    case CT_COPY:
+    case CT_DND_COPY: return "copy";
+    case CT_NONE: return "none";
+    case CT_NOTALLOWED: return "not-allowed";
+    case CT_ZOOMIN: return "zoom-in";
+    case CT_ZOOMOUT: return "zoom-out";
+    case CT_GRAB: return "grab";
+    case CT_GRABBING: return "grabbing";
+    case CT_DND_MOVE: return "move";
+    default: return "default";
+  }
+}
+
+std::string uri_encode(const std::string& s) { return CefURIEncode(CefString(s), false).ToString(); }
+
 class ViewClient : public CefClient,
                    public CefLifeSpanHandler,
                    public CefLoadHandler,
@@ -289,7 +351,10 @@ class ViewClient : public CefClient,
                    public CefRenderHandler,
                    public CefFindHandler,
                    public CefPermissionHandler,
-                   public CefDownloadHandler {
+                   public CefDownloadHandler,
+                   public CefContextMenuHandler,
+                   public CefJSDialogHandler,
+                   public CefDialogHandler {
  public:
   ViewClient(EngineView* v, const EngineEvents& events) : view(v), ev(events) {}
 
@@ -313,6 +378,9 @@ class ViewClient : public CefClient,
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+  CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
 
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame> f, CefProcessId source,
                                 CefRefPtr<CefProcessMessage> message) override;
@@ -321,12 +389,12 @@ class ViewClient : public CefClient,
   void OnAfterCreated(CefRefPtr<CefBrowser> b) override;
   void OnBeforeClose(CefRefPtr<CefBrowser> b) override;
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, const CefString& target_url,
-                     const CefString&, cef_window_open_disposition_t, bool, const CefPopupFeatures&,
+                     const CefString&, cef_window_open_disposition_t, bool user_gesture, const CefPopupFeatures&,
                      CefWindowInfo&, CefRefPtr<CefClient>&, CefBrowserSettings&,
                      CefRefPtr<CefDictionaryValue>&, bool*) override {
     EngineView* v = view;
     std::string url = target_url.ToString();
-    if (v && ev.new_view_request && !url.empty()) ev.new_view_request(ev.user, v, url.c_str());
+    if (v && ev.new_view_request && !url.empty()) ev.new_view_request(ev.user, v, url.c_str(), user_gesture);
     return true;  // cancelled: the UI opens a tab for the URL
   }
 
@@ -351,6 +419,7 @@ class ViewClient : public CefClient,
     EngineView* v = view;
     if (!v) return;
     v->uri = u;
+    if (v->widget) gtk_widget_set_tooltip_text(v->widget, nullptr);  // the old page's tooltip must not stay
     if (ev.address_changed) ev.address_changed(ev.user, v, v->uri.c_str());
   }
   void OnTitleChange(CefRefPtr<CefBrowser>, const CefString& title) override {
@@ -390,7 +459,7 @@ class ViewClient : public CefClient,
     return this;
   }
 
-  // IO thread: blocking decisions run on the UI thread through a task.
+  // IO thread: the block filter answers at once.
   ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
                                    CefRefPtr<CefCallback> callback) override;
   CefRefPtr<CefResponseFilter> GetResourceResponseFilter(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
@@ -421,6 +490,131 @@ class ViewClient : public CefClient,
   }
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList& dirty_rects, const void* buffer,
                int width, int height) override;
+
+  // Cursor, tooltip, full screen: the widget shows the page's cursor and tooltip; the UI hides its bars in full screen.
+  bool OnCursorChange(CefRefPtr<CefBrowser>, CefCursorHandle, cef_cursor_type_t type, const CefCursorInfo&) override {
+    EngineView* v = view;
+    if (!v || !v->widget) return true;
+    if (v->cursor_type == static_cast<int>(type)) return true;
+    v->cursor_type = static_cast<int>(type);
+    gtk_widget_set_cursor_from_name(v->widget, cursor_name(type));
+    return true;
+  }
+  bool OnTooltip(CefRefPtr<CefBrowser>, CefString& text) override {
+    EngineView* v = view;
+    if (!v || !v->widget) return true;
+    std::string t = text.ToString();
+    gtk_widget_set_tooltip_text(v->widget, t.empty() ? nullptr : t.c_str());
+    if (!t.empty()) gtk_widget_trigger_tooltip_query(v->widget);
+    return true;
+  }
+  void OnFullscreenModeChange(CefRefPtr<CefBrowser>, bool fullscreen) override {
+    EngineView* v = view;
+    if (!v) return;
+    v->fullscreen = fullscreen;
+    if (ev.fullscreen_changed) ev.fullscreen_changed(ev.user, v, fullscreen);
+  }
+
+  // Load errors and a crashed page get our own page (vibe:error), in the same palette as the other pages.
+  void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode code, const CefString& text,
+                   const CefString& failed_url) override {
+    if (!frame->IsMain() || code == ERR_ABORTED) return;
+    std::string url = failed_url.ToString();
+    if (url.compare(0, 5, "vibe:") == 0) return;
+    frame->LoadURL(CefString("vibe:error?code=" + std::to_string(static_cast<int>(code)) +
+                             "&text=" + uri_encode(text.ToString()) + "&url=" + uri_encode(url)));
+  }
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser> b, TerminationStatus, int, const CefString&) override {
+    EngineView* v = view;
+    if (!v) return;
+    CefRefPtr<CefFrame> f = b->GetMainFrame();
+    if (f) f->LoadURL(CefString("vibe:error?kind=crash&url=" + uri_encode(v->uri)));
+  }
+
+  // JavaScript dialogs: the UI shows them and answers through engine_dialog_answer.
+  bool OnJSDialog(CefRefPtr<CefBrowser>, const CefString& origin_url, JSDialogType type, const CefString& message,
+                  const CefString& default_prompt, CefRefPtr<CefJSDialogCallback> callback,
+                  bool& suppress_message) override {
+    EngineView* v = view;
+    if (!v || !ev.js_dialog) {
+      suppress_message = true;
+      return false;
+    }
+    EngineDialogKind kind = type == JSDIALOGTYPE_CONFIRM  ? ENGINE_DIALOG_CONFIRM
+                            : type == JSDIALOGTYPE_PROMPT ? ENGINE_DIALOG_PROMPT
+                                                          : ENGINE_DIALOG_ALERT;
+    guint64 id = g_next_dialog++;
+    g_dialogs[id] = PendingDialog{callback, nullptr};
+    std::string o = origin_url.ToString(), m = message.ToString(), d = default_prompt.ToString();
+    ev.js_dialog(ev.user, v, kind, o.c_str(), m.c_str(), d.c_str(), id);
+    return true;
+  }
+  bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser>, const CefString& message, bool,
+                            CefRefPtr<CefJSDialogCallback> callback) override {
+    EngineView* v = view;
+    if (!v || !ev.js_dialog) return false;
+    guint64 id = g_next_dialog++;
+    g_dialogs[id] = PendingDialog{callback, nullptr};
+    std::string m = message.ToString();
+    ev.js_dialog(ev.user, v, ENGINE_DIALOG_UNLOAD, "", m.c_str(), "", id);
+    return true;
+  }
+  void OnResetDialogState(CefRefPtr<CefBrowser>) override {}
+
+  // File chooser
+  bool OnFileDialog(CefRefPtr<CefBrowser>, FileDialogMode mode, const CefString& title, const CefString& default_path,
+                    const std::vector<CefString>& filters, const std::vector<CefString>& extensions,
+                    const std::vector<CefString>&, CefRefPtr<CefFileDialogCallback> callback) override {
+    EngineView* v = view;
+    if (!v || !ev.file_dialog) {
+      callback->Cancel();
+      return true;
+    }
+    std::vector<std::string> exts;
+    for (const CefString& e : extensions) exts.push_back(e.ToString());
+    for (const CefString& f : filters) {
+      std::string s = f.ToString();
+      if (!s.empty() && s[0] == '.') exts.push_back(s);
+    }
+    std::vector<const char*> list;
+    for (const std::string& e : exts) list.push_back(e.c_str());
+    list.push_back(nullptr);
+    FileDialogMode type = mode;
+    EngineFileMode m = type == FILE_DIALOG_OPEN_MULTIPLE ? ENGINE_FILE_OPEN_MULTIPLE
+                       : type == FILE_DIALOG_OPEN_FOLDER ? ENGINE_FILE_FOLDER
+                       : type == FILE_DIALOG_SAVE        ? ENGINE_FILE_SAVE
+                                                         : ENGINE_FILE_OPEN;
+    guint64 id = g_next_dialog++;
+    g_dialogs[id] = PendingDialog{nullptr, callback};
+    std::string t = title.ToString(), d = default_path.ToString();
+    ev.file_dialog(ev.user, v, m, t.c_str(), d.c_str(), list.data(), id);
+    return true;
+  }
+
+  // The page's right-click menu is shown by the UI.
+  bool RunContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefContextMenuParams> params,
+                      CefRefPtr<CefMenuModel>, CefRefPtr<CefRunContextMenuCallback> callback) override {
+    EngineView* v = view;
+    if (!v || !ev.context_menu) return false;
+    std::string link = params->GetLinkUrl().ToString(), src = params->GetSourceUrl().ToString();
+    std::string sel = params->GetSelectionText().ToString();
+    int flags = params->GetEditStateFlags();
+    EngineContext c = {};
+    c.page_uri = v->uri.c_str();
+    c.link_url = link.empty() ? nullptr : link.c_str();
+    c.image_url = params->GetMediaType() == CM_MEDIATYPE_IMAGE && !src.empty() ? src.c_str() : nullptr;
+    c.selection = sel.empty() ? nullptr : sel.c_str();
+    c.editable = params->IsEditable();
+    c.can_cut = (flags & CM_EDITFLAG_CAN_CUT) != 0;
+    c.can_copy = (flags & CM_EDITFLAG_CAN_COPY) != 0;
+    c.can_paste = (flags & CM_EDITFLAG_CAN_PASTE) != 0;
+    c.can_select_all = (flags & CM_EDITFLAG_CAN_SELECT_ALL) != 0;
+    c.x = params->GetXCoord();
+    c.y = params->GetYCoord();
+    callback->Cancel();
+    ev.context_menu(ev.user, v, &c);
+    return true;
+  }
 
   // Find
   void OnFindResult(CefRefPtr<CefBrowser>, int, int count, const CefRect&, int active, bool final_update) override {
@@ -639,28 +833,24 @@ std::string canon_internal(const std::string& url) {
   return "vibe:" + path + query;
 }
 
-// Blocking: CEF calls OnBeforeResourceLoad on the IO thread, the decision runs on the UI thread.
-class BlockTask : public CefTask {
+// Shows the "this page was blocked" page for a main-frame request that the block filter cancelled (UI thread).
+class BlockedPageTask : public CefTask {
  public:
-  BlockTask(CefRefPtr<CefCallback> cb, std::string url, std::string host, int kind)
-      : cb_(cb), url_(std::move(url)), host_(std::move(host)), kind_(kind) {}
+  BlockedPageTask(CefRefPtr<CefBrowser> b, std::string url) : browser_(b), url_(std::move(url)) {}
   void Execute() override {
-    if (g_block_filter && g_block_filter(g_block_user, url_.c_str(), host_.c_str(), kind_))
-      cb_->Cancel();
-    else
-      cb_->Continue();
+    CefRefPtr<CefFrame> f = browser_->GetMainFrame();
+    if (f) f->LoadURL(CefString("vibe:error?code=-20&text=ERR_BLOCKED_BY_CLIENT&url=" + uri_encode(url_)));
   }
-  IMPLEMENT_REFCOUNTING(BlockTask);
+  IMPLEMENT_REFCOUNTING(BlockedPageTask);
 
  private:
-  CefRefPtr<CefCallback> cb_;
-  std::string url_, host_;
-  int kind_;
+  CefRefPtr<CefBrowser> browser_;
+  std::string url_;
 };
 
-ViewClient::ReturnValue ViewClient::OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+ViewClient::ReturnValue ViewClient::OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
                                                          CefRefPtr<CefRequest> request,
-                                                         CefRefPtr<CefCallback> callback) {
+                                                         CefRefPtr<CefCallback>) {
   if (!g_block_filter) return RV_CONTINUE;
   std::string url = request->GetURL().ToString();
   cef_resource_type_t t = request->GetResourceType();
@@ -671,8 +861,11 @@ ViewClient::ReturnValue ViewClient::OnBeforeResourceLoad(CefRefPtr<CefBrowser>, 
     std::lock_guard<std::mutex> g(host_mu);
     host = page_host;
   }
-  CefPostTask(TID_UI, new BlockTask(callback, std::move(url), std::move(host), block_kind(t)));
-  return RV_CONTINUE_ASYNC;
+  // Decided right here on the IO thread (the filter is thread-safe): no round trip to the GTK thread.
+  if (!g_block_filter(g_block_user, url.c_str(), host.c_str(), block_kind(t))) return RV_CONTINUE;
+  // A blocked page itself (not one of its files) must say so: the cancelled load reports only "aborted".
+  if (t == RT_MAIN_FRAME && browser) CefPostTask(TID_UI, new BlockedPageTask(browser, url));
+  return RV_CANCEL;
 }
 
 void ViewClient::OnDismissPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t prompt_id,
@@ -764,6 +957,7 @@ void ViewClient::OnAfterCreated(CefRefPtr<CefBrowser> b) {
   browser_id = b->GetIdentifier();
   g_clients[browser_id] = this;
   EngineView* v = view;
+  if (v && v->hidden) b->GetHost()->WasHidden(true);
   if (v && !std::isnan(v->pending_zoom)) {
     b->GetHost()->SetZoomLevel(std::log(v->pending_zoom) / std::log(kZoomStep));
     v->pending_zoom = NAN;
@@ -921,6 +1115,7 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
   }
 
   void OnContextInitialized() override;
+  void OnScheduleMessagePumpWork(int64_t delay_ms) override;
 
   // Renderer process
   void OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
@@ -944,6 +1139,39 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
 
   IMPLEMENT_REFCOUNTING(App);
 };
+
+// The message pump. CEF calls OnScheduleMessagePumpWork from any thread to say when CefDoMessageLoopWork must run next.
+// One GLib timeout carries the earliest request; the loop work itself always runs on the GTK main thread. Before
+// this, a 10 ms timer ran the loop 100 times a second even when nothing happened.
+std::mutex g_pump_mu;
+guint g_pump_src = 0;
+gint64 g_pump_due = 0;  // monotonic microseconds
+
+gboolean pump_run(gpointer) {
+  {
+    std::lock_guard<std::mutex> g(g_pump_mu);
+    g_pump_src = 0;
+  }
+  if (g_initialized) CefDoMessageLoopWork();
+  return G_SOURCE_REMOVE;
+}
+
+// A slow safety net: if some wake-up were ever missed, the loop still runs a few times a second.
+gboolean pump_safety(gpointer) {
+  if (g_initialized) CefDoMessageLoopWork();
+  return G_SOURCE_CONTINUE;
+}
+
+void App::OnScheduleMessagePumpWork(int64_t delay_ms) {
+  if (delay_ms < 0) delay_ms = 0;
+  if (delay_ms > 1000) delay_ms = 1000;
+  std::lock_guard<std::mutex> g(g_pump_mu);
+  gint64 due = g_get_monotonic_time() + delay_ms * 1000;
+  if (g_pump_src && g_pump_due <= due) return;  // an earlier wake-up is already waiting
+  if (g_pump_src) g_source_remove(g_pump_src);
+  g_pump_due = due;
+  g_pump_src = g_timeout_add_full(G_PRIORITY_DEFAULT, static_cast<guint>(delay_ms), pump_run, nullptr, nullptr);
+}
 
 void App::OnContextInitialized() {
   g_context_ready = true;
@@ -1279,7 +1507,7 @@ int engine_init(const char *runtime_dir, const char *data_dir) {
   settings.no_sandbox = kNoSandbox;
   settings.windowless_rendering_enabled = true;
   settings.multi_threaded_message_loop = false;
-  settings.external_message_pump = false;
+  settings.external_message_pump = true; // CEF tells us when to run its loop (App::OnScheduleMessagePumpWork)
   settings.log_severity = LOGSEVERITY_WARNING;
   CefString(&settings.log_file) = join_path(g_data_dir, "cef.log");
   CefString(&settings.browser_subprocess_path) = join_path(rt, "vibe-browser-helper");
@@ -1296,6 +1524,8 @@ int engine_init(const char *runtime_dir, const char *data_dir) {
     return 1;
   }
   g_initialized = true;
+  g_timeout_add(250, pump_safety, nullptr);
+  CefDoMessageLoopWork();  // CEF starts its first work from here
   return 0;
 }
 
@@ -1530,8 +1760,78 @@ void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(vo
   if (done) done(user, ok);
 }
 
+void engine_view_set_hidden(EngineView *v, gboolean hidden) {
+  if (!v || v->hidden == (hidden != FALSE)) return;
+  v->hidden = hidden != FALSE;
+  if (v->client && v->client->browser) v->client->browser->GetHost()->WasHidden(v->hidden);
+}
+
 void engine_view_focus(EngineView *v) {
   if (v && v->widget) gtk_widget_grab_focus(v->widget);
+}
+
+void engine_dialog_answer(guint64 request_id, gboolean ok, const char *text) {
+  auto it = g_dialogs.find(request_id);
+  if (it == g_dialogs.end() || !it->second.js) return;
+  CefRefPtr<CefJSDialogCallback> cb = it->second.js;
+  g_dialogs.erase(it);
+  cb->Continue(ok, CefString(text ? text : ""));
+}
+
+void engine_file_answer(guint64 request_id, const char *const *paths) {
+  auto it = g_dialogs.find(request_id);
+  if (it == g_dialogs.end() || !it->second.file) return;
+  CefRefPtr<CefFileDialogCallback> cb = it->second.file;
+  g_dialogs.erase(it);
+  std::vector<CefString> list;
+  for (; paths && *paths; paths++) list.push_back(CefString(*paths));
+  if (list.empty()) cb->Cancel();
+  else cb->Continue(list);
+}
+
+void engine_view_edit(EngineView *v, EngineEdit cmd) {
+  if (!v || !v->client || !v->client->browser) return;
+  CefRefPtr<CefFrame> f = v->client->browser->GetFocusedFrame();
+  if (!f) f = v->client->browser->GetMainFrame();
+  if (!f) return;
+  switch (cmd) {
+    case ENGINE_EDIT_CUT: f->Cut(); break;
+    case ENGINE_EDIT_COPY: f->Copy(); break;
+    case ENGINE_EDIT_PASTE: f->Paste(); break;
+    case ENGINE_EDIT_SELECT_ALL: f->SelectAll(); break;
+  }
+}
+
+void engine_view_devtools(EngineView *v, double x, double y) {
+  if (!v || !v->client || !v->client->browser) return;
+  CefWindowInfo info;
+  CefString(&info.window_name).FromASCII("DevTools");
+  info.bounds = CefRect(100, 100, 1100, 700);
+  CefBrowserSettings settings;
+  v->client->browser->GetHost()->ShowDevTools(info, nullptr, settings,
+                                              CefPoint(static_cast<int>(x), static_cast<int>(y)));
+}
+
+void engine_view_download(EngineView *v, const char *url) {
+  if (!v || !url || !*url || !v->client || !v->client->browser) return;
+  v->client->browser->GetHost()->StartDownload(CefString(url));
+}
+
+void engine_view_click(EngineView *v, double x, double y, int button) {
+  if (!v || !v->client || !v->client->browser) return;
+  CefRefPtr<CefBrowserHost> host = v->client->browser->GetHost();
+  CefMouseEvent me;
+  me.x = static_cast<int>(x);
+  me.y = static_cast<int>(y);
+  me.modifiers = 0;
+  cef_mouse_button_type_t type = button == 3 ? MBT_RIGHT : button == 2 ? MBT_MIDDLE : MBT_LEFT;
+  host->SendMouseMoveEvent(me, false);
+  host->SendMouseClickEvent(me, type, false, 1);
+  host->SendMouseClickEvent(me, type, true, 1);
+}
+
+void engine_view_exit_fullscreen(EngineView *v) {
+  if (v && v->client && v->client->browser && v->fullscreen) v->client->browser->GetHost()->ExitFullscreen(true);
 }
 
 }  // extern "C"

@@ -106,8 +106,30 @@ echo "Linking bin/libvibe-browser.so"
 g++ -shared -fPIC -o bin/libvibe-browser.so "${OBJS[@]}" "$CEF_WRAPPER" -L"$CEF_DIR/Release" \
   -Wl,--no-as-needed -lcef -Wl,--as-needed -Wl,-rpath,'$ORIGIN' $PKG_LIBS
 
+# 6. The runtime's resource files (icudtl.dat, .pak files, locales/) sit in Resources/ in this layout.
+if [[ -d "$CEF_DIR/Resources" ]]; then
+  for f in "$CEF_DIR"/Resources/*; do ln -sfn "$f" "bin/$(basename "$f")"; done
+fi
+
+# 7. The program that runs the browser without the app (tools/standalone.c): bin/vibe-browser, and a desktop entry.
+echo "Building bin/vibe-browser"
+gcc -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tools/standalone.c -o bin/vibe-browser $PKG_CFLAGS $PKG_LIBS -ldl
+cat > bin/vibe-browser.desktop <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Browser
+Comment=Chromium browser with ad and tracker blocking
+Exec=$(pwd)/bin/vibe-browser
+Icon=web-browser
+Terminal=false
+Categories=Network;WebBrowser;
+StartupWMClass=vibe-browser
+DESKTOP
+
 echo "Runtime folder: $CEF_DIR/Release (linked into bin/)"
 echo "Built:"
 echo "  $(pwd)/bin/libvibe-browser.so"
 echo "  $(pwd)/bin/vibe-browser-helper"
 echo "  bin/libcef.so and the other runtime files (symlinks)"
+echo "  $(pwd)/bin/vibe-browser         the browser as a program of its own (no app needed)"
+echo "  $(pwd)/bin/vibe-browser.desktop copy it to ~/.local/share/applications/ for the application menu"

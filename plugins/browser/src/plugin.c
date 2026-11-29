@@ -53,6 +53,8 @@ typedef struct Tab {
   gboolean active, hovered, sep_right, pinned;
   double sel_mix;                   /* 0 = inactive look, 1 = active look; eased by a tick callback */
   guint sel_tick;                   /* the tick callback id while the fade runs, else 0 */
+  gboolean was_loading;             /* the load state last seen: a progress tick does not change it */
+  GtkWidget *menu_pop;              /* the open right-click menu of this tab, or NULL */
   char *tls_uri;                    /* the page that failed TLS, for "Continue anyway" */
   char *tls_host;
 } Tab;
@@ -94,6 +96,11 @@ static void tab_redraw_all(void);
 static void tab_update_loading(Tab *t);
 static GtkWidget *status = NULL;
 static GtkWidget *bm_bar = NULL;             /* the bookmarks bar under the toolbar */
+static GtkWidget *toolbar_widget = NULL;     /* the navigation bar */
+static Tab *fullscreen_tab = NULL;           /* the tab whose page is full screen: the bars are hidden meanwhile */
+static gboolean bm_bar_was_visible = FALSE;
+static gboolean panel_shown = FALSE;          /* the panel is on screen: only then does a page paint */
+static void set_bars_visible(gboolean on);
 static void refresh_bookmarks_bar(void);
 static void save_pinned(void);
 static void on_tab_context(GtkGestureClick *g, int n, double x, double y, gpointer data);
@@ -105,6 +112,16 @@ static GPtrArray *done_downloads = NULL;
 /* ---- helpers ---- */
 
 static gboolean uri_is_internal(const char *uri) { return uri && g_str_has_prefix(uri, "vibe:"); }
+
+/* The failed address of a vibe:error page: shown in the address bar, and loaded again by Reload. NULL for other pages. */
+static char *error_page_url(const char *uri) {
+  if (!uri || !g_str_has_prefix(uri, "vibe:error?")) return NULL;
+  GHashTable *p = g_uri_parse_params(uri + strlen("vibe:error?"), -1, "&", G_URI_PARAMS_NONE, NULL);
+  const char *u = p ? g_hash_table_lookup(p, "url") : NULL;
+  char *out = u && *u ? g_strdup(u) : NULL;
+  if (p) g_hash_table_unref(p);
+  return out;
+}
 
 static char *host_of(const char *uri) {
   if (!uri) return NULL;
@@ -125,6 +142,40 @@ static const char *engine_template(void) {
   return t;
 }
 
+/* Text typed as host[:port][/path] is a web address when the host is a dotted name, localhost, an IPv4 or [IPv6]
+ * address, or any name with a port (localhost:3000, myhost:8080). local is set for the hosts served over plain
+ * http (localhost and IP addresses): the others get https. */
+static gboolean looks_like_address(const char *t, gboolean *local) {
+  *local = FALSE;
+  if (strchr(t, ' ')) return FALSE;
+  char *hp = g_strndup(t, strcspn(t, "/?#"));
+  gboolean ok = FALSE;
+  if (hp[0] == '[') {
+    ok = strchr(hp, ']') != NULL;
+    *local = ok;
+  } else {
+    gboolean has_port = FALSE;
+    char *colon = strrchr(hp, ':');
+    if (colon) {
+      *colon = '\0';
+      const char *port = colon + 1;
+      has_port = *port && strspn(port, "0123456789") == strlen(port);
+      if (!has_port) {
+        g_free(hp);
+        return FALSE;
+      }
+    }
+    if (*hp) {
+      gboolean ipv4 = strchr(hp, '.') && strspn(hp, "0123456789.") == strlen(hp);
+      gboolean localhost = g_ascii_strcasecmp(hp, "localhost") == 0 || g_str_has_suffix(hp, ".localhost");
+      ok = ipv4 || localhost || strchr(hp, '.') != NULL || has_port;
+      *local = ipv4 || localhost;
+    }
+  }
+  g_free(hp);
+  return ok;
+}
+
 /* What the user typed becomes an address: a URL when it looks like one, otherwise a search. */
 static char *to_url(const char *text) {
   while (*text == ' ' || *text == '\t') text++;
@@ -133,10 +184,12 @@ static char *to_url(const char *text) {
   if (n == 0) return NULL;
   char *t = g_strndup(text, n);
   char *url;
-  if (strstr(t, "://") || g_str_has_prefix(t, "about:") || g_str_has_prefix(t, "vibe:")) {
+  gboolean local = FALSE;
+  if (strstr(t, "://") || g_str_has_prefix(t, "about:") || g_str_has_prefix(t, "vibe:") ||
+      g_str_has_prefix(t, "view-source:")) {
     url = g_strdup(t);
-  } else if (!strchr(t, ' ') && strchr(t, '.')) {
-    url = g_strconcat("https://", t, NULL);
+  } else if (looks_like_address(t, &local)) {
+    url = g_strconcat(local ? "http://" : "https://", t, NULL);
   } else {
     char *q = g_uri_escape_string(t, NULL, TRUE);
     url = g_strdup_printf(engine_template(), q);
@@ -193,12 +246,17 @@ static char *plugin_root(void) {
   return root;
 }
 
-/* Called by the engine for each request of a page: the rules decide first, and the site's allowed list only
- * when they match (host_list_has reads the settings file). */
+/* Called by the engine for each request of a page, on its network thread (not the GTK thread): the rules decide
+ * first, and the site's allowed list only when they match. blocker_match keeps scratch buffers, so one request at a
+ * time uses it; host_list_has reads a hash set under a lock. */
+static GMutex block_mu;
 static gboolean on_block(void *user, const char *url, const char *page_host, int kind) {
   (void)user;
-  if (!ads_on) return FALSE;
-  if (!blocker_match(url, page_host ? page_host : "", (BlockerKind)kind)) return FALSE;
+  if (!g_atomic_int_get(&ads_on)) return FALSE;
+  g_mutex_lock(&block_mu);
+  gboolean hit = blocker_match(url, page_host ? page_host : "", (BlockerKind)kind);
+  g_mutex_unlock(&block_mu);
+  if (!hit) return FALSE;
   return !host_list_has("allowed-hosts", page_host);
 }
 
@@ -373,6 +431,19 @@ static char *day_label(gint64 when) {
   return out ? out : g_strdup("Earlier");
 }
 
+/* The start and end (unix seconds) of the local calendar day that `when` falls in. */
+static void day_bounds(gint64 when, gint64 *lo, gint64 *hi) {
+  GDateTime *dt = g_date_time_new_from_unix_local(when);
+  GDateTime *start = dt ? g_date_time_new_local(g_date_time_get_year(dt), g_date_time_get_month(dt),
+                                                g_date_time_get_day_of_month(dt), 0, 0, 0) : NULL;
+  GDateTime *next = start ? g_date_time_add_days(start, 1) : NULL;
+  *lo = start ? g_date_time_to_unix(start) : when;
+  *hi = next ? g_date_time_to_unix(next) : when + 1;
+  if (next) g_date_time_unref(next);
+  if (start) g_date_time_unref(start);
+  if (dt) g_date_time_unref(dt);
+}
+
 static void append_link_row(GString *o, Item *it, const char *extra) {
   g_string_append(o, "<li data-t='");
   char *lower = g_utf8_strdown(it->title[0] ? it->title : it->url, -1);
@@ -395,8 +466,9 @@ static void append_link_row(GString *o, Item *it, const char *extra) {
 
 static char *page_html(const char *name, const char *query) {
   GString *o = g_string_new(look_dark ? "<!doctype html><html data-theme='dark'><head><meta charset='utf-8'>"
+                                        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                             : "<!doctype html><html data-theme='light'><head><meta charset='utf-8'>"
-                            "<meta name='viewport' content='width=device-width,initial-scale=1'>");
+                              "<meta name='viewport' content='width=device-width,initial-scale=1'>");
   const char *title_text = g_strcmp0(name, "newtab") == 0 ? "New Tab"
       : g_strcmp0(name, "history") == 0 ? "History"
       : g_strcmp0(name, "bookmarks") == 0 ? "Bookmarks"
@@ -450,27 +522,25 @@ static char *page_html(const char *name, const char *query) {
                        "<input class='filter' id='q' placeholder='Search history' autofocus>"
                        "<a class='pill danger' href='vibe:action?do=clear-history&then=history'>Clear browsing data</a></div>");
     GPtrArray *h = history_items();
-    char *last = NULL;
+    gint64 day_lo = 0, day_hi = 0;
     gboolean open = FALSE;
     for (guint i = h->len; i-- > 0;) {
       Item *it = g_ptr_array_index(h, i);
-      char *day = day_label(it->when);
-      if (!last || strcmp(last, day) != 0) {
+      if (!open || it->when < day_lo || it->when >= day_hi) { /* a new day: only now is its heading made */
+        char *day = day_label(it->when);
+        day_bounds(it->when, &day_lo, &day_hi);
         if (open) g_string_append(o, "</ul>");
         g_string_append(o, "<h2>");
         append_escaped(o, day);
         g_string_append(o, "</h2><ul class='list'>");
         open = TRUE;
-        g_free(last);
-        last = g_strdup(day);
+        g_free(day);
       }
-      g_free(day);
       append_link_row(o, it, NULL);
       if (h->len - i >= 500) break;
     }
     if (open) g_string_append(o, "</ul>");
     else g_string_append(o, "<p class='empty'>No history yet.</p>");
-    g_free(last);
     g_string_append(o, "<script>document.getElementById('q').addEventListener('input',function(e){"
                        "var v=e.target.value.toLowerCase();document.querySelectorAll('li[data-t]').forEach(function(li){"
                        "li.style.display=li.getAttribute('data-t').indexOf(v)>=0?'':'none';});});</script>");
@@ -529,9 +599,88 @@ static char *page_html(const char *name, const char *query) {
   return g_string_free(o, FALSE);
 }
 
+/* The page for a load error (?code=-105&text=ERR_NAME_NOT_RESOLVED&url=...) or a crashed page (?kind=crash&url=...):
+ * what happened in words, a Reload button for the address, and the error name under Details. */
+static char *error_page_html(const char *query_raw) {
+  GHashTable *p = query_raw ? g_uri_parse_params(query_raw, -1, "&", G_URI_PARAMS_NONE, NULL) : NULL;
+  const char *code_s = p ? g_hash_table_lookup(p, "code") : NULL;
+  const char *text = p ? g_hash_table_lookup(p, "text") : NULL;
+  const char *url = p ? g_hash_table_lookup(p, "url") : NULL;
+  const char *kind = p ? g_hash_table_lookup(p, "kind") : NULL;
+  int code = code_s ? atoi(code_s) : 0;
+  gboolean crash = g_strcmp0(kind, "crash") == 0;
+  char *host = url ? host_of(url) : NULL;
+  const char *title = "This site can\xe2\x80\x99t be reached";
+  GString *msg = g_string_new(NULL);
+  const char *tail = " could not be loaded.";
+  gboolean with_host = TRUE;
+  if (crash) {
+    title = "Aw, Snap!";
+    g_string_append(msg, "Something went wrong while displaying this page.");
+    with_host = FALSE;
+  } else if (code == -106) {
+    title = "No internet";
+    g_string_append(msg, "Check your network connection and try again.");
+    with_host = FALSE;
+  } else if (code == -101) {
+    g_string_append(msg, "The connection was reset.");
+    with_host = FALSE;
+  } else if (code == -20) {
+    title = "This page was blocked";
+    g_string_append(msg, "The ad and tracker filter blocked this page. Open the lock menu to allow this site.");
+    with_host = FALSE;
+  } else if (code == -105) {
+    tail = "\xe2\x80\x99s server IP address could not be found.";
+  } else if (code == -102) {
+    tail = " refused to connect.";
+  } else if (code == -118) {
+    tail = " took too long to respond.";
+  } else if (code == -100) {
+    tail = " unexpectedly closed the connection.";
+  } else if (code == -107) {
+    tail = " sent an invalid response.";
+  }
+  if (with_host) {
+    g_string_append(msg, "<b>");
+    append_escaped(msg, host ? host : "This page");
+    g_string_append(msg, "</b>");
+    g_string_append(msg, tail);
+  }
+  gboolean can_retry = url && (g_str_has_prefix(url, "http:") || g_str_has_prefix(url, "https:") ||
+                               g_str_has_prefix(url, "file:") || g_str_has_prefix(url, "ftp:"));
+  GString *o = g_string_new(NULL);
+  g_string_append_printf(o, "<!doctype html><html data-theme='%s'><head><meta charset='utf-8'>"
+                            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                            "<title>%s</title><style>%s</style></head><body><div class='wrap'><div class='err'>",
+                         look_dark ? "dark" : "light", title, PAGE_STYLE);
+  g_string_append(o, "<svg class='ico' width='64' height='64' viewBox='0 0 24 24' fill='none' stroke='currentColor' "
+                     "stroke-width='1.6'><path d='M6 3h8l4 4v14H6z' stroke-linejoin='round'/><path d='M14 3v4h4'/>"
+                     "<path d='M9.5 16c.9-1 4.1-1 5 0' stroke-linecap='round'/><circle cx='10' cy='12' r='.7' fill='currentColor'/>"
+                     "<circle cx='14' cy='12' r='.7' fill='currentColor'/></svg><h1>");
+  g_string_append(o, title);
+  g_string_append(o, "</h1><p>");
+  g_string_append(o, msg->str);
+  g_string_append(o, "</p><p><a class='pill on' href='");
+  append_escaped(o, can_retry ? url : "vibe:newtab");
+  g_string_append(o, can_retry || crash ? "'>Reload</a>" : "'>New tab</a>");
+  if (text && *text) {
+    g_string_append(o, "</p><details><summary>Details</summary><p class='code'>");
+    append_escaped(o, text);
+    g_string_append(o, "</p></details>");
+  } else {
+    g_string_append(o, "</p>");
+  }
+  g_string_append(o, "</div></div></body></html>");
+  g_string_free(msg, TRUE);
+  g_free(host);
+  if (p) g_hash_table_unref(p);
+  return g_string_free(o, FALSE);
+}
+
 /* The engine asks for the HTML of vibe:PATH?QUERY; the query is still percent-encoded. */
 static char *on_page(void *user, const char *path, const char *query_raw) {
   (void)user;
+  if (g_strcmp0(path, "error") == 0) return error_page_html(query_raw);
   char *query = query_raw ? g_uri_unescape_string(query_raw, NULL) : NULL;
   /* the TLS page takes the host name from ?host=... */
   const char *arg = query && strncmp(query, "host=", 5) == 0 ? query + 5 : query;
@@ -682,6 +831,356 @@ static void on_permission(void *user, EngineView *v, EnginePermission kind, cons
   gtk_alert_dialog_choose(dlg, GTK_WINDOW(gtk_widget_get_root(panel)), NULL, on_permission_answer, id);
 }
 
+/* ---- JavaScript dialogs ---- */
+
+typedef struct { guint64 id; EngineDialogKind kind; } DialogReq;
+
+static void on_dialog_answer(GObject *src, GAsyncResult *res, gpointer data) {
+  DialogReq *r = data;
+  GError *err = NULL;
+  int choice = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(src), res, &err);
+  g_clear_error(&err);
+  engine_dialog_answer(r->id, r->kind == ENGINE_DIALOG_ALERT ? TRUE : choice == 1, NULL);
+  g_free(r);
+  g_object_unref(src);
+}
+
+/* prompt(): a small window with the message, an entry and Cancel / OK. */
+typedef struct { guint64 id; GtkWidget *win; GtkWidget *entry; gboolean answered; } PromptReq;
+
+static void prompt_finish(PromptReq *r, gboolean ok) {
+  if (r->answered) return;
+  r->answered = TRUE;
+  engine_dialog_answer(r->id, ok, ok ? gtk_editable_get_text(GTK_EDITABLE(r->entry)) : NULL);
+  gtk_window_destroy(GTK_WINDOW(r->win));
+}
+static void on_prompt_ok(GtkButton *b, gpointer d) { (void)b; prompt_finish(d, TRUE); }
+static void on_prompt_entry(GtkEntry *e, gpointer d) { (void)e; prompt_finish(d, TRUE); }
+static void on_prompt_cancel(GtkButton *b, gpointer d) { (void)b; prompt_finish(d, FALSE); }
+static gboolean on_prompt_close(GtkWindow *w, gpointer d) { (void)w; prompt_finish(d, FALSE); return TRUE; }
+static void on_prompt_destroy(GtkWidget *w, gpointer d) { (void)w; g_free(d); }
+
+static void show_prompt(const char *title, const char *message, const char *def, guint64 id) {
+  PromptReq *r = g_new0(PromptReq, 1);
+  r->id = id;
+  r->win = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(r->win), title);
+  gtk_window_set_modal(GTK_WINDOW(r->win), TRUE);
+  gtk_window_set_resizable(GTK_WINDOW(r->win), FALSE);
+  GtkRoot *root = panel ? gtk_widget_get_root(panel) : NULL;
+  if (root) gtk_window_set_transient_for(GTK_WINDOW(r->win), GTK_WINDOW(root));
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_start(box, 18);
+  gtk_widget_set_margin_end(box, 18);
+  gtk_widget_set_margin_top(box, 16);
+  gtk_widget_set_margin_bottom(box, 16);
+  GtkWidget *label = gtk_label_new(message);
+  gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(label), 0);
+  gtk_label_set_max_width_chars(GTK_LABEL(label), 48);
+  r->entry = gtk_entry_new();
+  gtk_editable_set_text(GTK_EDITABLE(r->entry), def ? def : "");
+  gtk_widget_set_size_request(r->entry, 320, -1);
+  g_signal_connect(r->entry, "activate", G_CALLBACK(on_prompt_entry), r);
+  GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+  GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+  GtkWidget *ok = gtk_button_new_with_label("OK");
+  gtk_widget_add_css_class(ok, "suggested-action");
+  g_signal_connect(cancel, "clicked", G_CALLBACK(on_prompt_cancel), r);
+  g_signal_connect(ok, "clicked", G_CALLBACK(on_prompt_ok), r);
+  gtk_box_append(GTK_BOX(buttons), cancel);
+  gtk_box_append(GTK_BOX(buttons), ok);
+  gtk_box_append(GTK_BOX(box), label);
+  gtk_box_append(GTK_BOX(box), r->entry);
+  gtk_box_append(GTK_BOX(box), buttons);
+  gtk_window_set_child(GTK_WINDOW(r->win), box);
+  g_signal_connect(r->win, "close-request", G_CALLBACK(on_prompt_close), r);
+  g_signal_connect(r->win, "destroy", G_CALLBACK(on_prompt_destroy), r);
+  gtk_window_present(GTK_WINDOW(r->win));
+  gtk_widget_grab_focus(r->entry);
+}
+
+/* alert, confirm and the "leave site?" question: a native dialog headed "<host> says". */
+static void on_js_dialog(void *user, EngineView *v, EngineDialogKind kind, const char *origin, const char *message,
+                         const char *def, guint64 id) {
+  (void)user; (void)v;
+  char *h = origin_host(origin);
+  char *title = kind == ENGINE_DIALOG_UNLOAD ? g_strdup("Leave site?") : g_strdup_printf("%s says", h ? h : "This page");
+  g_free(h);
+  if (kind == ENGINE_DIALOG_PROMPT) {
+    show_prompt(title, message, def, id);
+    g_free(title);
+    return;
+  }
+  GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", title);
+  g_free(title);
+  gtk_alert_dialog_set_detail(dlg, kind == ENGINE_DIALOG_UNLOAD ? "Changes you made may not be saved." : message);
+  static const char *alert_buttons[] = {"OK", NULL};
+  static const char *confirm_buttons[] = {"Cancel", "OK", NULL};
+  static const char *unload_buttons[] = {"Stay", "Leave", NULL};
+  gtk_alert_dialog_set_buttons(dlg, kind == ENGINE_DIALOG_ALERT ? alert_buttons
+                                    : kind == ENGINE_DIALOG_UNLOAD ? unload_buttons : confirm_buttons);
+  gtk_alert_dialog_set_cancel_button(dlg, 0);
+  gtk_alert_dialog_set_default_button(dlg, kind == ENGINE_DIALOG_ALERT ? 0 : 1);
+  DialogReq *r = g_new0(DialogReq, 1);
+  r->id = id;
+  r->kind = kind;
+  gtk_alert_dialog_choose(dlg, GTK_WINDOW(gtk_widget_get_root(panel)), NULL, on_dialog_answer, r);
+}
+
+/* ---- file chooser (<input type=file>) ---- */
+
+typedef struct { guint64 id; EngineFileMode mode; } FileReq;
+
+static void on_file_chosen(GObject *src, GAsyncResult *res, gpointer data) {
+  FileReq *r = data;
+  GtkFileDialog *dlg = GTK_FILE_DIALOG(src);
+  GError *err = NULL;
+  GFile *one = NULL;
+  GListModel *many = NULL;
+  switch (r->mode) {
+    case ENGINE_FILE_OPEN: one = gtk_file_dialog_open_finish(dlg, res, &err); break;
+    case ENGINE_FILE_OPEN_MULTIPLE: many = gtk_file_dialog_open_multiple_finish(dlg, res, &err); break;
+    case ENGINE_FILE_FOLDER: one = gtk_file_dialog_select_folder_finish(dlg, res, &err); break;
+    case ENGINE_FILE_SAVE: one = gtk_file_dialog_save_finish(dlg, res, &err); break;
+  }
+  g_clear_error(&err); /* cancelled: no files */
+  GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+  if (one) {
+    char *path = g_file_get_path(one);
+    if (path) g_ptr_array_add(paths, path);
+  }
+  for (guint i = 0; many && i < g_list_model_get_n_items(many); i++) {
+    GFile *f = g_list_model_get_item(many, i);
+    char *path = g_file_get_path(f);
+    if (path) g_ptr_array_add(paths, path);
+    g_object_unref(f);
+  }
+  g_ptr_array_add(paths, NULL);
+  engine_file_answer(r->id, (const char *const *)paths->pdata);
+  g_ptr_array_free(paths, TRUE);
+  if (one) g_object_unref(one);
+  if (many) g_object_unref(many);
+  g_free(r);
+  g_object_unref(dlg);
+}
+
+static void on_file_dialog(void *user, EngineView *v, EngineFileMode mode, const char *title, const char *def,
+                           const char *const *exts, guint64 id) {
+  (void)user; (void)v;
+  GtkFileDialog *dlg = gtk_file_dialog_new();
+  if (title && *title) gtk_file_dialog_set_title(dlg, title);
+  if (exts && *exts && mode != ENGINE_FILE_FOLDER) {
+    GtkFileFilter *f = gtk_file_filter_new();
+    gtk_file_filter_set_name(f, "Accepted files");
+    for (const char *const *x = exts; *x; x++) {
+      const char *e = *x + (**x == '.' ? 1 : 0);
+      if (*e) gtk_file_filter_add_suffix(f, e);
+    }
+    GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+    g_list_store_append(filters, f);
+    g_object_unref(f);
+    gtk_file_dialog_set_filters(dlg, G_LIST_MODEL(filters));
+    g_object_unref(filters);
+  }
+  if (mode == ENGINE_FILE_SAVE && def && *def) {
+    char *base = g_path_get_basename(def);
+    gtk_file_dialog_set_initial_name(dlg, base);
+    g_free(base);
+  }
+  FileReq *r = g_new0(FileReq, 1);
+  r->id = id;
+  r->mode = mode;
+  GtkWindow *parent = GTK_WINDOW(gtk_widget_get_root(panel));
+  switch (mode) {
+    case ENGINE_FILE_OPEN: gtk_file_dialog_open(dlg, parent, NULL, on_file_chosen, r); break;
+    case ENGINE_FILE_OPEN_MULTIPLE: gtk_file_dialog_open_multiple(dlg, parent, NULL, on_file_chosen, r); break;
+    case ENGINE_FILE_FOLDER: gtk_file_dialog_select_folder(dlg, parent, NULL, on_file_chosen, r); break;
+    case ENGINE_FILE_SAVE: gtk_file_dialog_save(dlg, parent, NULL, on_file_chosen, r); break;
+  }
+}
+
+/* ---- the page's right-click menu ---- */
+
+enum { CTX_BACK = 1, CTX_FORWARD, CTX_RELOAD, CTX_OPEN_LINK, CTX_COPY_LINK, CTX_SAVE_LINK, CTX_OPEN_IMAGE,
+       CTX_COPY_IMAGE, CTX_SAVE_IMAGE, CTX_CUT, CTX_COPY, CTX_PASTE, CTX_SELECT_ALL, CTX_SEARCH, CTX_SOURCE, CTX_INSPECT };
+
+typedef struct { EngineView *view; gboolean priv; double x, y; char *page_uri; } CtxState; /* freed with the popover */
+
+static void ctx_state_free(gpointer p) {
+  CtxState *c = p;
+  g_free(c->page_uri);
+  g_free(c);
+}
+
+/* View source is the address view-source:URL in a new tab. */
+static void open_view_source(const char *uri, gboolean priv) {
+  if (!uri || !*uri || uri_is_internal(uri)) return;
+  char *src = g_strconcat("view-source:", uri, NULL);
+  tab_new(src, priv, TRUE);
+  g_free(src);
+}
+
+static void on_ctx_item(GtkButton *b, gpointer d) {
+  (void)d;
+  CtxState *c = g_object_get_data(G_OBJECT(b), "ctx");
+  int act = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "act"));
+  const char *str = g_object_get_data(G_OBJECT(b), "str");
+  GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
+  if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+  EngineView *v = c->view;
+  GdkClipboard *cb = gtk_widget_get_clipboard(engine_view_widget(v));
+  switch (act) {
+    case CTX_BACK: engine_view_back(v); break;
+    case CTX_FORWARD: engine_view_forward(v); break;
+    case CTX_RELOAD: engine_view_reload(v); break;
+    case CTX_OPEN_LINK:
+    case CTX_OPEN_IMAGE: if (str) tab_new(str, c->priv, FALSE); break; /* in the background, as Chrome does */
+    case CTX_COPY_LINK:
+    case CTX_COPY_IMAGE: if (str) gdk_clipboard_set_text(cb, str); break;
+    case CTX_SAVE_LINK:
+    case CTX_SAVE_IMAGE: engine_view_download(v, str); break;
+    case CTX_CUT: engine_view_edit(v, ENGINE_EDIT_CUT); break;
+    case CTX_COPY: engine_view_edit(v, ENGINE_EDIT_COPY); break;
+    case CTX_PASTE: engine_view_edit(v, ENGINE_EDIT_PASTE); break;
+    case CTX_SELECT_ALL: engine_view_edit(v, ENGINE_EDIT_SELECT_ALL); break;
+    case CTX_SEARCH: {
+      if (!str) break;
+      char *q = g_uri_escape_string(str, NULL, TRUE);
+      char *url = g_strdup_printf(engine_template(), q);
+      tab_new(url, c->priv, TRUE);
+      g_free(url);
+      g_free(q);
+      break;
+    }
+    case CTX_SOURCE: open_view_source(c->page_uri, c->priv); break;
+    case CTX_INSPECT: engine_view_devtools(v, c->x, c->y); break;
+    default: break;
+  }
+}
+
+static void ctx_item(GtkWidget *box, CtxState *c, const char *label, int act, const char *str, gboolean enabled) {
+  GtkWidget *b = gtk_button_new_with_label(label);
+  GtkWidget *l = gtk_button_get_child(GTK_BUTTON(b));
+  gtk_label_set_xalign(GTK_LABEL(l), 0);
+  gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
+  gtk_label_set_max_width_chars(GTK_LABEL(l), 36);
+  gtk_widget_add_css_class(b, "vb-menu-item");
+  g_object_set_data(G_OBJECT(b), "ctx", c);
+  g_object_set_data(G_OBJECT(b), "act", GINT_TO_POINTER(act));
+  g_object_set_data_full(G_OBJECT(b), "str", g_strdup(str), g_free);
+  gtk_widget_set_sensitive(b, enabled);
+  g_signal_connect(b, "clicked", G_CALLBACK(on_ctx_item), NULL);
+  gtk_box_append(GTK_BOX(box), b);
+}
+
+static void ctx_sep(GtkWidget *box) {
+  GtkWidget *s = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_add_css_class(s, "vb-sep");
+  gtk_box_append(GTK_BOX(box), s);
+}
+
+static gboolean ctx_unparent_idle(gpointer data) {
+  GtkWidget *w = data;
+  if (gtk_widget_get_parent(w)) gtk_widget_unparent(w);
+  g_object_unref(w);
+  return G_SOURCE_REMOVE;
+}
+
+/* "closed" runs inside the popover's own signal: it goes away afterwards. */
+static void on_ctx_closed(GtkPopover *p, gpointer d) {
+  (void)d;
+  g_idle_add(ctx_unparent_idle, g_object_ref(p));
+}
+
+static void on_context_menu(void *user, EngineView *v, const EngineContext *ctx) {
+  Tab *t = user;
+  if (!t || !ctx) return;
+  CtxState *c = g_new0(CtxState, 1);
+  c->view = v;
+  c->priv = t->priv;
+  c->page_uri = g_strdup(ctx->page_uri);
+  c->x = ctx->x;
+  c->y = ctx->y;
+  GtkWidget *pop = gtk_popover_new();
+  g_object_set_data_full(G_OBJECT(pop), "ctx", c, ctx_state_free);
+  gtk_widget_add_css_class(pop, "vb-popover");
+  gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
+  gtk_widget_set_halign(pop, GTK_ALIGN_START);
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_popover_set_child(GTK_POPOVER(pop), box);
+  gtk_widget_set_parent(pop, engine_view_widget(v));
+  GdkRectangle at = {(int)ctx->x, (int)ctx->y, 1, 1};
+  gtk_popover_set_pointing_to(GTK_POPOVER(pop), &at);
+  gboolean plain = !ctx->link_url && !ctx->image_url && !ctx->editable && !ctx->selection;
+  if (ctx->link_url) {
+    ctx_item(box, c, "Open link in new tab", CTX_OPEN_LINK, ctx->link_url, TRUE);
+    ctx_item(box, c, "Copy link address", CTX_COPY_LINK, ctx->link_url, TRUE);
+    ctx_item(box, c, "Save link as…", CTX_SAVE_LINK, ctx->link_url, TRUE);
+    ctx_sep(box);
+  }
+  if (ctx->image_url) {
+    ctx_item(box, c, "Open image in new tab", CTX_OPEN_IMAGE, ctx->image_url, TRUE);
+    ctx_item(box, c, "Copy image address", CTX_COPY_IMAGE, ctx->image_url, TRUE);
+    ctx_item(box, c, "Save image as…", CTX_SAVE_IMAGE, ctx->image_url, TRUE);
+    ctx_sep(box);
+  }
+  if (ctx->editable) {
+    ctx_item(box, c, "Cut", CTX_CUT, NULL, ctx->can_cut);
+    ctx_item(box, c, "Copy", CTX_COPY, NULL, ctx->can_copy);
+    ctx_item(box, c, "Paste", CTX_PASTE, NULL, ctx->can_paste);
+    ctx_item(box, c, "Select all", CTX_SELECT_ALL, NULL, ctx->can_select_all);
+    ctx_sep(box);
+  } else if (ctx->selection) {
+    ctx_item(box, c, "Copy", CTX_COPY, NULL, TRUE);
+    char *short_sel = g_utf8_strlen(ctx->selection, -1) > 24
+        ? g_strdup_printf("%.*s…", (int)(g_utf8_offset_to_pointer(ctx->selection, 24) - ctx->selection), ctx->selection)
+        : g_strdup(ctx->selection);
+    char *label = g_strdup_printf("Search for “%s”", short_sel);
+    ctx_item(box, c, label, CTX_SEARCH, ctx->selection, TRUE);
+    g_free(label);
+    g_free(short_sel);
+    ctx_sep(box);
+  }
+  if (plain) {
+    ctx_item(box, c, "Back", CTX_BACK, NULL, engine_view_can_back(v));
+    ctx_item(box, c, "Forward", CTX_FORWARD, NULL, engine_view_can_forward(v));
+    ctx_item(box, c, "Reload", CTX_RELOAD, NULL, TRUE);
+    ctx_sep(box);
+  }
+  gboolean internal = uri_is_internal(ctx->page_uri);
+  ctx_item(box, c, "View page source", CTX_SOURCE, NULL, !internal);
+  ctx_item(box, c, "Inspect", CTX_INSPECT, NULL, !internal);
+  g_signal_connect(pop, "closed", G_CALLBACK(on_ctx_closed), NULL);
+  gtk_popover_popup(GTK_POPOVER(pop));
+}
+
+/* ---- page full screen (a video's full screen button): the bars go, the page takes the panel ---- */
+
+static void set_bars_visible(gboolean on) {
+  if (tabrow_widget) gtk_widget_set_visible(tabrow_widget, on);
+  if (toolbar_widget) gtk_widget_set_visible(toolbar_widget, on);
+  if (bm_bar) gtk_widget_set_visible(bm_bar, on && bm_bar_was_visible);
+  if (!on && find_bar) gtk_widget_set_visible(find_bar, FALSE);
+}
+
+static void on_fullscreen_changed(void *user, EngineView *v, gboolean on) {
+  Tab *t = user;
+  if (on) {
+    if (t != cur) { /* a page in the background cannot take the panel */
+      engine_view_exit_fullscreen(v);
+      return;
+    }
+    if (!fullscreen_tab) bm_bar_was_visible = bm_bar && gtk_widget_get_visible(bm_bar);
+    fullscreen_tab = t;
+    set_bars_visible(FALSE);
+  } else if (fullscreen_tab == t) {
+    fullscreen_tab = NULL;
+    set_bars_visible(TRUE);
+  }
+}
+
 /* ---- tabs ---- */
 
 static void tab_refresh_strip(Tab *t) {
@@ -694,7 +1193,15 @@ static void tab_refresh_strip(Tab *t) {
 
 static void tab_select(Tab *t) {
   if (!t) return;
+  if (fullscreen_tab && fullscreen_tab != t) {
+    Tab *f = fullscreen_tab;
+    fullscreen_tab = NULL;
+    set_bars_visible(TRUE);
+    engine_view_exit_fullscreen(f->view);
+  }
   cur = t;
+  for (guint i = 0; tabs && i < tabs->len; i++) /* only the shown tab of a shown panel paints */
+    engine_view_set_hidden(tab_at(i)->view, tab_at(i) != t || !panel_shown);
   gtk_stack_set_visible_child_name(GTK_STACK(stack), t->name);
   refresh_tab_flags();
   relayout_tabs(); /* the title shows only when a tab is wide enough; new tabs start with it shown */
@@ -733,19 +1240,37 @@ static void on_tab_close(GtkButton *b, gpointer data) {
   tab_close(data);
 }
 
+/* Middle-click on a tab closes it, after the click is over (the tab's widgets are freed). */
+static gboolean close_tab_idle(gpointer data) {
+  for (guint i = 0; tabs && i < tabs->len; i++)
+    if (tab_at(i) == data) {
+      tab_close(data);
+      break;
+    }
+  return G_SOURCE_REMOVE;
+}
+
+static void on_tab_middle(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+  (void)g; (void)n; (void)x; (void)y;
+  g_idle_add(close_tab_idle, data);
+}
+
 /* ---- engine events of a tab (user is the Tab) ---- */
 
 static void on_load_changed(void *user, EngineView *v, gboolean loading, double fraction) {
   Tab *t = user;
+  gboolean flipped = loading != t->was_loading;
+  t->was_loading = loading;
+  if (t == cur && progress) {
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress), loading ? fraction : 1.0);
+    gtk_widget_set_visible(progress, loading && fraction < 1.0);
+  }
+  if (!flipped) return; /* a progress tick: only the bar above changes (the rest ran when the load started) */
   tab_update_loading(t);
   if (!loading) {
     const char *uri = view_uri(v);
     if (!t->priv && *uri && !uri_is_internal(uri) && strcmp(uri, "about:blank") != 0) history_add(uri, view_title(v));
     if (t->pinned) save_pinned();
-  }
-  if (t == cur && progress) {
-    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress), loading ? fraction : 1.0);
-    gtk_widget_set_visible(progress, loading && fraction < 1.0);
   }
   tab_refresh_strip(t);
   if (t == cur) sync_toolbar();
@@ -823,7 +1348,7 @@ static gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user
       setting_set_string("search-engine", val);
     } else if (g_strcmp0(act, "block-ads") == 0 && val) {
       setting_set_bool("block-ads", g_strcmp0(val, "1") == 0);
-      ads_on = setting_bool("block-ads", TRUE);
+      g_atomic_int_set(&ads_on, setting_bool("block-ads", TRUE));
       apply_site_all();
     } else if (g_strcmp0(act, "unbookmark") == 0 && url) {
       bookmark_remove(url);
@@ -1010,10 +1535,21 @@ static GdkContentProvider *tab_drag_prepare(GtkDragSource *src, double x, double
   return p;
 }
 
-/* `to` is the insertion index in the current list (0 .. n): the tab goes in front of tabs[to]. */
+static gboolean tab_valid(Tab *t) {
+  for (guint i = 0; tabs && i < tabs->len; i++) if (tab_at(i) == t) return TRUE;
+  return FALSE;
+}
+
+/* `to` is the insertion index in the current list (0 .. n): the tab goes in front of tabs[to]. Pinned tabs stay in
+ * front of the others: a pinned tab cannot go past them, and another tab cannot go in among them. */
 static void tab_move(Tab *t, guint to) {
-  guint from = 0;
-  for (guint i = 0; i < tabs->len; i++) if (tab_at(i) == t) from = i;
+  guint from = 0, pinned = 0;
+  for (guint i = 0; i < tabs->len; i++) {
+    if (tab_at(i) == t) from = i;
+    if (tab_at(i)->pinned) pinned++;
+  }
+  if (t->pinned) { if (to > pinned) to = pinned; }
+  else if (to < pinned) to = pinned;
   if (from == to || from + 1 == to) return;
   if (to > from) to--;
   g_ptr_array_remove_index(tabs, from);
@@ -1026,7 +1562,9 @@ static void tab_move(Tab *t, guint to) {
 static gboolean on_strip_drop(GtkDropTarget *dt, const GValue *value, double x, double y, gpointer data) {
   (void)dt; (void)y; (void)data;
   if (!G_VALUE_HOLDS_STRING(value)) return FALSE;
-  Tab *t = (Tab *)g_ascii_strtoull(g_value_get_string(value), NULL, 16);
+  /* Any text can be dropped here (a selection from a page, a link): only the address of one of our tabs counts. */
+  Tab *t = (Tab *)(gsize)g_ascii_strtoull(g_value_get_string(value), NULL, 16);
+  if (!tab_valid(t)) return FALSE;
   guint target = 0;
   for (guint i = 0; i < tabs->len; i++) {
     GtkWidget *w = tab_at(i)->tabw;
@@ -1039,10 +1577,28 @@ static gboolean on_strip_drop(GtkDropTarget *dt, const GValue *value, double x, 
 }
 
 /* target=_blank and window.open: the page's new window opens as a tab. */
-static void on_new_view(void *user, EngineView *v, const char *uri) {
+static gboolean popup_note_clear(gpointer data) {
+  (void)data;
+  if (status && g_str_has_prefix(gtk_label_get_text(GTK_LABEL(status)), "Popup blocked")) set_status("");
+  return G_SOURCE_REMOVE;
+}
+
+/* A new window opens as a tab only when a click asked for it. A page that opens windows by itself (an ad on load,
+ * on a timer) is blocked, and the status bubble says so for a few seconds. */
+static void on_new_view(void *user, EngineView *v, const char *uri, gboolean user_gesture) {
   (void)v;
   Tab *t = user;
-  if (uri && *uri && !uri_is_internal(uri)) tab_new(uri, t->priv, TRUE);
+  if (!uri || !*uri || uri_is_internal(uri)) return;
+  if (!user_gesture) {
+    char *h = host_of(uri);
+    char *msg = g_strdup_printf("Popup blocked: %s", h ? h : uri);
+    set_status(msg);
+    g_free(msg);
+    g_free(h);
+    g_timeout_add_seconds(4, popup_note_clear, NULL);
+    return;
+  }
+  tab_new(uri, t->priv, TRUE);
 }
 
 Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
@@ -1093,6 +1649,10 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
   GtkGesture *click = gtk_gesture_click_new();
   g_signal_connect(click, "pressed", G_CALLBACK(on_tab_pressed), t);
   gtk_widget_add_controller(t->tabw, GTK_EVENT_CONTROLLER(click));
+  GtkGesture *middle = gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(middle), GDK_BUTTON_MIDDLE);
+  g_signal_connect(middle, "pressed", G_CALLBACK(on_tab_middle), t);
+  gtk_widget_add_controller(t->tabw, GTK_EVENT_CONTROLLER(middle));
   GtkGesture *context = gtk_gesture_click_new();
   gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(context), GDK_BUTTON_SECONDARY);
   g_signal_connect(context, "pressed", G_CALLBACK(on_tab_context), t);
@@ -1119,8 +1679,13 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
       .download_progress = on_download_progress,
       .download_done = on_download_done,
       .favicon = on_favicon,
+      .js_dialog = on_js_dialog,
+      .file_dialog = on_file_dialog,
+      .context_menu = on_context_menu,
+      .fullscreen_changed = on_fullscreen_changed,
   };
   t->view = engine_view_new(&t->events, priv, "about:blank");
+  engine_view_set_hidden(t->view, TRUE); /* until it is selected */
   gtk_stack_add_named(GTK_STACK(stack), engine_view_widget(t->view), t->name);
   if (!tabs) tabs = g_ptr_array_new();
   g_ptr_array_add(tabs, t);
@@ -1144,6 +1709,16 @@ static void tab_close(Tab *t) {
   guint index = 0;
   for (guint i = 0; i < tabs->len; i++) if (tab_at(i) == t) index = i;
   gboolean was_cur = (t == cur);
+  if (t->menu_pop) { /* an open right-click menu hangs on the tab's widget */
+    GtkWidget *p = t->menu_pop;
+    t->menu_pop = NULL;
+    g_signal_handlers_disconnect_by_data(p, t);
+    gtk_widget_unparent(p);
+  }
+  if (fullscreen_tab == t) {
+    fullscreen_tab = NULL;
+    set_bars_visible(TRUE);
+  }
   gtk_box_remove(GTK_BOX(strip), t->tabw);
   gtk_stack_remove(GTK_STACK(stack), engine_view_widget(t->view));
   g_ptr_array_remove_index(tabs, index);
@@ -1174,8 +1749,10 @@ static void sync_toolbar(void) {
   if (!t) return;
   const char *uri = view_uri(t->view);
   if (!bar_typing) {
-    const char *shown = *uri && strcmp(uri, "about:blank") != 0 && !uri_is_internal(uri) ? uri : "";
+    char *failed = error_page_url(uri);
+    const char *shown = failed ? failed : *uri && strcmp(uri, "about:blank") != 0 && !uri_is_internal(uri) ? uri : "";
     gtk_editable_set_text(GTK_EDITABLE(entry), shown);
+    g_free(failed);
   }
   /* A button that turns insensitive while it has the keyboard loses focus to the window's first control;
      hand the focus to Reload instead, so Tab goes on from the toolbar as in Chrome. */
@@ -1211,8 +1788,14 @@ static void on_forward(GtkButton *b, gpointer d) { (void)b; (void)d; if (cur) en
 static void on_reload(GtkButton *b, gpointer d) {
   (void)b; (void)d;
   if (!cur) return;
-  if (engine_view_loading(cur->view)) engine_view_stop(cur->view);
+  if (engine_view_loading(cur->view)) {
+    engine_view_stop(cur->view);
+    return;
+  }
+  char *failed = error_page_url(view_uri(cur->view)); /* an error page: try the address again */
+  if (failed) tab_load(cur, failed);
   else engine_view_reload(cur->view);
+  g_free(failed);
 }
 
 static GPtrArray *suggest_rows = NULL; /* the rows of the dropdown, in order */
@@ -1505,18 +2088,40 @@ static void on_focus_enter(GtkEventControllerFocus *f, gpointer data) {
   app_eval("window.__vibeFocusPanel&&window.__vibeFocusPanel('plugin:browser')");
 }
 
+/* The Latin letter of a key as on a US layout, so Ctrl+T and the others work whatever layout is active (Cyrillic,
+ * Greek, ...): when the active layout gives no Latin letter, the key's first layout is asked. */
+static guint latin_key(guint keyval, guint keycode) {
+  guint k = gdk_keyval_to_lower(keyval);
+  if (k < 0x80) return k;
+  GdkDisplay *display = gdk_display_get_default();
+  GdkKeymapKey *keys = NULL;
+  guint *vals = NULL;
+  int n = 0;
+  if (display && gdk_display_map_keycode(display, keycode, &keys, &vals, &n)) {
+    for (int i = 0; i < n; i++)
+      if (keys[i].level == 0 && vals[i] > 0x20 && vals[i] < 0x80) {
+        k = gdk_keyval_to_lower(vals[i]);
+        break;
+      }
+    g_free(keys);
+    g_free(vals);
+  }
+  return k;
+}
+
 static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d) {
-  (void)c; (void)keycode; (void)d;
+  (void)c; (void)d;
   gboolean ctrl = (state & GDK_CONTROL_MASK) != 0;
   gboolean shift = (state & GDK_SHIFT_MASK) != 0;
   gboolean alt = (state & GDK_ALT_MASK) != 0;
-  guint k = gdk_keyval_to_lower(keyval);
+  guint k = latin_key(keyval, keycode);
   if (is_app_key(keyval, state)) {
     pass_to_app(keyval, state);
     return TRUE;
   }
   if (keyval == GDK_KEY_Escape) {
     bar_typing = FALSE;
+    if (fullscreen_tab) { engine_view_exit_fullscreen(fullscreen_tab->view); return TRUE; }
     if (gtk_widget_get_visible(find_bar)) { find_show(FALSE); return TRUE; }
     if (gtk_widget_get_visible(GTK_WIDGET(suggest_pop))) { gtk_popover_popdown(GTK_POPOVER(suggest_pop)); return TRUE; }
     if (cur && engine_view_loading(cur->view)) { engine_view_stop(cur->view); return TRUE; }
@@ -1525,6 +2130,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
   if (alt && keyval == GDK_KEY_Left) { on_back(NULL, NULL); return TRUE; }
   if (alt && keyval == GDK_KEY_Right) { on_forward(NULL, NULL); return TRUE; }
   if (keyval == GDK_KEY_F5) { on_reload(NULL, NULL); return TRUE; }
+  if (keyval == GDK_KEY_F12) { if (cur && !uri_is_internal(view_uri(cur->view))) engine_view_devtools(cur->view, 0, 0); return TRUE; }
   if (!ctrl) return FALSE;
   if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) { next_tab(shift || keyval == GDK_KEY_ISO_Left_Tab ? -1 : 1); return TRUE; }
   if (shift && k == 'n') { tab_new(NULL, TRUE, TRUE); return TRUE; }
@@ -1546,6 +2152,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
     case 'h': open_internal("history"); return TRUE;
     case 'j': open_internal("downloads"); return TRUE;
     case 'r': on_reload(NULL, NULL); return TRUE;
+    case 'u': if (cur) open_view_source(view_uri(cur->view), cur->priv); return TRUE;
     case '=': case '+': case GDK_KEY_KP_Add: zoom(0.1); return TRUE;
     case '-': case GDK_KEY_KP_Subtract: zoom(-0.1); return TRUE;
     case '0': zoom(0); return TRUE;
@@ -1852,23 +2459,32 @@ static void on_tab_menu_pin(GtkButton *b, gpointer data) {
 static void on_tab_menu_close(GtkButton *b, gpointer data) {
   GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
   if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
-  on_tab_close(b, data);
+  g_idle_add(close_tab_idle, data); /* after the menu is gone: closing the tab frees the widget the menu hangs on */
 }
 
+/* "closed" runs inside the popover's own signal, so it is unparented afterwards. */
 static void on_tab_menu_closed(GtkPopover *p, gpointer data) {
-  (void)data;
-  gtk_widget_unparent(GTK_WIDGET(p));
+  Tab *t = data;
+  if (t && t->menu_pop == GTK_WIDGET(p)) t->menu_pop = NULL;
+  g_idle_add(ctx_unparent_idle, g_object_ref(p));
 }
 
 /* Right-click on a tab: Chrome's tab menu (pin or unpin, close). */
 static void on_tab_context(GtkGestureClick *g, int n, double x, double y, gpointer data) {
   (void)g; (void)n; (void)x; (void)y;
   Tab *t = data;
+  if (t->menu_pop) { /* one menu at a time */
+    GtkWidget *old = t->menu_pop;
+    t->menu_pop = NULL;
+    g_signal_handlers_disconnect_by_data(old, t);
+    gtk_widget_unparent(old);
+  }
   GtkWidget *pop = gtk_popover_new();
+  t->menu_pop = pop;
   gtk_widget_set_parent(pop, t->tabw);
   gtk_widget_add_css_class(pop, "vb-popover");
   gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
-  g_signal_connect(pop, "closed", G_CALLBACK(on_tab_menu_closed), NULL);
+  g_signal_connect(pop, "closed", G_CALLBACK(on_tab_menu_closed), t);
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_popover_set_child(GTK_POPOVER(pop), box);
   GtkWidget *pin = gtk_button_new_with_label(t->pinned ? "Unpin tab" : "Pin tab");
@@ -1960,6 +2576,16 @@ static void on_look_toggle(GtkButton *b, gpointer d) {
   apply_look();
 }
 
+/* A double-click on the empty part of the tab strip opens a new tab, as in Chrome. */
+static void on_strip_click(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+  (void)g; (void)data;
+  if (n != 2) return;
+  GtkWidget *w = gtk_widget_pick(tabrow_widget, x, y, GTK_PICK_DEFAULT);
+  for (GtkWidget *p = w; p && p != tabrow_widget; p = gtk_widget_get_parent(p))
+    if (gtk_widget_has_css_class(p, "vb-tab") || GTK_IS_BUTTON(p) || GTK_IS_SCROLLBAR(p)) return;
+  tab_new(NULL, FALSE, TRUE);
+}
+
 static GtkWidget *build_ui(void) {
   GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(root, "vb-browser");
@@ -1976,6 +2602,9 @@ static GtkWidget *build_ui(void) {
   GtkWidget *tabrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_add_css_class(tabrow, "vb-strip");
   tabrow_widget = tabrow;
+  GtkGesture *strip_click = gtk_gesture_click_new();
+  g_signal_connect(strip_click, "pressed", G_CALLBACK(on_strip_click), NULL);
+  gtk_widget_add_controller(tabrow, GTK_EVENT_CONTROLLER(strip_click));
   GtkWidget *tabsearch = gtk_menu_button_new();
   gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(tabsearch), "go-down-symbolic");
   gtk_widget_add_css_class(tabsearch, "vb-icon");
@@ -1997,6 +2626,7 @@ static GtkWidget *build_ui(void) {
   /* toolbar: navigation, the address bar with the site button and bookmark star, and the menu */
   GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
   gtk_widget_add_css_class(bar, "vb-toolbar");
+  toolbar_widget = bar;
   back_btn = icon_button("go-previous-symbolic", "Back (Alt+Left)", G_CALLBACK(on_back), NULL);
   forward_btn = icon_button("go-next-symbolic", "Forward (Alt+Right)", G_CALLBACK(on_forward), NULL);
   reload_btn = icon_button("view-refresh-symbolic", "Reload (Ctrl+R)", G_CALLBACK(on_reload), NULL);
@@ -2310,6 +2940,18 @@ static void run_command(Client *c, const char *cmd, const char *arg) {
     find_show(TRUE);
     gtk_editable_set_text(GTK_EDITABLE(find_entry), arg ? arg : "");
     reply(c, "ok", "");
+  } else if (g_strcmp0(cmd, "click") == 0) { /* click X Y [right|middle], in page coordinates */
+    double x = 0, y = 0;
+    char which[16] = "";
+    if (!arg || sscanf(arg, "%lf %lf %15s", &x, &y, which) < 2) return reply_err(c, "usage: click X Y [right|middle]");
+    engine_view_click(v, x, y, g_strcmp0(which, "right") == 0 ? 3 : g_strcmp0(which, "middle") == 0 ? 2 : 1);
+    reply(c, "ok", "");
+  } else if (g_strcmp0(cmd, "devtools") == 0) {
+    engine_view_devtools(v, 0, 0);
+    reply(c, "ok", "");
+  } else if (g_strcmp0(cmd, "viewsource") == 0) {
+    open_view_source(view_uri(v), cur->priv);
+    reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "bookmark") == 0) {
     on_star(NULL, NULL);
     reply(c, "ok", bookmark_exists(view_uri(v)) ? "bookmarked" : "removed");
@@ -2385,12 +3027,6 @@ int vibe_plugin_init(const vibe_host *h) {
   return 0;
 }
 
-static gboolean on_pump(gpointer data) {
-  (void)data;
-  engine_pump();
-  return G_SOURCE_CONTINUE;
-}
-
 /* The setting downloads-dir, or the user's Downloads folder. */
 static char *downloads_dir(void) {
   char *dir = setting_string("downloads-dir", "");
@@ -2420,7 +3056,6 @@ int vibe_panel_open(char **argv) {
     fprintf(stderr, "browser: page engine not started (%d)\n", init);
     return -1;
   }
-  g_timeout_add(10, on_pump, NULL);
   engine_set_nav_filter(on_nav, NULL);
   engine_set_page_provider(on_page, NULL);
   char *dl = downloads_dir();
@@ -2438,7 +3073,7 @@ int vibe_panel_open(char **argv) {
   look_dark = system_prefers_dark();
   apply_look();
   if (scheme_settings) g_signal_connect(scheme_settings, "changed::color-scheme", G_CALLBACK(on_scheme_changed), NULL);
-  ads_on = setting_bool("block-ads", TRUE);
+  g_atomic_int_set(&ads_on, setting_bool("block-ads", TRUE));
   load_cosmetic();
   blocklist_start();
   restore_pinned();
@@ -2449,7 +3084,12 @@ int vibe_panel_open(char **argv) {
 /* Places the panel over the window at (x, y) with the size, in CSS pixels; hidden when not visible. */
 void vibe_panel_frame(double x, double y, double w, double h, int visible) {
   if (!panel) return;
-  if (!visible || w < 1 || h < 1 || x < 0 || y < 0) {
+  gboolean show = visible && w >= 1 && h >= 1 && x >= 0 && y >= 0;
+  if (show != panel_shown) {
+    panel_shown = show;
+    if (cur) engine_view_set_hidden(cur->view, !show);
+  }
+  if (!show) {
     gtk_widget_set_visible(panel, FALSE);
     return;
   }
