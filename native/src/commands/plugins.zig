@@ -495,8 +495,24 @@ fn stopSidecar(id: []const u8) bool {
     return true;
 }
 
+/// The pidfile of this app's sidecar: one per running app, so an app never stops the sidecars of another app.
 fn pidfilePath(a: Allocator, id: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/plugin-data/{s}/sidecar.pid", .{ try userDataDir(a), id });
+    return std.fmt.allocPrint(a, "{s}/plugin-data/{s}/sidecar-{d}.pid", .{ try userDataDir(a), id, linux.getpid() });
+}
+
+/// The app's pid in a pidfile's name ("sidecar-<pid>.pid"), or null for another file.
+fn pidOfPidfile(name: []const u8) ?c_int {
+    if (!std.mem.startsWith(u8, name, "sidecar-") or !std.mem.endsWith(u8, name, ".pid")) return null;
+    return std.fmt.parseInt(c_int, name["sidecar-".len .. name.len - ".pid".len], 10) catch null;
+}
+
+/// Whether a process with this pid exists (Linux: its /proc folder is there).
+fn appRunning(pid: c_int) bool {
+    var buffer: [32]u8 = undefined;
+    const path = std.fmt.bufPrint(&buffer, "/proc/{d}", .{pid}) catch return false;
+    var dir = std.Io.Dir.cwd().openDir(cmd.io, path, .{}) catch return false;
+    dir.close(cmd.io);
+    return true;
 }
 
 fn removePidfile(id: []const u8) void {
@@ -527,17 +543,27 @@ pub fn warmUp() void {
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    const own = linux.getpid();
     for (discover(a) catch return) |p| {
         if (p.manifest.sidecar == null) continue;
-        const path = pidfilePath(a, p.manifest.id) catch continue;
-        const raw = std.Io.Dir.cwd().readFileAlloc(cmd.io, path, a, .limited(4096)) catch continue;
-        std.Io.Dir.cwd().deleteFile(cmd.io, path) catch {};
-        var lines = std.mem.splitScalar(u8, raw, '\n');
-        const pid = std.fmt.parseInt(c_int, std.mem.trim(u8, lines.next() orelse continue, " \r"), 10) catch continue;
-        const program = lines.next() orelse continue;
-        if (!groupRunsProgram(a, pid, program)) continue;
-        killGroup(pid);
-        logLine(p.manifest.id, "[stopped] a sidecar left by the previous run");
+        const dir_path = std.fmt.allocPrint(a, "{s}/plugin-data/{s}", .{ userDataDir(a) catch continue, p.manifest.id }) catch continue;
+        var dir = std.Io.Dir.cwd().openDir(cmd.io, dir_path, .{ .iterate = true }) catch continue;
+        defer dir.close(cmd.io);
+        var it = dir.iterate();
+        while (it.next(cmd.io) catch null) |entry| {
+            // another running app owns its pidfile: its sidecars are its own
+            const app = pidOfPidfile(entry.name) orelse continue;
+            if (app == own or appRunning(app)) continue;
+            const path = std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, entry.name }) catch continue;
+            const raw = std.Io.Dir.cwd().readFileAlloc(cmd.io, path, a, .limited(4096)) catch continue;
+            std.Io.Dir.cwd().deleteFile(cmd.io, path) catch {};
+            var lines = std.mem.splitScalar(u8, raw, '\n');
+            const pid = std.fmt.parseInt(c_int, std.mem.trim(u8, lines.next() orelse continue, " \r"), 10) catch continue;
+            const program = lines.next() orelse continue;
+            if (!groupRunsProgram(a, pid, program)) continue;
+            killGroup(pid);
+            logLine(p.manifest.id, "[stopped] a sidecar left by the previous run");
+        }
     }
 }
 
@@ -676,7 +702,7 @@ fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: 
     const pid = fork();
     if (pid < 0) return error.ForkFailed;
     if (pid > 0) {
-        const pidfile = try std.fmt.allocPrint(a, "{s}/sidecar.pid", .{data});
+        const pidfile = try std.fmt.allocPrint(a, "{s}/sidecar-{d}.pid", .{ data, linux.getpid() });
         const text = try std.fmt.allocPrint(a, "{d}\n{s}", .{ pid, program });
         std.Io.Dir.cwd().writeFile(cmd.io, .{ .sub_path = pidfile, .data = text }) catch {};
     }

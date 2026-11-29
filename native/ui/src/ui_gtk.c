@@ -1444,7 +1444,7 @@ static void on_shutdown(GApplication *app, gpointer data) {
 
 int vibe_ui_main(int argc, char **argv) {
     vibe_ui_init();
-    GtkApplication *app = gtk_application_new("vn.tinjs.vibecode.ui", G_APPLICATION_DEFAULT_FLAGS);
+    GtkApplication *app = gtk_application_new("vn.tinjs.vibecode.ui", G_APPLICATION_NON_UNIQUE); /* several windows of the app may run at once */
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     g_signal_connect(app, "shutdown", G_CALLBACK(on_shutdown), NULL);
     int status = g_application_run(G_APPLICATION(app), argc, argv);
