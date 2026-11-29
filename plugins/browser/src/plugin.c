@@ -60,6 +60,7 @@ typedef struct Tab {
   GtkWidget *menu_pop;              /* the open right-click menu of this tab, or NULL */
   char *tls_uri;                    /* the page that failed TLS, for "Continue anyway" */
   char *tls_host;
+  int theme_mode;                   /* the page theme of this tab: 0 follows the app, 1 dark, 2 light (the button in the toolbar) */
   char *source_uri;                 /* a view-source tab: the page it shows (the engine reports that address) */
 } Tab;
 
@@ -798,6 +799,7 @@ static char *page_html(const char *name, const char *query) {
       : g_strcmp0(name, "tls") == 0 ? "Privacy error" : "Browser";
   const char *wrap = g_strcmp0(name, "newtab") == 0 ? "wrap ntp"
       : g_strcmp0(name, "settings") == 0 || g_strcmp0(name, "history") == 0 || g_strcmp0(name, "downloads") == 0 ? "wrap wide" : "wrap";
+  g_string_append(o, "<script>(function(){var m=matchMedia('(prefers-color-scheme: dark)');function a(){document.documentElement.setAttribute('data-theme',m.matches?'dark':'light')}a();m.addEventListener('change',a)})()</script>"); /* the tab's own theme, when it has one */
   g_string_append_printf(o, "<title>%s</title><style>%s</style></head><body><div class='%s'>", title_text, PAGE_STYLE, wrap);
 
   if (g_strcmp0(name, "newtab") == 0) {
@@ -1726,6 +1728,7 @@ static void tab_select(Tab *t) {
 static void sync_toolbar(void);
 static void decorate_entry(void);
 static void zoom_indicator(void);
+static void theme_btn_update(void);
 
 static void on_tab_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
   (void)g; (void)n; (void)x; (void)y;
@@ -2328,6 +2331,29 @@ static Tab *current(void) { return cur; }
 
 /* ---- toolbar ---- */
 
+static GtkWidget *theme_btn = NULL; /* in the toolbar: the theme of the current tab's pages, a click switches it */
+
+static void theme_btn_update(void) {
+  if (!theme_btn) return;
+  int dark = cur ? engine_view_dark(cur->view) : look_dark;
+  const char *own = cur && cur->theme_mode ? " (this tab only)" : "";
+  gtk_button_set_icon_name(GTK_BUTTON(theme_btn), dark ? "vb-moon-symbolic" : "vb-sun-symbolic");
+  char *tip = g_strdup_printf("%s theme for this tab%s: switch to %s", dark ? "Dark" : "Light", own, dark ? "light" : "dark");
+  gtk_widget_set_tooltip_text(theme_btn, tip);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(theme_btn), GTK_ACCESSIBLE_PROPERTY_LABEL, tip, -1);
+  g_free(tip);
+}
+
+/* Switches the theme of this tab's pages alone (the other tabs and the app keep theirs). */
+static void on_theme_tab(GtkButton *b, gpointer d) {
+  (void)b; (void)d;
+  if (!cur) return;
+  int dark = engine_view_dark(cur->view);
+  cur->theme_mode = dark ? 2 : 1;
+  engine_view_set_dark(cur->view, dark ? 0 : 1);
+  theme_btn_update();
+}
+
 static void sync_toolbar(void) {
   Tab *t = current();
   if (!t) return;
@@ -2376,6 +2402,7 @@ static void sync_toolbar(void) {
   g_free(h);
   if (progress) gtk_widget_set_visible(progress, engine_view_loading(t->view));
   zoom_indicator();
+  theme_btn_update();
 }
 
 static void on_back(GtkButton *b, gpointer d) { (void)b; (void)d; if (cur) engine_view_back(cur->view); }
@@ -3610,6 +3637,8 @@ static GtkWidget *build_ui(void) {
   gtk_box_append(GTK_BOX(bar), forward_btn);
   gtk_box_append(GTK_BOX(bar), reload_btn);
   gtk_box_append(GTK_BOX(bar), omni);
+  theme_btn = icon_button("vb-sun-symbolic", "Theme of this tab", G_CALLBACK(on_theme_tab), NULL);
+  gtk_box_append(GTK_BOX(bar), theme_btn);
   gtk_box_append(GTK_BOX(bar), menu_btn);
   gtk_box_append(GTK_BOX(root), bar);
   bm_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
@@ -4028,6 +4057,7 @@ static gboolean theme_idle(gpointer data) {
   (void)data;
   gboolean dark = g_atomic_int_get(&host_theme) == 2;
   engine_set_dark(dark);
+  theme_btn_update();
   if (!panel || dark == look_dark) return G_SOURCE_REMOVE;
   look_dark = dark;
   apply_look();

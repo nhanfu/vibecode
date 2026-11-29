@@ -120,6 +120,10 @@ void engine_download_cancel(guint64 download_id);
 /* The theme of the pages: dark or light. Sites that have a dark style (prefers-color-scheme) use it; sites that have
  * none are darkened by the engine's automatic dark mode. Applies to every view, open and future. */
 void engine_set_dark(gboolean dark);
+/* One view's own theme: mode -1 follows engine_set_dark (the default), 0 is light, 1 is dark. */
+void engine_view_set_dark(EngineView *v, int mode);
+/* The theme the view's pages have now: 1 dark, 0 light. */
+int engine_view_dark(EngineView *v);
 
 void engine_permission_answer(guint64 request_id, gboolean allow);
 /* lets the certificate for host through in every view (the user chose "continue") */

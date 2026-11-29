@@ -4,7 +4,7 @@ const std = @import("std");
 const cmd = @import("root.zig");
 
 pub const AppSettings = struct {
-    theme: []const u8 = "system",
+    theme: []const u8 = "dark",
     mode: []const u8 = "window",
     hotkey: []const u8 = "Alt+`",
     dropHeight: f64 = 0.6,

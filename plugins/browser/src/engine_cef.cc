@@ -343,6 +343,7 @@ const char* cursor_name(cef_cursor_type_t t) {
 }
 
 void set_auto_dark(CefRefPtr<CefBrowser> b, bool on);
+bool effective_dark(CefRefPtr<CefBrowser> b);  // the browser's own theme, or the app's
 
 // Puts a browser in the theme: prefers-color-scheme says dark or light, and for dark the engine's automatic dark mode
 // darkens the sites that bring no dark style of their own (DevTools protocol, Emulation domain). The browser's own
@@ -353,13 +354,14 @@ void apply_theme(CefRefPtr<CefBrowser> b, bool internal_page) {
   CefRefPtr<CefBrowserHost> host = b->GetHost();
   CefRefPtr<CefDictionaryValue> feature = CefDictionaryValue::Create();
   feature->SetString("name", "prefers-color-scheme");
-  feature->SetString("value", g_dark ? "dark" : "light");
+  const bool dark = effective_dark(b);
+  feature->SetString("value", dark ? "dark" : "light");
   CefRefPtr<CefListValue> features = CefListValue::Create();
   features->SetDictionary(0, feature);
   CefRefPtr<CefDictionaryValue> media = CefDictionaryValue::Create();
   media->SetList("features", features);
   host->ExecuteDevToolsMethod(0, "Emulation.setEmulatedMedia", media);
-  set_auto_dark(b, g_dark && !internal_page);
+  set_auto_dark(b, dark && !internal_page);
 }
 
 std::string uri_encode(const std::string& s) { return CefURIEncode(CefString(s), false).ToString(); }
@@ -387,6 +389,7 @@ class ViewClient : public CefClient,
   std::atomic<bool> js_enabled{true};  // read on the IO thread
   std::mutex host_mu;
   const std::string view_url_none;     // an empty address, for a client whose view is gone
+  int dark_override = -1;              // this view's own theme: -1 follows the app, 0 light, 1 dark
   int auto_dark = -1;                  // the automatic dark mode last sent to this browser: -1 none, 0 off, 1 on
   std::string page_host;               // written on the UI thread, read on the IO thread
   std::string css;                     // UI thread
@@ -971,7 +974,7 @@ bool ViewClient::OnBeforeBrowse(CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame> fra
                                 bool user_gesture, bool) {
   if (g_router_browser) g_router_browser->OnBeforeBrowse(b, frame);
   std::string url = canon_internal(request->GetURL().ToString());
-  if (frame->IsMain()) set_auto_dark(b, g_dark && !starts_with(url, "vibe:"));
+  if (frame->IsMain()) set_auto_dark(b, effective_dark(b) && !starts_with(url, "vibe:"));
   EngineView* v = view;
   if (v && g_nav_filter && g_nav_filter(g_nav_user, v, url.c_str(), user_gesture, frame->IsMain())) return true;
   // A web page never loads file: documents.
@@ -1004,6 +1007,14 @@ bool ViewClient::OnCertificateError(CefRefPtr<CefBrowser>, cef_errorcode_t cert_
 bool ViewClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame> f, CefProcessId source,
                                           CefRefPtr<CefProcessMessage> message) {
   return g_router_browser && g_router_browser->OnProcessMessageReceived(b, f, source, message);
+}
+
+bool effective_dark(CefRefPtr<CefBrowser> b) {
+  if (b) {
+    auto it = g_clients.find(b->GetIdentifier());
+    if (it != g_clients.end() && it->second->dark_override >= 0) return it->second->dark_override == 1;
+  }
+  return g_dark;
 }
 
 void set_auto_dark(CefRefPtr<CefBrowser> b, bool on) {
@@ -1638,6 +1649,19 @@ void engine_set_dark(gboolean dark) {
     const std::string &page = c->view ? (c->view->uri.empty() ? c->view->pending_url : c->view->uri) : c->view_url_none;
     apply_theme(c->browser, page.compare(0, 5, "vibe:") == 0);
   }
+}
+
+void engine_view_set_dark(EngineView *v, int mode) {
+  if (!v || !v->client) return;
+  v->client->dark_override = mode < 0 ? -1 : (mode ? 1 : 0);
+  if (!v->client->browser) return;
+  const std::string &page = v->uri.empty() ? v->pending_url : v->uri;
+  apply_theme(v->client->browser, page.compare(0, 5, "vibe:") == 0);
+}
+
+int engine_view_dark(EngineView *v) {
+  if (v && v->client && v->client->dark_override >= 0) return v->client->dark_override;
+  return g_dark ? 1 : 0;
 }
 
 void engine_set_nav_filter(EngineNavFilter fn, void *user) {

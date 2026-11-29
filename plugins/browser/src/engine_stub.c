@@ -72,6 +72,8 @@ void engine_view_print_pdf(EngineView *v, const char *pdf_path, void (*done)(voi
   (void)v; (void)pdf_path;
   if (done) done(user, FALSE);
 }
+void engine_view_set_dark(EngineView *v, int mode) { (void)v; (void)mode; }
+int engine_view_dark(EngineView *v) { (void)v; return 0; }
 void engine_view_focus(EngineView *v) { (void)v; }
 void engine_dialog_answer(guint64 request_id, gboolean ok, const char *text) { (void)request_id; (void)ok; (void)text; }
 void engine_file_answer(guint64 request_id, const char *const *paths) { (void)request_id; (void)paths; }

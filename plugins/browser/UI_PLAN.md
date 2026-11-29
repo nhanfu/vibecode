@@ -482,3 +482,12 @@ New Tab page shows one of them at random, never the one shown just before. The l
 picture reloads an open New Tab as soon as it arrives. Settings > New tab > Background pictures turns it off. Checked: eight
 pictures downloaded, four new tabs in a row showed Nice, Fiddlehead fern, Prague, Fiddlehead fern (no two alike in a row).
 Pictures from the earlier single-file version (`bg.jpg`) are ignored and can be deleted.
+
+### 10.17 A theme button for each tab
+The toolbar has a sun / moon button (left of the menu) that switches the pages of the current tab between light and dark
+without touching the other tabs or the app. A tab starts by following the app's theme; after the button it keeps its own
+(the tooltip says "this tab only"). It applies to web pages (prefers-color-scheme and the engine's automatic dark mode,
+per view: `engine_view_set_dark`) and to the browser's own pages, which now read the theme from the tab (`data-theme` is set
+from prefers-color-scheme). The browser's own bars follow the app. Checked: two tabs of a test page, one switched to light:
+PAGE LIGHT in that tab and PAGE DARK in the other, the Settings page light in the switched tab, the button shows a moon
+when the other tab is selected. The tab's choice is not kept after the tab closes or the app restarts.
