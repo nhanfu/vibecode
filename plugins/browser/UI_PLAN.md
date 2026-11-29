@@ -370,8 +370,13 @@ Built and checked in Xvfb with `vibe-browser` (light and dark), and the app side
      without one are darkened. It applies to new views and to the open ones at once, without reloading them. The auto
      dark mode worked on this CEF build, so the fallback of the plan (a command line switch) was not needed.
    - The panel's palette, the internal pages (the open ones are reloaded) and the web content change together.
-   - `vibe-browser --theme light|dark|system` (default: the desktop's, read from GTK, and followed when it changes).
+   - `vibe-browser --theme light|dark` tells the plugin; without it (the default) the plugin reads the desktop's colour
+     scheme itself (GSettings, answered at once, followed when it changes). GTK's `gtk-interface-color-scheme` was tried
+     first and dropped: it is not known yet when the window opens, so the first page came out light on a dark desktop.
      `browser-ctl`'s socket has `theme light|dark` to try a switch.
+   - The browser's own pages (`vibe:`) already come in the theme's colours, so the engine keeps its automatic dark mode off
+     for them (it is switched at each main-frame navigation, and for the view's first page at creation); otherwise they
+     were darkened a second time (background 18,18,18 instead of 32,33,36). Checked: first page, web page, and back.
    - Checked: panel and pages light and dark; a switch while running (panel, page without reload, open New Tab page);
      the app (own D-Bus session) with the setting `light` gives pages that see `prefers-color-scheme: light`, with `dark`
      gives `dark`. Not checked: changing the theme through the app's `appSetSettings` while it runs (compiled, and it
@@ -380,3 +385,7 @@ Built and checked in Xvfb with `vibe-browser` (light and dark), and the app side
 
 Left for wave 4 (seen again in the screenshots): the empty bookmarks bar still takes 40 px under the toolbar; the
 padlock on internal pages; the address bar of a `view-source:` tab.
+
+Found while looking at the standalone again (all fixed in the same commit): a CSS rule inserted in the middle of another
+rule gave "Theme parser error" and dropped the accent colour of the bookmark star (now 138,180,248 in dark; the log has
+no parser errors); the tab's close icon is 12 px.

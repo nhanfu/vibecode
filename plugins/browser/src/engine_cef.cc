@@ -341,9 +341,13 @@ const char* cursor_name(cef_cursor_type_t t) {
   }
 }
 
+void set_auto_dark(CefRefPtr<CefBrowser> b, bool on);
+
 // Puts a browser in the theme: prefers-color-scheme says dark or light, and for dark the engine's automatic dark mode
-// darkens the sites that bring no dark style of their own (DevTools protocol, Emulation domain). UI thread.
-void apply_theme(CefRefPtr<CefBrowser> b) {
+// darkens the sites that bring no dark style of their own (DevTools protocol, Emulation domain). The browser's own
+// pages (vibe:) are already in the theme's colours: the automatic dark mode is kept off for them, or it would darken
+// them a second time. UI thread.
+void apply_theme(CefRefPtr<CefBrowser> b, bool internal_page) {
   if (!b) return;
   CefRefPtr<CefBrowserHost> host = b->GetHost();
   CefRefPtr<CefDictionaryValue> feature = CefDictionaryValue::Create();
@@ -354,9 +358,7 @@ void apply_theme(CefRefPtr<CefBrowser> b) {
   CefRefPtr<CefDictionaryValue> media = CefDictionaryValue::Create();
   media->SetList("features", features);
   host->ExecuteDevToolsMethod(0, "Emulation.setEmulatedMedia", media);
-  CefRefPtr<CefDictionaryValue> dark = CefDictionaryValue::Create();
-  if (g_dark) dark->SetBool("enabled", true);  // no parameter removes the override
-  host->ExecuteDevToolsMethod(0, "Emulation.setAutoDarkModeOverride", dark);
+  set_auto_dark(b, g_dark && !internal_page);
 }
 
 std::string uri_encode(const std::string& s) { return CefURIEncode(CefString(s), false).ToString(); }
@@ -383,6 +385,8 @@ class ViewClient : public CefClient,
   int browser_id = 0;
   std::atomic<bool> js_enabled{true};  // read on the IO thread
   std::mutex host_mu;
+  const std::string view_url_none;     // an empty address, for a client whose view is gone
+  int auto_dark = -1;                  // the automatic dark mode last sent to this browser: -1 none, 0 off, 1 on
   std::string page_host;               // written on the UI thread, read on the IO thread
   std::string css;                     // UI thread
   int view_w = 800, view_h = 600, scale = 1;
@@ -937,6 +941,7 @@ bool ViewClient::OnBeforeBrowse(CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame> fra
                                 bool user_gesture, bool) {
   if (g_router_browser) g_router_browser->OnBeforeBrowse(b, frame);
   std::string url = canon_internal(request->GetURL().ToString());
+  if (frame->IsMain()) set_auto_dark(b, g_dark && !starts_with(url, "vibe:"));
   EngineView* v = view;
   if (v && g_nav_filter && g_nav_filter(g_nav_user, v, url.c_str(), user_gesture, frame->IsMain())) return true;
   // A web page never loads file: documents.
@@ -971,12 +976,25 @@ bool ViewClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> b, CefRefPtr<Cef
   return g_router_browser && g_router_browser->OnProcessMessageReceived(b, f, source, message);
 }
 
+void set_auto_dark(CefRefPtr<CefBrowser> b, bool on) {
+  if (!b) return;
+  auto it = g_clients.find(b->GetIdentifier());
+  int want = on ? 1 : 0;
+  if (it != g_clients.end()) {
+    if (it->second->auto_dark == want) return; /* already so: no message */
+    it->second->auto_dark = want;
+  }
+  CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+  if (on) params->SetBool("enabled", true);  // no parameter removes the override
+  b->GetHost()->ExecuteDevToolsMethod(0, "Emulation.setAutoDarkModeOverride", params);
+}
+
 void ViewClient::OnAfterCreated(CefRefPtr<CefBrowser> b) {
   browser = b;
   browser_id = b->GetIdentifier();
   g_clients[browser_id] = this;
   EngineView* v = view;
-  apply_theme(b);
+  apply_theme(b, v && v->pending_url.compare(0, 5, "vibe:") == 0); /* the page the view starts with; OnBeforeBrowse settles later ones */
   if (v && v->hidden) b->GetHost()->WasHidden(true);
   if (v && !std::isnan(v->pending_zoom)) {
     b->GetHost()->SetZoomLevel(std::log(v->pending_zoom) / std::log(kZoomStep));
@@ -1583,8 +1601,13 @@ void engine_shutdown(void) {
 void engine_set_dark(gboolean dark) {
   if (g_dark == (dark != FALSE)) return;
   g_dark = dark != FALSE;
-  for (auto &kv : g_clients)
-    if (kv.second->browser) apply_theme(kv.second->browser);
+  for (auto &kv : g_clients) {
+    ViewClient *c = kv.second;
+    if (!c->browser) continue;
+    // the address is empty until the first page commits: the page the view was asked to load says what it is
+    const std::string &page = c->view ? (c->view->uri.empty() ? c->view->pending_url : c->view->uri) : c->view_url_none;
+    apply_theme(c->browser, page.compare(0, 5, "vibe:") == 0);
+  }
 }
 
 void engine_set_nav_filter(EngineNavFilter fn, void *user) {

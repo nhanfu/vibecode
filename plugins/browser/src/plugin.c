@@ -367,9 +367,9 @@ static void append_escaped(GString *out, const char *s) {
 }
 
 static const char *PAGE_STYLE =
-  ":root{--bg:#ffffff;--fg:#202124;--mut:#5f6368;--line:#dadce0;--acc:#1a73e8;--hover:#f1f3f4;--card:#f1f3f4}\n"
+  ":root{--bg:#ffffff;--fg:#202124;--mut:#5f6368;--line:#dadce0;--acc:#1a73e8;--hover:#f1f3f4;--card:#f1f3f4;color-scheme:light}\n"
   ":root[data-theme=dark]{--bg:#202124;--fg:#e8eaed;--mut:#9aa0a6;--line:#3c4043;"
-  "--acc:#8ab4f8;--hover:#303134;--card:#303134}\n"
+  "--acc:#8ab4f8;--hover:#303134;--card:#303134;color-scheme:dark}\n"
   "*{box-sizing:border-box}\n"
   "html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}\n"
   ".wrap{max-width:760px;margin:0 auto;padding:48px 24px 64px}\n"
@@ -470,9 +470,9 @@ static void append_link_row(GString *o, Item *it, const char *extra) {
 
 static char *page_html(const char *name, const char *query) {
   GString *o = g_string_new(look_dark ? "<!doctype html><html data-theme='dark'><head><meta charset='utf-8'>"
-                                        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                                        "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='color-scheme' content='light dark'>"
                             : "<!doctype html><html data-theme='light'><head><meta charset='utf-8'>"
-                              "<meta name='viewport' content='width=device-width,initial-scale=1'>");
+                              "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='color-scheme' content='light dark'>");
   const char *title_text = g_strcmp0(name, "newtab") == 0 ? "New Tab"
       : g_strcmp0(name, "history") == 0 ? "History"
       : g_strcmp0(name, "bookmarks") == 0 ? "Bookmarks"
@@ -654,7 +654,7 @@ static char *error_page_html(const char *query_raw) {
                                g_str_has_prefix(url, "file:") || g_str_has_prefix(url, "ftp:"));
   GString *o = g_string_new(NULL);
   g_string_append_printf(o, "<!doctype html><html data-theme='%s'><head><meta charset='utf-8'>"
-                            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                            "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='color-scheme' content='light dark'>"
                             "<title>%s</title><style>%s</style></head><body><div class='wrap'><div class='err'>",
                          look_dark ? "dark" : "light", title, PAGE_STYLE);
   g_string_append(o, "<svg class='ico' width='64' height='64' viewBox='0 0 24 24' fill='none' stroke='currentColor' "
@@ -2213,14 +2213,14 @@ static const char *LOOK_RULES =
   ".vb-browser .vb-tab-content label { color: @vb_muted; font-size: 13px; }\n"
   ".vb-browser .vb-tab-active .vb-tab-content label { color: @vb_fg; }\n"
   ".vb-browser .vb-tab-close { min-width: 16px; min-height: 16px; padding: 0; border: none;\n"
-  ".vb-browser .vb-tab-close image { -gtk-icon-size: 10px; }\n"
-  ".vb-browser .vb-tab-close { color: @vb_muted; }\n"
-  ".vb-browser .vb-tab-close:hover { color: @vb_fg; }\n"
-  ".vb-browser .vb-icon image { -gtk-icon-size: 18px; }\n"
-  ".vb-browser .vb-starred { color: @vb_accent; }\n"
   "  box-shadow: none; background: transparent; border-radius: 50%; }\n"
   ".vb-browser .vb-tab-close { transition: background-color 100ms ease; }\n"
   ".vb-browser .vb-tab-close:hover { background-color: alpha(@vb_fg, 0.12); }\n"
+  ".vb-browser .vb-tab-close image { -gtk-icon-size: 12px; }\n"
+  ".vb-browser .vb-tab-close { color: @vb_muted; }\n"
+  ".vb-browser .vb-tab-close:hover { color: @vb_fg; }\n"
+  ".vb-browser .vb-icon image { -gtk-icon-size: 18px; }\n"
+  ".vb-browser .vb-icon.vb-starred, .vb-browser .vb-icon.vb-starred image { color: @vb_accent; }\n"
   ".vb-browser .vb-icon { min-width: 32px; min-height: 32px; padding: 0; border: none; box-shadow: none;\n"
   "  background: transparent; border-radius: 50%; color: @vb_fg; transition: background-color 100ms ease; }\n"
   ".vb-browser .vb-icon:hover { background-color: @vb_hover; }\n"

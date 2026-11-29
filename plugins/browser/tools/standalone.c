@@ -9,7 +9,7 @@
  * --data DIR   the browser's data folder (history, bookmarks, settings, cookies). Default:
  *              $XDG_DATA_HOME/vibe-browser (~/.local/share/vibe-browser). One program at a time may use a folder,
  *              so the app's own folder (<userData>/plugin-data/browser) is not shared while the app runs.
- * --theme      the theme of the panel and of the pages: light, dark, or system (default: the desktop's)
+ * --theme      the theme of the panel and of the pages: light or dark; the default follows the desktop's
  * F11          full screen (the page's own full screen, for a video, is handled by the plugin).
  */
 #define _GNU_SOURCE
@@ -32,30 +32,12 @@ static void (*engine_stop)(void) = NULL;
 static void (*set_theme)(int) = NULL;
 static const char *theme_choice = "system";
 
-/* The desktop's colour scheme as GTK reports it (GTK 4.20 has the setting; older GTK has the dark-theme flag). */
-static int system_dark(void) {
-  GtkSettings *settings = gtk_settings_get_default();
-  if (g_object_class_find_property(G_OBJECT_GET_CLASS(settings), "gtk-interface-color-scheme")) {
-    int scheme = 0;
-    g_object_get(settings, "gtk-interface-color-scheme", &scheme, NULL);
-    if (scheme == GTK_INTERFACE_COLOR_SCHEME_DARK) return 1;
-    if (scheme == GTK_INTERFACE_COLOR_SCHEME_LIGHT) return 0;
-  }
-  gboolean prefer_dark = FALSE;
-  g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer_dark, NULL);
-  return prefer_dark;
-}
-
-/* Tells the plugin the theme: what --theme says, or the desktop's. */
+/* With --theme light or dark the plugin is told. With the default (system) it is not: the plugin then reads the desktop's
+ * colour scheme itself (GSettings, answered at once, and followed when it changes). GTK's own setting is not used here:
+ * it is not known yet when the window opens, so the first page came out light on a dark desktop. */
 static void push_theme(void) {
-  if (!set_theme) return;
-  int dark = !strcmp(theme_choice, "dark") ? 1 : !strcmp(theme_choice, "light") ? 0 : system_dark();
-  set_theme(dark);
-}
-
-static void on_scheme_notify(GObject *settings, GParamSpec *pspec, gpointer data) {
-  (void)settings; (void)pspec; (void)data;
-  push_theme();
+  if (!set_theme || !strcmp(theme_choice, "system")) return;
+  set_theme(!strcmp(theme_choice, "dark") ? 1 : 0);
 }
 
 static void *host_overlay(void) { return overlay; }
@@ -144,12 +126,6 @@ int main(int argc, char **argv) {
     return 1;
   }
   push_theme(); /* before the panel opens, so it starts in the right colours */
-  if (strcmp(theme_choice, "system") == 0) {
-    GtkSettings *settings = gtk_settings_get_default();
-    g_signal_connect(settings, "notify::gtk-application-prefer-dark-theme", G_CALLBACK(on_scheme_notify), NULL);
-    if (g_object_class_find_property(G_OBJECT_GET_CLASS(settings), "gtk-interface-color-scheme"))
-      g_signal_connect(settings, "notify::gtk-interface-color-scheme", G_CALLBACK(on_scheme_notify), NULL);
-  }
   if (open_panel(none) != 0) {
     fprintf(stderr, "vibe-browser: the browser did not start (is another one using %s?)\n", data);
     return 1;
