@@ -389,3 +389,14 @@ padlock on internal pages; the address bar of a `view-source:` tab.
 Found while looking at the standalone again (all fixed in the same commit): a CSS rule inserted in the middle of another
 rule gave "Theme parser error" and dropped the accent colour of the bookmark star (now 138,180,248 in dark; the log has
 no parser errors); the tab's close icon is 12 px.
+
+### 10.9 Status of wave 4 (first part)
+Done, checked in the standalone (dark) with screenshots:
+- The bookmarks bar is shown only when it has bookmarks, the user has not hidden it (Ctrl+Shift+B, remembered in the
+  `bookmarks-bar` setting) and no page is full screen: no empty 40 px strip under the toolbar.
+- B1 Padlock: a neutral icon and "This is a page of the browser" for `vibe:`, `about:` and `view-source:` pages.
+- A `view-source:` tab shows `view-source:URL` in the address bar (the engine reports the underlying address; the tab
+  remembers which one it shows).
+- B2 The first click in the address bar selects the whole address. B4 The placeholder names the search engine in use.
+Left for wave 4: B3 (domain in bold), B5 dropdown, B6 done in wave 3, B7 zoom indicator, C1 (overflow menu, right-click,
+reorder), C2–C5.

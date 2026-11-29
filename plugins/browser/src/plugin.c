@@ -57,6 +57,7 @@ typedef struct Tab {
   GtkWidget *menu_pop;              /* the open right-click menu of this tab, or NULL */
   char *tls_uri;                    /* the page that failed TLS, for "Continue anyway" */
   char *tls_host;
+  char *source_uri;                 /* a view-source tab: the page it shows (the engine reports that address) */
 } Tab;
 
 static GPtrArray *tabs = NULL;
@@ -102,10 +103,10 @@ static GtkWidget *status = NULL;
 static GtkWidget *bm_bar = NULL;             /* the bookmarks bar under the toolbar */
 static GtkWidget *toolbar_widget = NULL;     /* the navigation bar */
 static Tab *fullscreen_tab = NULL;           /* the tab whose page is full screen: the bars are hidden meanwhile */
-static gboolean bm_bar_was_visible = FALSE;
 static gboolean panel_shown = FALSE;          /* the panel is on screen: only then does a page paint */
 static void set_bars_visible(gboolean on);
 static void refresh_bookmarks_bar(void);
+static void bm_apply(void);
 static void save_pinned(void);
 static void on_tab_context(GtkGestureClick *g, int n, double x, double y, gpointer data);
 static const int pin_width = 36;             /* a pinned tab: its icon only */
@@ -135,6 +136,16 @@ static char *host_of(const char *uri) {
   char *out = h && *h ? g_strdup(h) : NULL;
   g_uri_unref(u);
   return out;
+}
+
+/* The placeholder of the address bar names the search engine in use. */
+static void update_placeholder(void) {
+  char *e = setting_string("search-engine", "google");
+  const char *name = g_strcmp0(e, "duckduckgo") == 0 ? "DuckDuckGo" : g_strcmp0(e, "bing") == 0 ? "Bing" : "Google";
+  g_free(e);
+  char *txt = g_strdup_printf("Search %s or type a URL", name);
+  if (entry) gtk_entry_set_placeholder_text(GTK_ENTRY(entry), txt);
+  g_free(txt);
 }
 
 static const char *engine_template(void) {
@@ -1022,7 +1033,8 @@ static void ctx_state_free(gpointer p) {
 static void open_view_source(const char *uri, gboolean priv) {
   if (!uri || !*uri || uri_is_internal(uri)) return;
   char *src = g_strconcat("view-source:", uri, NULL);
-  tab_new(src, priv, TRUE);
+  Tab *t = tab_new(src, priv, TRUE);
+  if (t) t->source_uri = g_strdup(uri);
   g_free(src);
 }
 
@@ -1165,7 +1177,7 @@ static void on_context_menu(void *user, EngineView *v, const EngineContext *ctx)
 static void set_bars_visible(gboolean on) {
   if (tabrow_widget) gtk_widget_set_visible(tabrow_widget, on);
   if (toolbar_widget) gtk_widget_set_visible(toolbar_widget, on);
-  if (bm_bar) gtk_widget_set_visible(bm_bar, on && bm_bar_was_visible);
+  bm_apply();
   if (!on && find_bar) gtk_widget_set_visible(find_bar, FALSE);
 }
 
@@ -1176,7 +1188,6 @@ static void on_fullscreen_changed(void *user, EngineView *v, gboolean on) {
       engine_view_exit_fullscreen(v);
       return;
     }
-    if (!fullscreen_tab) bm_bar_was_visible = bm_bar && gtk_widget_get_visible(bm_bar);
     fullscreen_tab = t;
     set_bars_visible(FALSE);
   } else if (fullscreen_tab == t) {
@@ -1350,6 +1361,7 @@ static gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user
       history_clear();
     } else if (g_strcmp0(act, "engine") == 0 && val) {
       setting_set_string("search-engine", val);
+      update_placeholder();
     } else if (g_strcmp0(act, "block-ads") == 0 && val) {
       setting_set_bool("block-ads", g_strcmp0(val, "1") == 0);
       g_atomic_int_set(&ads_on, setting_bool("block-ads", TRUE));
@@ -1742,6 +1754,7 @@ static void tab_close(Tab *t) {
   engine_view_destroy(t->view); /* a private tab's cookies and storage go with the last private view */
   g_free(t->tls_uri);
   g_free(t->tls_host);
+  g_free(t->source_uri);
   g_free(t->site_host);
   g_free(t->name);
   g_free(t);
@@ -1766,8 +1779,10 @@ static void sync_toolbar(void) {
   const char *uri = view_uri(t->view);
   if (!bar_typing) {
     char *failed = error_page_url(uri);
-    const char *shown = failed ? failed : *uri && strcmp(uri, "about:blank") != 0 && !uri_is_internal(uri) ? uri : "";
+    char *vs = t->source_uri && g_strcmp0(uri, t->source_uri) == 0 ? g_strconcat("view-source:", uri, NULL) : NULL;
+    const char *shown = vs ? vs : failed ? failed : *uri && strcmp(uri, "about:blank") != 0 && !uri_is_internal(uri) ? uri : "";
     gtk_editable_set_text(GTK_EDITABLE(entry), shown);
+    g_free(vs);
     g_free(failed);
   }
   /* A button that turns insensitive while it has the keyboard loses focus to the window's first control;
@@ -1782,9 +1797,11 @@ static void sync_toolbar(void) {
   gtk_button_set_icon_name(GTK_BUTTON(reload_btn), busy ? "vb-close-symbolic" : "vb-reload-symbolic");
   gtk_widget_set_tooltip_text(reload_btn, busy ? "Stop loading (Esc)" : "Reload (Ctrl+R)");
   gboolean secure = g_str_has_prefix(uri, "https:");
-  gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(lock_btn), secure ? "channel-secure-symbolic" : "channel-insecure-symbolic");
-  gtk_widget_set_tooltip_text(lock_btn, secure ? "Connection is secure" : "Connection is not secure");
-  gtk_label_set_text(GTK_LABEL(shield_conn), secure ? "Connection is secure" : "Connection is not secure");
+  gboolean neutral = (t->source_uri && g_strcmp0(uri, t->source_uri) == 0) || !*uri || uri_is_internal(uri) || g_str_has_prefix(uri, "about:") || g_str_has_prefix(uri, "view-source:");
+  const char *conn = neutral ? "This is a page of the browser" : secure ? "Connection is secure" : "Connection is not secure";
+  gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(lock_btn), neutral ? "dialog-information-symbolic" : secure ? "channel-secure-symbolic" : "channel-insecure-symbolic");
+  gtk_widget_set_tooltip_text(lock_btn, conn);
+  gtk_label_set_text(GTK_LABEL(shield_conn), conn);
   gboolean marked = bookmark_exists(uri);
   gtk_button_set_icon_name(GTK_BUTTON(star_btn), marked ? "vb-star-symbolic" : "vb-star-border-symbolic");
   if (marked) gtk_widget_add_css_class(star_btn, "vb-starred");
@@ -1817,6 +1834,14 @@ static void on_reload(GtkButton *b, gpointer d) {
   if (failed) tab_load(cur, failed);
   else engine_view_reload(cur->view);
   g_free(failed);
+}
+
+static void on_entry_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d) {
+  (void)n; (void)x; (void)y; (void)d;
+  if (gtk_widget_has_focus(gtk_widget_get_first_child(entry)) || gtk_widget_has_focus(entry)) return;
+  gtk_widget_grab_focus(entry);
+  gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
+  gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
 }
 
 static GPtrArray *suggest_rows = NULL; /* the rows of the dropdown, in order */
@@ -2156,7 +2181,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
   if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) { next_tab(shift || keyval == GDK_KEY_ISO_Left_Tab ? -1 : 1); return TRUE; }
   if (shift && k == 'n') { tab_new(NULL, TRUE, TRUE); return TRUE; }
   if (shift && k == 't') { reopen_closed(); return TRUE; }
-  if (shift && k == 'b' && bm_bar) { gtk_widget_set_visible(bm_bar, !gtk_widget_get_visible(bm_bar)); return TRUE; }
+  if (shift && k == 'b' && bm_bar) { setting_set_bool("bookmarks-bar", !setting_bool("bookmarks-bar", TRUE)); bm_apply(); return TRUE; }
   if (shift && k == 'o') { open_internal("bookmarks"); return TRUE; }
   if (shift && keyval == GDK_KEY_Delete) { open_internal("history"); return TRUE; }
   if (!shift && k >= '1' && k <= '9') {
@@ -2503,6 +2528,14 @@ static void on_bm_open(GtkButton *b, gpointer data) {
   else tab_new(url, FALSE, TRUE);
 }
 
+/* The bar is shown when there is something on it, the user has not hidden it (Ctrl+Shift+B), and no page is full screen:
+   an empty bar would only take 40 px under the toolbar. */
+static void bm_apply(void) {
+  if (!bm_bar) return;
+  gboolean any = gtk_widget_get_first_child(bm_bar) != NULL;
+  gtk_widget_set_visible(bm_bar, any && !fullscreen_tab && setting_bool("bookmarks-bar", TRUE));
+}
+
 /* One button per bookmark, in the order they were saved. Called after each change to the bookmarks. */
 static void refresh_bookmarks_bar(void) {
   if (!bm_bar) return;
@@ -2521,6 +2554,7 @@ static void refresh_bookmarks_bar(void) {
     g_signal_connect(btn, "clicked", G_CALLBACK(on_bm_open), it->url);
     gtk_box_append(GTK_BOX(bm_bar), btn);
   }
+  bm_apply();
 }
 
 /* Pinned tabs are kept across runs: their addresses, in strip order. Nothing is written while they are
@@ -2626,13 +2660,18 @@ static GtkWidget *build_ui(void) {
   gtk_widget_set_tooltip_text(lock_btn, "Site settings");
   entry = gtk_entry_new();
   gtk_widget_add_css_class(entry, "vb-omni-entry");
-  gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Search Google or type a URL");
+  update_placeholder();
   gtk_widget_set_hexpand(entry, TRUE);
   g_signal_connect(entry, "activate", G_CALLBACK(on_entry_activate), NULL);
   g_signal_connect(entry, "changed", G_CALLBACK(on_entry_changed), NULL);
   GtkEventController *entry_keys = gtk_event_controller_key_new();
   g_signal_connect(entry_keys, "key-pressed", G_CALLBACK(on_entry_key), NULL);
   gtk_widget_add_controller(entry, entry_keys);
+  /* The first click in the bar selects the address, as in Chrome; the next ones place the cursor. */
+  GtkGesture *entry_click = gtk_gesture_click_new();
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(entry_click), GTK_PHASE_CAPTURE);
+  g_signal_connect(entry_click, "pressed", G_CALLBACK(on_entry_pressed), NULL);
+  gtk_widget_add_controller(entry, GTK_EVENT_CONTROLLER(entry_click));
   GtkEventController *entry_focus = gtk_event_controller_focus_new();
   g_signal_connect(entry_focus, "leave", G_CALLBACK(on_entry_bar_left), NULL);
   gtk_widget_add_controller(entry, entry_focus);
