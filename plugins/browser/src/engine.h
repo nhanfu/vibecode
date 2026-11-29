@@ -1,8 +1,9 @@
 /*
  * Browser engine contract for the Browser plugin (Chromium through CEF, off-screen rendering into GTK).
  *
- * Everything here is called and delivered on the GTK main thread. engine_pump() must run regularly
- * (the plugin calls it from a 10 ms timeout) because CEF's work happens inside it.
+ * Everything here is called and delivered on the GTK main thread, except the block filter (see below). CEF's work
+ * happens in its message loop, which the engine runs itself on the GTK main loop when CEF asks for it (and every
+ * 250 ms as a safety net); a caller does not pump.
  * Strings passed to callbacks are valid only during the call; copy them if they are kept.
  * This header is the only thing the plugin's UI (src/plugin.c) knows about the engine.
  */
@@ -56,8 +57,9 @@ typedef struct {
   void (*title_changed)(void *user, EngineView *v, const char *title);
   /* the link under the pointer; NULL or "" when there is none */
   void (*link_hover)(void *user, EngineView *v, const char *uri);
-  /* the page asked for a new window (target=_blank, window.open); the UI opens a tab for uri */
-  void (*new_view_request)(void *user, EngineView *v, const char *uri);
+  /* the page asked for a new window (target=_blank, window.open); the UI opens a tab for uri when the request
+     came from a user gesture (a click), and blocks it otherwise */
+  void (*new_view_request)(void *user, EngineView *v, const char *uri, gboolean user_gesture);
   /* find in page: matches < 0 means "no matches"; active is the 1-based current match */
   void (*find_result)(void *user, EngineView *v, int matches, int active);
   /* the page asks for a permission. The UI must answer with engine_permission_answer(request_id, allow). */
@@ -94,7 +96,9 @@ typedef gboolean (*EngineNavFilter)(void *user, EngineView *v, const char *uri, 
  * is g_free()d by the engine. */
 typedef char *(*EnginePageProvider)(void *user, const char *path, const char *query);
 
-/* Blocking of requests: return TRUE to block the request. kind is one of the BLK_ values in blocker.h. */
+/* Blocking of requests: return TRUE to block the request. kind is one of the BLK_ values in blocker.h.
+ * Unlike everything else, this is called on CEF's network (IO) thread, once for every request of a page, so it
+ * must be thread-safe and quick. (A hop to the GTK thread for each request made every page load wait for it.) */
 typedef gboolean (*EngineBlockFilter)(void *user, const char *url, const char *page_host, int kind);
 
 /* Subprocess entry point: the helper executable's main() returns this. CEF starts renderer, GPU and utility
@@ -150,6 +154,8 @@ void engine_view_eval(EngineView *v, const char *script,
 /* Saves the visible part of the page as PNG. */
 void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(void *user, gboolean ok), void *user);
 void engine_view_focus(EngineView *v);
+/* A view that is not on screen (a background tab, a hidden panel) stops painting and runs its timers slowly. */
+void engine_view_set_hidden(EngineView *v, gboolean hidden);
 
 /* Answers a js_dialog / file_dialog event. paths is NULL-terminated (NULL or empty: cancelled). */
 void engine_dialog_answer(guint64 request_id, gboolean ok, const char *text);

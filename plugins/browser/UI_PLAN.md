@@ -306,4 +306,41 @@ drive it; screenshots in light and dark):
 Known gaps and notes:
 - Address bar of a `view-source:` tab shows the page's address (the engine reports the underlying URL): wave 4.
 - The panel's popovers and tooltips have a black frame in Xvfb (no compositor), as noted before.
-- Wave 1 does not change the 10 ms pump or the request path: those are wave 2.
+- Wave 1 does not change the 10 ms pump or the request path: those are wave 2 (see 10.7).
+
+### 10.7 The browser without the app, and the status of wave 2
+
+**vibe-browser** (`tools/standalone.c`, built by `build.sh` into `bin/vibe-browser`, plus `bin/vibe-browser.desktop`):
+the plugin as a program of its own. It opens a window, gives the plugin the window's overlay, follows the window size,
+handles F11 and SIGINT/SIGTERM, and calls `engine_shutdown` on close so cookies and the cache are written. Data folder:
+`--data DIR`, default `~/.local/share/vibe-browser` (one program at a time per folder, so not the app's own folder while
+the app runs). Checked in Xvfb: starts, loads a page through the control socket, exits cleanly on SIGTERM.
+`build.sh` also links the runtime's `Resources/` (icudtl.dat, .pak files), which a fresh build lacked.
+
+Wave 2 (robustness and speed), checked in Xvfb with `vibe-browser`:
+- Message pump: `external_message_pump`. CEF says when it needs its loop (`OnScheduleMessagePumpWork`, any thread); one
+  GLib timeout carries the earliest request, and a 250 ms timer is a safety net. The plugin's 10 ms timer (100 wake-ups
+  a second, always) is gone. Measured with counters: idle, the loop ran 0 to 3 times a second. Alert, confirm, prompt,
+  page loads and tab switches all work with it.
+- Block filter: `OnBeforeResourceLoad` decides on CEF's network thread (`block_mu` guards `blocker_match`'s scratch
+  buffers; `host_list_has` reads a hash set under a lock; `ads_on` is atomic). Before, every request of a page went to
+  the GTK thread and back. A blocked page itself now shows "This page was blocked" (it used to do nothing).
+- `host_list_has`: hash sets built at start and when a list changes, not a settings-file parse per call.
+- Background tabs and a hidden panel: `WasHidden(true)` (`engine_view_set_hidden`); the shown tab of a shown panel
+  paints. Checked: a tab loaded in the background renders when selected; a background tab still answers `eval`.
+- `window.open` without a user gesture is blocked with "Popup blocked: host" in the status bubble (4 s); a click on a
+  `target=_blank` link opens the tab. Checked both.
+- Drop on the tab strip: only the address of one of our tabs is accepted (any other text was cast to a `Tab *`);
+  pinned tabs stay in front. Checked by reading and by build; a real drag of text onto the strip was not tried.
+- Load progress ticks no longer redo the toolbar (`sync_toolbar`, favicon, strip): only the bar moves; the rest runs when
+  loading starts and stops.
+- History: at most 20000 newest entries (the file is trimmed at start and in steps while running); the History page
+  makes a heading only when the calendar day changes (was 3 `GDateTime` per row).
+- The tab's right-click menu is unparented after its signal and with the tab; "Close tab" closes after the menu is gone.
+- Shortcuts use the key's Latin letter when the active layout gives none (Cyrillic, Greek, ...). Checked by build
+  only: no second layout in Xvfb.
+
+Not a result of wave 2: with Xvfb and the software renderer the browser's main thread uses a whole core even when idle,
+in the build before wave 2 too (an empty GTK4 window does not). The app on a real desktop does not. It is a test
+environment effect that is not understood: a first look with `LD_PRELOAD` counters shows GTK-internal zero-interval
+timeouts at about 60 a second, not our code. Check on a real desktop before wave 3.

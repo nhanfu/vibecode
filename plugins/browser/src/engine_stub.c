@@ -71,3 +71,4 @@ void engine_view_devtools(EngineView *v, double x, double y) { (void)v; (void)x;
 void engine_view_download(EngineView *v, const char *url) { (void)v; (void)url; }
 void engine_view_exit_fullscreen(EngineView *v) { (void)v; }
 void engine_view_click(EngineView *v, double x, double y, int button) { (void)v; (void)x; (void)y; (void)button; }
+void engine_view_set_hidden(EngineView *v, gboolean hidden) { (void)v; (void)hidden; }

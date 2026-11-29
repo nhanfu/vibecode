@@ -250,6 +250,7 @@ struct EngineView {
   int frame_scale = 1;
   double pending_zoom = NAN;
   bool load_when_created = false;  // engine_view_load ran before the browser existed
+  bool hidden = false;             // not on screen: a background tab or a hidden panel
   int cursor_type = -1;            // the last cursor CEF asked for (skips repeated identical changes)
   bool fullscreen = false;
 };
@@ -388,12 +389,12 @@ class ViewClient : public CefClient,
   void OnAfterCreated(CefRefPtr<CefBrowser> b) override;
   void OnBeforeClose(CefRefPtr<CefBrowser> b) override;
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, const CefString& target_url,
-                     const CefString&, cef_window_open_disposition_t, bool, const CefPopupFeatures&,
+                     const CefString&, cef_window_open_disposition_t, bool user_gesture, const CefPopupFeatures&,
                      CefWindowInfo&, CefRefPtr<CefClient>&, CefBrowserSettings&,
                      CefRefPtr<CefDictionaryValue>&, bool*) override {
     EngineView* v = view;
     std::string url = target_url.ToString();
-    if (v && ev.new_view_request && !url.empty()) ev.new_view_request(ev.user, v, url.c_str());
+    if (v && ev.new_view_request && !url.empty()) ev.new_view_request(ev.user, v, url.c_str(), user_gesture);
     return true;  // cancelled: the UI opens a tab for the URL
   }
 
@@ -458,7 +459,7 @@ class ViewClient : public CefClient,
     return this;
   }
 
-  // IO thread: blocking decisions run on the UI thread through a task.
+  // IO thread: the block filter answers at once.
   ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
                                    CefRefPtr<CefCallback> callback) override;
   CefRefPtr<CefResponseFilter> GetResourceResponseFilter(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
@@ -832,28 +833,24 @@ std::string canon_internal(const std::string& url) {
   return "vibe:" + path + query;
 }
 
-// Blocking: CEF calls OnBeforeResourceLoad on the IO thread, the decision runs on the UI thread.
-class BlockTask : public CefTask {
+// Shows the "this page was blocked" page for a main-frame request that the block filter cancelled (UI thread).
+class BlockedPageTask : public CefTask {
  public:
-  BlockTask(CefRefPtr<CefCallback> cb, std::string url, std::string host, int kind)
-      : cb_(cb), url_(std::move(url)), host_(std::move(host)), kind_(kind) {}
+  BlockedPageTask(CefRefPtr<CefBrowser> b, std::string url) : browser_(b), url_(std::move(url)) {}
   void Execute() override {
-    if (g_block_filter && g_block_filter(g_block_user, url_.c_str(), host_.c_str(), kind_))
-      cb_->Cancel();
-    else
-      cb_->Continue();
+    CefRefPtr<CefFrame> f = browser_->GetMainFrame();
+    if (f) f->LoadURL(CefString("vibe:error?code=-20&text=ERR_BLOCKED_BY_CLIENT&url=" + uri_encode(url_)));
   }
-  IMPLEMENT_REFCOUNTING(BlockTask);
+  IMPLEMENT_REFCOUNTING(BlockedPageTask);
 
  private:
-  CefRefPtr<CefCallback> cb_;
-  std::string url_, host_;
-  int kind_;
+  CefRefPtr<CefBrowser> browser_;
+  std::string url_;
 };
 
-ViewClient::ReturnValue ViewClient::OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+ViewClient::ReturnValue ViewClient::OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
                                                          CefRefPtr<CefRequest> request,
-                                                         CefRefPtr<CefCallback> callback) {
+                                                         CefRefPtr<CefCallback>) {
   if (!g_block_filter) return RV_CONTINUE;
   std::string url = request->GetURL().ToString();
   cef_resource_type_t t = request->GetResourceType();
@@ -864,8 +861,11 @@ ViewClient::ReturnValue ViewClient::OnBeforeResourceLoad(CefRefPtr<CefBrowser>, 
     std::lock_guard<std::mutex> g(host_mu);
     host = page_host;
   }
-  CefPostTask(TID_UI, new BlockTask(callback, std::move(url), std::move(host), block_kind(t)));
-  return RV_CONTINUE_ASYNC;
+  // Decided right here on the IO thread (the filter is thread-safe): no round trip to the GTK thread.
+  if (!g_block_filter(g_block_user, url.c_str(), host.c_str(), block_kind(t))) return RV_CONTINUE;
+  // A blocked page itself (not one of its files) must say so: the cancelled load reports only "aborted".
+  if (t == RT_MAIN_FRAME && browser) CefPostTask(TID_UI, new BlockedPageTask(browser, url));
+  return RV_CANCEL;
 }
 
 void ViewClient::OnDismissPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t prompt_id,
@@ -957,6 +957,7 @@ void ViewClient::OnAfterCreated(CefRefPtr<CefBrowser> b) {
   browser_id = b->GetIdentifier();
   g_clients[browser_id] = this;
   EngineView* v = view;
+  if (v && v->hidden) b->GetHost()->WasHidden(true);
   if (v && !std::isnan(v->pending_zoom)) {
     b->GetHost()->SetZoomLevel(std::log(v->pending_zoom) / std::log(kZoomStep));
     v->pending_zoom = NAN;
@@ -1114,6 +1115,7 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
   }
 
   void OnContextInitialized() override;
+  void OnScheduleMessagePumpWork(int64_t delay_ms) override;
 
   // Renderer process
   void OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
@@ -1137,6 +1139,39 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
 
   IMPLEMENT_REFCOUNTING(App);
 };
+
+// The message pump. CEF calls OnScheduleMessagePumpWork from any thread to say when CefDoMessageLoopWork must run next.
+// One GLib timeout carries the earliest request; the loop work itself always runs on the GTK main thread. Before
+// this, a 10 ms timer ran the loop 100 times a second even when nothing happened.
+std::mutex g_pump_mu;
+guint g_pump_src = 0;
+gint64 g_pump_due = 0;  // monotonic microseconds
+
+gboolean pump_run(gpointer) {
+  {
+    std::lock_guard<std::mutex> g(g_pump_mu);
+    g_pump_src = 0;
+  }
+  if (g_initialized) CefDoMessageLoopWork();
+  return G_SOURCE_REMOVE;
+}
+
+// A slow safety net: if some wake-up were ever missed, the loop still runs a few times a second.
+gboolean pump_safety(gpointer) {
+  if (g_initialized) CefDoMessageLoopWork();
+  return G_SOURCE_CONTINUE;
+}
+
+void App::OnScheduleMessagePumpWork(int64_t delay_ms) {
+  if (delay_ms < 0) delay_ms = 0;
+  if (delay_ms > 1000) delay_ms = 1000;
+  std::lock_guard<std::mutex> g(g_pump_mu);
+  gint64 due = g_get_monotonic_time() + delay_ms * 1000;
+  if (g_pump_src && g_pump_due <= due) return;  // an earlier wake-up is already waiting
+  if (g_pump_src) g_source_remove(g_pump_src);
+  g_pump_due = due;
+  g_pump_src = g_timeout_add_full(G_PRIORITY_DEFAULT, static_cast<guint>(delay_ms), pump_run, nullptr, nullptr);
+}
 
 void App::OnContextInitialized() {
   g_context_ready = true;
@@ -1472,7 +1507,7 @@ int engine_init(const char *runtime_dir, const char *data_dir) {
   settings.no_sandbox = kNoSandbox;
   settings.windowless_rendering_enabled = true;
   settings.multi_threaded_message_loop = false;
-  settings.external_message_pump = false;
+  settings.external_message_pump = true; // CEF tells us when to run its loop (App::OnScheduleMessagePumpWork)
   settings.log_severity = LOGSEVERITY_WARNING;
   CefString(&settings.log_file) = join_path(g_data_dir, "cef.log");
   CefString(&settings.browser_subprocess_path) = join_path(rt, "vibe-browser-helper");
@@ -1489,6 +1524,8 @@ int engine_init(const char *runtime_dir, const char *data_dir) {
     return 1;
   }
   g_initialized = true;
+  g_timeout_add(250, pump_safety, nullptr);
+  CefDoMessageLoopWork();  // CEF starts its first work from here
   return 0;
 }
 
@@ -1721,6 +1758,12 @@ void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(vo
     cairo_surface_destroy(s);
   }
   if (done) done(user, ok);
+}
+
+void engine_view_set_hidden(EngineView *v, gboolean hidden) {
+  if (!v || v->hidden == (hidden != FALSE)) return;
+  v->hidden = hidden != FALSE;
+  if (v->client && v->client->browser) v->client->browser->GetHost()->WasHidden(v->hidden);
 }
 
 void engine_view_focus(EngineView *v) {
