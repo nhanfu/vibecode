@@ -399,7 +399,11 @@ static const char *PAGE_STYLE =
   "  font-family:inherit;padding:8px 4px}\n"
   ".filter{border-radius:18px;background:var(--hover);padding:9px 16px;max-width:360px}\n"
   ".tiles{display:flex;flex-wrap:wrap;gap:16px;justify-content:center;margin:40px auto 0;max-width:760px}\n"
-  ".tile{width:168px;padding:8px;border-radius:12px;background:var(--card);text-align:center}\n"
+  ".tilew{position:relative}\n"
+  ".tilew .x{position:absolute;top:6px;right:6px;width:22px;height:22px;line-height:22px;text-align:center;border-radius:50%;\n"
+  "  background:rgba(0,0,0,.55);color:#fff;font-size:15px;opacity:0}\n"
+  ".tilew:hover .x{opacity:1}.tilew .x:hover{background:rgba(0,0,0,.8)}\n"
+  ".tile{display:block;width:168px;padding:8px;border-radius:12px;background:var(--card);text-align:center}\n"
   ".logo{text-align:center;font:500 76px/1 'Product Sans',Arial,sans-serif;letter-spacing:-2px;margin:0 0 30px}\n"
   ".logo i{font-style:normal}\n"
   ".shot{display:flex;align-items:center;justify-content:center;width:100%;height:104px;border-radius:8px;overflow:hidden;\n"
@@ -572,6 +576,7 @@ static GPtrArray *most_visited(guint max) {
     if (!(g_str_has_prefix(it->url, "http://") || g_str_has_prefix(it->url, "https://"))) continue;
     char *host = host_of(it->url);
     if (!host) continue;
+    if (host_list_has("ntp-hidden", host)) { g_free(host); continue; } /* removed from the start page by the user */
     Site *s = g_hash_table_lookup(by, host);
     if (s) { s->n++; g_free(host); continue; }
     s = g_new0(Site, 1);
@@ -740,7 +745,7 @@ static char *page_html(const char *name, const char *query) {
         char *first = g_utf8_substring(st->title, 0, 1);
         char *up = g_utf8_strup(first, -1);
         char *img = thumb_data_uri(st->host);
-        g_string_append(o, "<a class='tile' href='");
+        g_string_append(o, "<div class='tilew'><a class='tile' href='");
         append_escaped(o, st->url);
         g_string_append(o, "'><span class='shot'>");
         if (img) {
@@ -752,7 +757,9 @@ static char *page_html(const char *name, const char *query) {
         }
         g_string_append(o, "</span><span class='tt'>");
         append_escaped(o, st->title);
-        g_string_append(o, "</span></a>");
+        char *eh = g_uri_escape_string(st->host, NULL, TRUE);
+        g_string_append_printf(o, "</span></a><a class='x' title='Remove' href='vibe:action?do=ntp-hide&then=newtab&url=%s'>&times;</a></div>", eh);
+        g_free(eh);
         g_free(img); g_free(first); g_free(up);
       }
       g_string_append(o, "</div>");
@@ -833,7 +840,9 @@ static char *page_html(const char *name, const char *query) {
       gboolean bgon = setting_bool("ntp-bg", TRUE);
       g_string_append_printf(o, "<section id='newtab'><h2>New tab</h2><div class='row' style='border:0'><div><span>Picture of the day</span>"
                                 "<span class='note'>Bing's daily picture behind the New Tab page; it is downloaded from bing.com</span></div>"
-                                "<div><a class='pill%s' href='vibe:action?do=ntp-bg&value=%d&then=settings'>%s</a></div></div></section>",
+                                "<div><a class='pill%s' href='vibe:action?do=ntp-bg&value=%d&then=settings'>%s</a></div></div>"
+                                "<div class='row' style='border:0'><div><span>Shortcuts</span><span class='note'>Bring back the sites removed from the New Tab page</span></div>"
+                                "<div><a class='pill' href='vibe:action?do=ntp-reset&then=settings'>Restore</a></div></div></section>",
           bgon ? " on" : "", bgon ? 0 : 1, bgon ? "On" : "Off");
     }
     g_string_append(o, "<section id='data'><h2>Browsing data</h2><div class='row' style='border:0'><div><span>Clear history</span>"
@@ -1731,6 +1740,10 @@ static gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user
     } else if (g_strcmp0(act, "engine") == 0 && val) {
       setting_set_string("search-engine", val);
       update_placeholder();
+    } else if (g_strcmp0(act, "ntp-reset") == 0) {
+      host_list_clear("ntp-hidden");
+    } else if (g_strcmp0(act, "ntp-hide") == 0 && url) {
+      host_list_set("ntp-hidden", url, TRUE);
     } else if (g_strcmp0(act, "ntp-bg") == 0 && val) {
       setting_set_bool("ntp-bg", g_strcmp0(val, "1") == 0);
       if (g_strcmp0(val, "1") == 0) g_timeout_add(100, bg_refresh_timeout, NULL);

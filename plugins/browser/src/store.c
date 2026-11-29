@@ -173,6 +173,14 @@ gboolean host_list_has(const char *list, const char *host) {
   return found;
 }
 
+void host_list_clear(const char *list) {
+  g_mutex_lock(&hosts_mu);
+  g_key_file_remove_key(settings, "sites", list, NULL);
+  host_set_build(list);
+  g_mutex_unlock(&hosts_mu);
+  save_settings();
+}
+
 void host_list_set(const char *list, const char *host, gboolean on) {
   if (!host || !*host) return;
   gsize n = 0;
