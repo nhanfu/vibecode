@@ -475,3 +475,10 @@ tab strip) and the screen's scale are needed.
 Hardening for the placeholder report (not a confirmed fix, since it could not be reproduced): the address bar's inner text
 and placeholder nodes get no margin, padding or minimum height of their own, so a theme of the host shell cannot make
 them taller than the bar. The look here is unchanged. The report stays open until the user's screen confirms it.
+
+### 10.16 A different background picture on each New Tab
+The browser keeps Bing's last eight daily pictures (`<data>/ntp-bg/<yyyymmdd>.jpg` and `.txt`, older ones removed) and each
+New Tab page shows one of them at random, never the one shown just before. The list is renewed at most twice a day; the first
+picture reloads an open New Tab as soon as it arrives. Settings > New tab > Background pictures turns it off. Checked: eight
+pictures downloaded, four new tabs in a row showed Nice, Fiddlehead fern, Prague, Fiddlehead fern (no two alike in a row).
+Pictures from the earlier single-file version (`bg.jpg`) are ignored and can be deleted.

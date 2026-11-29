@@ -626,37 +626,81 @@ static char *thumb_data_uri(const char *host) {
   return uri;
 }
 
-/* ---- the picture of the day behind the New Tab page (Bing's daily image; cached, renewed twice a day) ---- */
+/* ---- the pictures behind the New Tab page (Bing's daily pictures: the last eight are kept, a different one each time) ----
+ * <data>/ntp-bg/<yyyymmdd>.jpg with the caption in <yyyymmdd>.txt; renewed twice a day, older ones removed. */
 
-static char *bg_path(const char *name) {
+#define BG_KEEP 8
+
+static char *bg_dir(void) {
   const char *dir = browser_data_dir();
-  return dir ? g_strdup_printf("%s/ntp-bg/%s", dir, name) : NULL;
+  return dir ? g_strdup_printf("%s/ntp-bg", dir) : NULL;
 }
+
+typedef struct { char *date, *url, *copy; } BgItem;
+static void bg_item_free(gpointer p) { BgItem *i = p; g_free(i->date); g_free(i->url); g_free(i->copy); g_free(i); }
+static GQueue bg_jobs = G_QUEUE_INIT;   /* BgItem: pictures still to download */
+static gboolean bg_first = FALSE;       /* nothing was cached when this round began: the open New Tab is reloaded at once */
+
+static void bg_next(void);
+static gint name_cmp(gconstpointer a, gconstpointer b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 static void bg_img_done(void *user, const char *data, gsize len) {
-  char *copyright = user;
-  char *img = bg_path("bg.jpg"), *txt = bg_path("bg.txt");
-  if (img && txt && data && len > 1000) {
-    char *dir = g_path_get_dirname(img);
+  BgItem *it = user;
+  char *dir = bg_dir();
+  if (dir && data && len > 1000) {
     g_mkdir_with_parents(dir, 0700);
-    g_free(dir);
+    char *img = g_strdup_printf("%s/%s.jpg", dir, it->date), *txt = g_strdup_printf("%s/%s.txt", dir, it->date);
     if (g_file_set_contents(img, data, (gssize)len, NULL)) {
-      g_file_set_contents(txt, copyright ? copyright : "", -1, NULL);
-      if (cur && g_strcmp0(view_uri(cur->view), "vibe:newtab") == 0) engine_view_reload(cur->view); /* show it now */
+      g_file_set_contents(txt, it->copy ? it->copy : "", -1, NULL);
+      if (bg_first) { /* the first picture: show it now */
+        bg_first = FALSE;
+        if (cur && g_strcmp0(view_uri(cur->view), "vibe:newtab") == 0) engine_view_reload(cur->view);
+      }
     }
+    g_free(img); g_free(txt);
   }
-  g_free(img); g_free(txt); g_free(copyright);
+  g_free(dir);
+  bg_item_free(it);
+  bg_next();
 }
 
-/* The answer is JSON: the address of today's picture (1920x1080) and its caption. */
-static char *json_field(const char *json, const char *key) {
+static void bg_next(void) {
+  BgItem *it = g_queue_pop_head(&bg_jobs);
+  if (!it) {
+    /* all fetched: keep the newest BG_KEEP */
+    char *dir = bg_dir();
+    GDir *d = dir ? g_dir_open(dir, 0, NULL) : NULL;
+    if (d) {
+      GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+      const char *n;
+      while ((n = g_dir_read_name(d))) if (g_str_has_suffix(n, ".jpg") && strlen(n) == 12) g_ptr_array_add(names, g_strndup(n, 8));
+      g_dir_close(d);
+      g_ptr_array_sort(names, name_cmp); /* by date: oldest first */
+      for (guint i = 0; names->len > BG_KEEP && i < names->len - BG_KEEP; i++) {
+        char *a = g_strdup_printf("%s/%s.jpg", dir, (char *)names->pdata[i]), *b = g_strdup_printf("%s/%s.txt", dir, (char *)names->pdata[i]);
+        g_remove(a); g_remove(b);
+        g_free(a); g_free(b);
+      }
+      g_ptr_array_free(names, TRUE);
+    }
+    g_free(dir);
+    return;
+  }
+  char *full = g_strconcat("https://www.bing.com", it->url, NULL);
+  engine_fetch(full, bg_img_done, it);
+  g_free(full);
+}
+
+/* The answer is JSON: for each picture its date, the address of the 1920x1080 file and its caption. */
+static char *json_next(const char **pos, const char *key) {
   char *pat = g_strdup_printf("\"%s\":\"", key);
-  const char *p = strstr(json, pat);
+  const char *p = strstr(*pos, pat);
   g_free(pat);
   if (!p) return NULL;
   p = strchr(p, ':') + 2;
   const char *e = p;
   while (*e && !(*e == '"' && e[-1] != '\\')) e++;
+  *pos = e;
   return g_strndup(p, (gsize)(e - p));
 }
 
@@ -664,39 +708,80 @@ static void bg_json_done(void *user, const char *data, gsize len) {
   (void)user;
   if (!data) return;
   char *json = g_strndup(data, len);
-  char *url = json_field(json, "url"), *copy = json_field(json, "copyright");
-  if (url && url[0] == '/' && strstr(url, "id=OHR")) {
-    char *full = g_strconcat("https://www.bing.com", url, NULL);
-    engine_fetch(full, bg_img_done, copy);
-    g_free(full);
-    copy = NULL; /* owned by the request now */
+  const char *pos = json;
+  char *dir = bg_dir();
+  gboolean any_cached = FALSE;
+  if (dir) { GDir *d = g_dir_open(dir, 0, NULL); if (d) { any_cached = g_dir_read_name(d) != NULL; g_dir_close(d); } }
+  g_free(dir);
+  bg_first = !any_cached;
+  for (;;) {
+    char *date = json_next(&pos, "startdate"), *url = json_next(&pos, "url"), *copy = json_next(&pos, "copyright");
+    if (!date || !url || strlen(date) != 8 || url[0] != '/' || !strstr(url, "id=OHR")) { g_free(date); g_free(url); g_free(copy); break; }
+    char *d = bg_dir(), *img = d ? g_strdup_printf("%s/%s.jpg", d, date) : NULL;
+    gboolean have = img && g_file_test(img, G_FILE_TEST_EXISTS);
+    g_free(d); g_free(img);
+    if (have) { g_free(date); g_free(url); g_free(copy); continue; }
+    BgItem *it = g_new0(BgItem, 1);
+    it->date = date; it->url = url; it->copy = copy;
+    g_queue_push_tail(&bg_jobs, it);
   }
-  g_free(url); g_free(copy); g_free(json);
+  g_free(json);
+  bg_next();
 }
 
 static gboolean bg_refresh_timeout(gpointer d) {
   (void)d;
-  if (!setting_bool("ntp-bg", TRUE)) return G_SOURCE_REMOVE;
-  char *img = bg_path("bg.jpg");
-  GStatBuf st;
-  gboolean fresh = img && g_stat(img, &st) == 0 && g_get_real_time() / G_USEC_PER_SEC - st.st_mtime < 12 * 3600;
-  g_free(img);
-  if (!fresh) engine_fetch("https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1&mkt=en-US", bg_json_done, NULL);
+  if (!setting_bool("ntp-bg", TRUE) || !g_queue_is_empty(&bg_jobs)) return G_SOURCE_REMOVE;
+  char *dir = bg_dir();
+  gint64 newest = 0;
+  GDir *dd = dir ? g_dir_open(dir, 0, NULL) : NULL;
+  if (dd) {
+    const char *n;
+    while ((n = g_dir_read_name(dd))) {
+      char *f = g_build_filename(dir, n, NULL);
+      GStatBuf st;
+      if (g_str_has_suffix(n, ".jpg") && g_stat(f, &st) == 0 && st.st_mtime > newest) newest = st.st_mtime;
+      g_free(f);
+    }
+    g_dir_close(dd);
+  }
+  g_free(dir);
+  if (g_get_real_time() / G_USEC_PER_SEC - newest >= 12 * 3600)
+    engine_fetch("https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=en-US", bg_json_done, NULL);
   return G_SOURCE_REMOVE;
 }
 
+/* One of the kept pictures, at random but not the one shown last: the data address and its caption. */
 static char *bg_data_uri(char **caption) {
+  static char last[16] = "";
   *caption = NULL;
   if (!setting_bool("ntp-bg", TRUE)) return NULL;
-  char *img = bg_path("bg.jpg"), *txt = bg_path("bg.txt"), *data = NULL, *uri = NULL;
-  gsize len = 0;
-  if (img && g_file_get_contents(img, &data, &len, NULL) && len > 1000) {
-    char *b64 = g_base64_encode((const guchar *)data, len);
-    uri = g_strconcat("data:image/jpeg;base64,", b64, NULL);
-    g_free(b64);
-    if (txt) g_file_get_contents(txt, caption, NULL, NULL);
+  char *dir = bg_dir();
+  GDir *d = dir ? g_dir_open(dir, 0, NULL) : NULL;
+  GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+  if (d) {
+    const char *n;
+    while ((n = g_dir_read_name(d))) if (g_str_has_suffix(n, ".jpg") && strlen(n) == 12) g_ptr_array_add(names, g_strndup(n, 8));
+    g_dir_close(d);
   }
-  g_free(data); g_free(img); g_free(txt);
+  char *uri = NULL;
+  if (names->len) {
+    guint pick = (guint)g_random_int_range(0, (gint)names->len);
+    if (names->len > 1 && g_strcmp0(names->pdata[pick], last) == 0) pick = (pick + 1) % names->len;
+    const char *date = names->pdata[pick];
+    char *img = g_strdup_printf("%s/%s.jpg", dir, date), *txt = g_strdup_printf("%s/%s.txt", dir, date), *data = NULL;
+    gsize len = 0;
+    if (g_file_get_contents(img, &data, &len, NULL) && len > 1000) {
+      char *b64 = g_base64_encode((const guchar *)data, len);
+      uri = g_strconcat("data:image/jpeg;base64,", b64, NULL);
+      g_free(b64);
+      g_file_get_contents(txt, caption, NULL, NULL);
+      g_strlcpy(last, date, sizeof last);
+    }
+    g_free(data); g_free(img); g_free(txt);
+  }
+  g_ptr_array_free(names, TRUE);
+  g_free(dir);
   return uri;
 }
 
@@ -861,8 +946,8 @@ static char *page_html(const char *name, const char *query) {
         ads ? " on" : "", ads ? 0 : 1, ads ? "On" : "Off");
     {
       gboolean bgon = setting_bool("ntp-bg", TRUE);
-      g_string_append_printf(o, "<section id='newtab'><h2>New tab</h2><div class='row' style='border:0'><div><span>Picture of the day</span>"
-                                "<span class='note'>Bing's daily picture behind the New Tab page; it is downloaded from bing.com</span></div>"
+      g_string_append_printf(o, "<section id='newtab'><h2>New tab</h2><div class='row' style='border:0'><div><span>Background pictures</span>"
+                                "<span class='note'>A different one of Bing's last eight daily pictures behind each New Tab page; downloaded from bing.com</span></div>"
                                 "<div><a class='pill%s' href='vibe:action?do=ntp-bg&value=%d&then=settings'>%s</a></div></div>"
                                 "<div class='row' style='border:0'><div><span>Shortcuts</span><span class='note'>Bring back the sites removed from the New Tab page</span></div>"
                                 "<div><a class='pill' href='vibe:action?do=ntp-reset&then=settings'>Restore</a></div></div></section>",
