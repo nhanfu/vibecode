@@ -64,6 +64,7 @@ typedef struct {
 } KittyImage;
 
 void tc_set_cell_px(uint32_t w, uint32_t h);
+void tc_mouse(int action, int button, uint16_t mods, int any_held, float x, float y, uint32_t width, uint32_t height);
 void tc_set_herdr_config(const char *path);
 uint64_t tc_kitty_generation(void);
 uint32_t tc_kitty_placements(KittyPlacement *out, uint32_t cap, uint32_t *all);
@@ -355,11 +356,15 @@ typedef struct {
   uint64_t gen;   // the image's generation when the surface was made
   uint64_t seen;  // the frame that last drew it
   cairo_surface_t *surf; // NULL when the image could not be converted
+  KittyPlacement place;  // where it was last placed
+  int64_t placed_at;     // when it was last placed (monotonic us); 0 when never
 } KittyTex;
 
 static KittyTex *ktex = NULL;
 static uint32_t ktex_n = 0, ktex_cap = 0;
-static KittyPlacement *kplace = NULL; // this frame's visible placements
+static KittyPlacement *kplace = NULL; // the draw list of this frame
+static KittyPlacement *kq = NULL;     // the placements the terminal reports this frame
+static uint32_t kq_cap = 0;
 static int32_t *kidx = NULL;          // for each, its index in ktex
 static uint32_t kplace_n = 0, kplace_cap = 0;
 static uint64_t kframe = 0;
@@ -367,9 +372,48 @@ static uint64_t klast_gen = 0;   // the storage generation at the last query
 static uint32_t klast_total = 0; // and how many placements it had
 static int kactive = 0;          // this frame queried the terminal (so the cache must be swept)
 
-// An image as a premultiplied ARGB32 surface (cairo's format). NULL when the pixels are not usable.
+// The number of channels of an image's pixels, 0 when libghostty gave a format this plugin does not draw.
+static int kitty_channels(const KittyImage *img) {
+  return img->format == 0 ? 3 : img->format == 1 ? 4 : img->format == 3 ? 2 : img->format == 4 ? 1 : 0;
+}
+
+// Writes the image's pixels into `surf` (premultiplied ARGB32, the same size as the image). Opaque pixels, the
+// common case for page frames, take a fast path with no multiply.
+static void kitty_fill(cairo_surface_t *surf, const KittyImage *img, int channels) {
+  cairo_surface_flush(surf);
+  int stride = cairo_image_surface_get_stride(surf);
+  unsigned char *dst = cairo_image_surface_get_data(surf);
+  for (uint32_t y = 0; y < img->height; y++) {
+    const uint8_t *src = img->data + (size_t)y * img->width * channels;
+    uint32_t *row = (uint32_t *)(dst + (size_t)y * stride);
+    if (channels == 4) {
+      for (uint32_t x = 0; x < img->width; x++, src += 4) {
+        uint32_t a = src[3];
+        if (a == 255) {
+          row[x] = 0xff000000u | ((uint32_t)src[0] << 16) | ((uint32_t)src[1] << 8) | src[2];
+        } else {
+          // premultiply, then pack as 0xAARRGGBB (cairo's native order)
+          uint32_t r = src[0] * a / 255, g = src[1] * a / 255, b = src[2] * a / 255;
+          row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+      }
+    } else {
+      for (uint32_t x = 0; x < img->width; x++, src += channels) {
+        uint32_t r, g, b, a;
+        if (channels >= 3) { r = src[0]; g = src[1]; b = src[2]; }
+        else { r = g = b = src[0]; }
+        a = channels == 2 ? src[1] : 255;
+        r = r * a / 255; g = g * a / 255; b = b * a / 255;
+        row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+      }
+    }
+  }
+  cairo_surface_mark_dirty(surf);
+}
+
+// An image as a new premultiplied ARGB32 surface. NULL when the pixels are not usable.
 static cairo_surface_t *kitty_surface(const KittyImage *img) {
-  int channels = img->format == 0 ? 3 : img->format == 1 ? 4 : img->format == 3 ? 2 : img->format == 4 ? 1 : 0;
+  int channels = kitty_channels(img);
   if (!channels || img->width == 0 || img->height == 0 || !img->data) return NULL;
   if (img->data_len < (size_t)img->width * img->height * channels) return NULL;
   cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)img->width, (int)img->height);
@@ -377,22 +421,7 @@ static cairo_surface_t *kitty_surface(const KittyImage *img) {
     cairo_surface_destroy(surf);
     return NULL;
   }
-  int stride = cairo_image_surface_get_stride(surf);
-  unsigned char *dst = cairo_image_surface_get_data(surf);
-  for (uint32_t y = 0; y < img->height; y++) {
-    const uint8_t *src = img->data + (size_t)y * img->width * channels;
-    uint32_t *row = (uint32_t *)(dst + (size_t)y * stride);
-    for (uint32_t x = 0; x < img->width; x++, src += channels) {
-      uint32_t r, g, b, a;
-      if (channels >= 3) { r = src[0]; g = src[1]; b = src[2]; }
-      else { r = g = b = src[0]; }
-      a = channels == 4 ? src[3] : channels == 2 ? src[1] : 255;
-      // premultiply, then pack as 0xAARRGGBB (cairo's native order)
-      r = r * a / 255; g = g * a / 255; b = b * a / 255;
-      row[x] = (a << 24) | (r << 16) | (g << 8) | b;
-    }
-  }
-  cairo_surface_mark_dirty(surf);
+  kitty_fill(surf, img, channels);
   return surf;
 }
 
@@ -403,8 +432,16 @@ static int32_t kitty_texture(uint32_t id) {
   for (uint32_t i = 0; i < ktex_n; i++) {
     if (ktex[i].id != id) continue;
     if (ktex[i].gen != img.generation) {
-      if (ktex[i].surf) cairo_surface_destroy(ktex[i].surf);
-      ktex[i].surf = kitty_surface(&img);
+      // a new frame of the same size: its pixels go into the surface already there, no new allocation
+      cairo_surface_t *old = ktex[i].surf;
+      int channels = kitty_channels(&img);
+      if (old && channels && cairo_image_surface_get_width(old) == (int)img.width &&
+          cairo_image_surface_get_height(old) == (int)img.height && img.data_len >= (size_t)img.width * img.height * channels) {
+        kitty_fill(old, &img, channels);
+      } else {
+        if (old) cairo_surface_destroy(old);
+        ktex[i].surf = kitty_surface(&img);
+      }
       ktex[i].gen = img.generation;
     }
     ktex[i].seen = kframe;
@@ -417,7 +454,7 @@ static int32_t kitty_texture(uint32_t id) {
     ktex = grown;
     ktex_cap = cap;
   }
-  ktex[ktex_n] = (KittyTex){id, img.generation, kframe, kitty_surface(&img)};
+  ktex[ktex_n] = (KittyTex){.id = id, .gen = img.generation, .seen = kframe, .surf = kitty_surface(&img)};
   return (int32_t)ktex_n++;
 }
 
@@ -434,35 +471,58 @@ static void kitty_sweep(void) {
   ktex_n = kept;
 }
 
-// Before the cells are drawn: finds the visible placements and makes their textures. Costs nothing when the
-// terminal has no images and had none at the last query.
+// While the program sends an image again, libghostty drops that image's placement until its new pixels have all
+// arrived, so a frame drawn in between would have a hole: the image flickers. An image that was placed this recently
+// but is not placed now is drawn again from its last placement (per image, so a page of tiles is covered tile by tile).
+#define KITTY_HOLD_US 150000
+
+// Refreshes the list of placements to draw: this frame's placements, plus the recently placed images the terminal
+// has dropped for the moment. kplace / kidx end up as the draw list.
 static void kitty_prepare(void) {
-  kplace_n = 0;
   kactive = 0;
+  kplace_n = 0;
   uint64_t gen = tc_kitty_generation();
-  if (gen == klast_gen && klast_total == 0) return;
+  if (gen == klast_gen && klast_total == 0 && ktex_n == 0) return; // no images now, none held
+  int64_t now = g_get_monotonic_time();
   kframe++;
   kactive = 1;
   uint32_t all = 0;
-  uint32_t n = tc_kitty_placements(kplace, kplace_cap, &all);
-  if (all > kplace_cap) {
-    KittyPlacement *grown = realloc(kplace, (size_t)all * sizeof *grown);
-    int32_t *grown_idx = realloc(kidx, (size_t)all * sizeof *grown_idx);
+  uint32_t n = tc_kitty_placements(kq, kq_cap, &all);
+  if (all > kq_cap) {
+    KittyPlacement *grown = realloc(kq, (size_t)all * sizeof *grown);
+    if (!grown) return;
+    kq = grown;
+    kq_cap = all;
+    n = tc_kitty_placements(kq, kq_cap, &all);
+  }
+  klast_gen = gen;
+  klast_total = all;
+  for (uint32_t i = 0; i < n; i++) {
+    int32_t t = kitty_texture(kq[i].image_id);
+    if (t < 0) continue;
+    ktex[t].place = kq[i];
+    ktex[t].placed_at = now;
+  }
+  // the draw list: every texture drawn this frame or held from a recent placement
+  uint32_t need = ktex_n;
+  if (need > kplace_cap) {
+    KittyPlacement *grown = realloc(kplace, (size_t)need * sizeof *grown);
+    int32_t *grown_idx = realloc(kidx, (size_t)need * sizeof *grown_idx);
     if (!grown || !grown_idx) {
-      kplace = grown ? grown : kplace;
-      kidx = grown_idx ? grown_idx : kidx;
       kplace_cap = 0;
       return;
     }
     kplace = grown;
     kidx = grown_idx;
-    kplace_cap = all;
-    n = tc_kitty_placements(kplace, kplace_cap, &all);
+    kplace_cap = need;
   }
-  klast_gen = gen;
-  klast_total = all;
-  kplace_n = n;
-  for (uint32_t i = 0; i < n; i++) kidx[i] = kitty_texture(kplace[i].image_id);
+  for (uint32_t j = 0; j < ktex_n; j++) {
+    if (!ktex[j].placed_at || now - ktex[j].placed_at >= KITTY_HOLD_US) continue;
+    if (ktex[j].seen != kframe) ktex[j].seen = kframe; // held: keep its texture for the sweep
+    kplace[kplace_n] = ktex[j].place;
+    kidx[kplace_n] = (int32_t)j;
+    kplace_n++;
+  }
 }
 
 // Draws the placements of one layer: below the text (negative z), or above it (z >= 0).
@@ -751,13 +811,10 @@ static gboolean on_key(GtkEventControllerKey *k, guint keyval, guint keycode, Gd
   return TRUE;
 }
 
+// The mouse reports are encoded by libghostty (termcore.zig's tc_mouse): the program's own mode and coordinate
+// format, cells or pixels, decide the bytes. A wheel step is a press of button 4 (up) or 5 (down).
 static void send_wheel(int button, int count) {
-  // a wheel report goes to the cell under the pointer (SGR mouse protocol, 1-based)
-  int col = (int)(ptr_x / cell_w) + 1;
-  int row = (int)(ptr_y / cell_h) + 1;
-  char report[32];
-  int n = snprintf(report, sizeof report, "\x1b[<%d;%d;%dM", button, col, row);
-  for (int i = 0; i < count; i++) send(report, (size_t)n);
+  for (int i = 0; i < count; i++) tc_mouse(0, button, 0, 0, (float)ptr_x, (float)ptr_y, (uint32_t)gtk_widget_get_width(area), (uint32_t)gtk_widget_get_height(area));
 }
 
 static gboolean on_scroll(GtkEventControllerScroll *c, gdouble dx, gdouble dy, gpointer data) {
@@ -771,7 +828,7 @@ static gboolean on_scroll(GtkEventControllerScroll *c, gdouble dx, gdouble dy, g
   if (tc_mouse_tracking()) {
     int count = lines < 0 ? -lines : lines;
     if (count > 50) count = 50;
-    send_wheel(lines < 0 ? 64 : 65, count);
+    send_wheel(lines < 0 ? 4 : 5, count);
   } else {
     tc_scroll(lines);
   }
@@ -779,30 +836,27 @@ static gboolean on_scroll(GtkEventControllerScroll *c, gdouble dx, gdouble dy, g
   return TRUE;
 }
 
-// Mouse reports (SGR) to a program that asked for the mouse: its clicks and drags, e.g. herdr's buttons.
-// Without it the clicks only take the focus.
-static int pressed_code = -1; // the SGR button held down, or -1
-
-static int sgr_button(guint button) {
+// GTK button numbers to libghostty's (1 left, 2 right, 3 middle); 0 for the rest.
+static int gh_button(guint button) {
   switch (button) {
-    case 1: return 0; // left
-    case 2: return 1; // middle
-    case 3: return 2; // right
-    default: return -1;
+    case 1: return 1;
+    case 2: return 3;
+    case 3: return 2;
+    default: return 0;
   }
 }
 
-static int modifier_bits(GdkModifierType state) {
-  return ((state & GDK_SHIFT_MASK) ? 4 : 0) | ((state & GDK_ALT_MASK) ? 8 : 0) | ((state & GDK_CONTROL_MASK) ? 16 : 0);
+// GTK modifier state to libghostty's mods (shift 1, ctrl 2, alt 4, super 8).
+static uint16_t gh_mods(GdkModifierType state) {
+  return (uint16_t)(((state & GDK_SHIFT_MASK) ? 1 : 0) | ((state & GDK_CONTROL_MASK) ? 2 : 0) |
+                    ((state & GDK_ALT_MASK) ? 4 : 0) | ((state & GDK_SUPER_MASK) ? 8 : 0));
 }
 
-// one report at a pixel position: button code (+ modifiers), press (M) or release (m)
-static void send_mouse(int code, int release, GdkModifierType state, double x, double y) {
-  int col = (int)(x / cell_w) + 1;
-  int row = (int)(y / cell_h) + 1;
-  char report[48];
-  int n = snprintf(report, sizeof report, "\x1b[<%d;%d;%d%c", code | modifier_bits(state), col, row, release ? 'm' : 'M');
-  send(report, (size_t)n);
+static int pressed_button = 0; // the libghostty button held down, or 0
+
+// One report for the program at a pixel position: action 0 press, 1 release, 2 motion.
+static void send_mouse(int action, int button, GdkModifierType state, double x, double y) {
+  tc_mouse(action, button, gh_mods(state), button != 0, (float)x, (float)y, (uint32_t)gtk_widget_get_width(area), (uint32_t)gtk_widget_get_height(area));
 }
 
 static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
@@ -811,26 +865,26 @@ static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d
   gtk_widget_grab_focus(area);
   ptr_x = x;
   ptr_y = y;
-  int code = sgr_button(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)));
-  if (code < 0 || !tc_mouse_tracking()) return;
-  pressed_code = code;
-  send_mouse(code, 0, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g)), x, y);
+  int button = gh_button(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)));
+  if (!button) return;
+  pressed_button = button;
+  send_mouse(0, button, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g)), x, y);
 }
 
 static void on_released(GtkGestureClick *g, int n, double x, double y, gpointer data) {
   (void)n;
   (void)data;
-  if (pressed_code < 0) return;
-  send_mouse(pressed_code, 1, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g)), x, y);
-  pressed_code = -1;
+  if (!pressed_button) return;
+  send_mouse(1, pressed_button, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g)), x, y);
+  pressed_button = 0;
 }
 
 static void on_motion(GtkEventControllerMotion *m, gdouble x, gdouble y, gpointer data) {
   (void)data;
   ptr_x = x;
   ptr_y = y;
-  // a drag: the button held down is reported with the motion (+32)
-  if (pressed_code >= 0 && tc_mouse_tracking()) send_mouse(pressed_code + 32, 0, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(m)), x, y);
+  // a drag reports the held button; without one the program still gets motion if it asked for all motion
+  send_mouse(2, pressed_button, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(m)), x, y);
 }
 
 /* ---- the child's herdr config ----

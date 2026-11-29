@@ -124,6 +124,11 @@ pub export fn tc_start(cols_in: u16, rows_in: u16, argv: [*c][*c]u8) c_int {
     _ = c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &limit);
     _ = c.ghostty_sys_set(c.GHOSTTY_SYS_OPT_DECODE_PNG, @ptrCast(&decodePng));
     _ = c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_WRITE_PTY, @ptrCast(&writePty));
+    // frames the way Ghostty takes them: a file or shared memory the program names, read here, not base64 in the tty.
+    // Without these the program falls back to pixels inline, which is much slower for a page.
+    var medium_on: bool = true;
+    _ = c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &medium_on);
+    _ = c.ghostty_terminal_set(term, c.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, &medium_on);
     _ = c.ghostty_terminal_resize(term, cols, rows, cell_w_px, cell_h_px);
     // the default colors of Ghostty itself (its default theme), not libghostty's bare black on white
     const bg: c.GhosttyColorRgb = .{ .r = 0x28, .g = 0x2c, .b = 0x34 };
@@ -223,6 +228,45 @@ pub export fn tc_scroll(delta: i32) void {
         .value = .{ .delta = delta },
     };
     c.ghostty_terminal_scroll_viewport(term, view);
+}
+
+/// A mouse event for the program, encoded the way it asked for: libghostty reads the tracking mode and the coordinate
+/// format (cells or pixels, SGR or X10) from the terminal, and writes nothing when the program did not ask for the mouse.
+/// action: 0 press, 1 release, 2 motion. button: 0 none, 1 left, 2 right, 3 middle, 4 wheel up, 5 wheel down.
+/// x, y: pixels from the panel's top-left; width, height: the panel's size in pixels.
+pub export fn tc_mouse(action: c_int, button: c_int, mods: u16, any_held: c_int, x: f32, y: f32, width: u32, height: u32) void {
+    if (term == null or master < 0) return;
+    var enc: c.GhosttyMouseEncoder = null;
+    if (c.ghostty_mouse_encoder_new(null, &enc) != c.GHOSTTY_SUCCESS) return;
+    defer c.ghostty_mouse_encoder_free(enc);
+    var ev: c.GhosttyMouseEvent = null;
+    if (c.ghostty_mouse_event_new(null, &ev) != c.GHOSTTY_SUCCESS) {
+        return;
+    }
+    defer c.ghostty_mouse_event_free(ev);
+    c.ghostty_mouse_encoder_setopt_from_terminal(enc, term);
+    var size: c.GhosttyMouseEncoderSize = std.mem.zeroes(c.GhosttyMouseEncoderSize);
+    size.size = @sizeOf(c.GhosttyMouseEncoderSize);
+    size.screen_width = width;
+    size.screen_height = height;
+    size.cell_width = cell_w_px;
+    size.cell_height = cell_h_px;
+    c.ghostty_mouse_encoder_setopt(enc, c.GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size);
+    var held: bool = any_held != 0;
+    c.ghostty_mouse_encoder_setopt(enc, c.GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &held);
+    c.ghostty_mouse_event_set_action(ev, @intCast(action));
+    if (button != 0) {
+        c.ghostty_mouse_event_set_button(ev, @intCast(button));
+    } else {
+        c.ghostty_mouse_event_clear_button(ev);
+    }
+    c.ghostty_mouse_event_set_mods(ev, mods);
+    c.ghostty_mouse_event_set_position(ev, .{ .x = x, .y = y });
+    var buf: [128]u8 = undefined;
+    var len: usize = 0;
+    if (c.ghostty_mouse_encoder_encode(enc, ev, &buf, buf.len, &len) == c.GHOSTTY_SUCCESS and len > 0) {
+        tc_write(&buf, len);
+    }
 }
 
 /// True while the program has asked for mouse reports (then the wheel is sent to it, not to the scrollback).
