@@ -314,6 +314,9 @@ static GtkWidget *entry(int width, const char *text, const char *placeholder) {
     gtk_editable_set_text(GTK_EDITABLE(e), text);
     gtk_entry_set_placeholder_text(GTK_ENTRY(e), placeholder);
     gtk_widget_set_size_request(e, width, -1);
+    /* the natural width is a few characters, not the whole text: a long rule must not widen the settings panel */
+    gtk_editable_set_width_chars(GTK_EDITABLE(e), 12);
+    g_object_set(e, "max-width-chars", 20, NULL);
     g_signal_connect(e, "activate", G_CALLBACK(on_field_activate), NULL);
     GtkEventController *leave = gtk_event_controller_focus_new();
     g_signal_connect(leave, "leave", G_CALLBACK(on_field_leave), NULL);
@@ -421,6 +424,7 @@ GtkWidget *shortcuts_widget(void) {
         "when: a condition for the key. Names: terminalFocus, textInputFocus, fullscreenOn, floating, "
         "<panel>Shown, <panel>Pinned (e.g. dbxShown). Operators: ! && || == != and brackets.");
     gtk_label_set_wrap(GTK_LABEL(help), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(help), 90);
     gtk_label_set_xalign(GTK_LABEL(help), 0.0f);
     gtk_widget_add_css_class(help, "dim-label");
     gtk_box_append(GTK_BOX(g_root), help);
@@ -433,6 +437,7 @@ GtkWidget *shortcuts_widget(void) {
     g_status = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(g_status), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(g_status), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_status), 60);
     gtk_widget_set_hexpand(g_status, TRUE);
     gtk_widget_add_css_class(g_status, "dim-label");
     static const char *const add_icons[] = {"list-add-symbolic", "add"};

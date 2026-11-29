@@ -96,6 +96,15 @@ static GtkWidget *small_button(const char *label, const char *id, GCallback cb) 
     return b;
 }
 
+/* A cell of fixed width in a row: every row has the same cells, so the buttons line up; an empty cell keeps its place. */
+static GtkWidget *cell(GtkWidget *child, int width) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_size_request(box, width, -1);
+    gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+    if (child) gtk_box_append(GTK_BOX(box), child);
+    return box;
+}
+
 static const char *plugin_id_of(gpointer widget) {
     return g_object_get_data(G_OBJECT(widget), "plugin-id");
 }
@@ -162,6 +171,7 @@ static GtkWidget *label_wrapped(const char *text, const char *css) {
     GtkWidget *l = gtk_label_new(text);
     gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(l), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(l), 70); /* a long text wraps; it must not widen the panel */
     if (css) gtk_widget_add_css_class(l, css);
     return l;
 }
@@ -181,6 +191,7 @@ static GtkWidget *plugin_row(const JVal *p) {
     gtk_widget_set_margin_top(box, 8);
     gtk_widget_set_margin_bottom(box, 8);
 
+    /* the head: the name and version, and the state in a fixed place at the right */
     GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     char *title = g_markup_printf_escaped("<b>%s</b>  <span alpha=\"60%%\">%s</span>", json_str(p, "name"), json_str(p, "version"));
     GtkWidget *name = gtk_label_new(NULL);
@@ -189,41 +200,55 @@ static GtkWidget *plugin_row(const JVal *p) {
     gtk_widget_set_hexpand(name, TRUE);
     g_free(title);
     GtkWidget *state = gtk_label_new(status);
+    gtk_label_set_xalign(GTK_LABEL(state), 1.0f);
     gtk_widget_add_css_class(state, "dim-label");
     gtk_box_append(GTK_BOX(head), name);
-    gtk_box_append(GTK_BOX(head), state);
+    gtk_box_append(GTK_BOX(head), cell(state, 96));
     gtk_box_append(GTK_BOX(box), head);
 
-    if (*json_str(p, "description")) gtk_box_append(GTK_BOX(box), label_wrapped(json_str(p, "description"), "dim-label"));
+    /* the description and the error: a line each, wrapped, the same place in every row */
+    GtkWidget *desc = label_wrapped(json_str(p, "description"), "dim-label");
+    gtk_label_set_lines(GTK_LABEL(desc), 2); /* two lines in every row: a longer text is cut with "...", a shorter one keeps the space */
+    gtk_label_set_ellipsize(GTK_LABEL(desc), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_size_request(desc, -1, 40); /* the height of two lines, so a one-line text takes the same space */
+    gtk_label_set_yalign(GTK_LABEL(desc), 0.0f);
+    gtk_box_append(GTK_BOX(box), desc);
     if (*err) gtk_box_append(GTK_BOX(box), label_wrapped(err, "error"));
 
+    /* the actions: the same cells in every row, in the same order (an empty cell keeps its place) */
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *on = gtk_switch_new();
     gtk_switch_set_active(GTK_SWITCH(on), enabled);
     g_object_set_data_full(G_OBJECT(on), "plugin-id", g_strdup(id), g_free);
     g_signal_connect(on, "state-set", G_CALLBACK(on_enabled), NULL);
-    gtk_box_append(GTK_BOX(actions), on);
-    gtk_box_append(GTK_BOX(actions), gtk_label_new("On"));
+    GtkWidget *switch_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_append(GTK_BOX(switch_box), on);
+    gtk_box_append(GTK_BOX(switch_box), gtk_label_new("On"));
+    gtk_box_append(GTK_BOX(actions), cell(switch_box, 112));
 
+    GtkWidget *run_button = NULL, *restart_button = NULL, *auto_start = NULL;
     if (has_sidecar) {
         if (running) {
-            gtk_box_append(GTK_BOX(actions), small_button("Stop", id, G_CALLBACK(on_stop)));
-            gtk_box_append(GTK_BOX(actions), small_button("Restart", id, G_CALLBACK(on_restart)));
+            run_button = small_button("Stop", id, G_CALLBACK(on_stop));
+            restart_button = small_button("Restart", id, G_CALLBACK(on_restart));
         } else if (enabled && available) {
-            gtk_box_append(GTK_BOX(actions), small_button("Start", id, G_CALLBACK(on_start)));
+            run_button = small_button("Start", id, G_CALLBACK(on_start));
         }
-        GtkWidget *auto_start = gtk_check_button_new_with_label("Start with the app");
+        auto_start = gtk_check_button_new_with_label("Start with the app");
         gtk_check_button_set_active(GTK_CHECK_BUTTON(auto_start), autostart);
         g_object_set_data_full(G_OBJECT(auto_start), "plugin-id", g_strdup(id), g_free);
         g_signal_connect(auto_start, "toggled", G_CALLBACK(on_autostart), NULL);
-        gtk_box_append(GTK_BOX(actions), auto_start);
     }
-    if (has_settings || has_sidecar) gtk_box_append(GTK_BOX(actions), small_button("Logs", id, G_CALLBACK(on_logs)));
+    gtk_box_append(GTK_BOX(actions), cell(run_button, 80));
+    gtk_box_append(GTK_BOX(actions), cell(restart_button, 90));
+    gtk_box_append(GTK_BOX(actions), cell(auto_start, 190));
+    GtkWidget *logs = (has_settings || has_sidecar) ? small_button("Logs", id, G_CALLBACK(on_logs)) : NULL;
+    gtk_box_append(GTK_BOX(actions), cell(logs, 72));
 
     GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_hexpand(spacer, TRUE);
     gtk_box_append(GTK_BOX(actions), spacer);
-    gtk_box_append(GTK_BOX(actions), small_button("Remove", id, G_CALLBACK(on_remove)));
+    gtk_box_append(GTK_BOX(actions), cell(small_button("Remove", id, G_CALLBACK(on_remove)), 84));
     gtk_box_append(GTK_BOX(box), actions);
     gtk_box_append(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
     return box;
@@ -479,6 +504,8 @@ static void build_window(void) {
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     g_install_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(g_install_entry), "A folder, a .zip or .tar.gz file, or an https link");
+    gtk_editable_set_width_chars(GTK_EDITABLE(g_install_entry), 24);
+    g_object_set(g_install_entry, "max-width-chars", 40, NULL);
     gtk_widget_set_hexpand(g_install_entry, TRUE);
     g_signal_connect(g_install_entry, "activate", G_CALLBACK(on_install_bar), NULL);
     GtkWidget *install = gtk_button_new_with_label("Install");
@@ -495,6 +522,7 @@ static void build_window(void) {
     g_registry_label = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(g_registry_label), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(g_registry_label), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_registry_label), 50);
     gtk_widget_set_hexpand(g_registry_label, TRUE);
     gtk_widget_add_css_class(g_registry_label, "dim-label");
     GtkWidget *refresh = gtk_button_new_with_label("Refresh");
@@ -508,12 +536,14 @@ static void build_window(void) {
 
     GtkWidget *switcher = gtk_stack_switcher_new();
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(stack));
+    gtk_widget_set_halign(switcher, GTK_ALIGN_CENTER); /* the tabs (Installed, Browse) in the middle */
     gtk_box_append(GTK_BOX(root), switcher);
     gtk_box_append(GTK_BOX(root), stack);
 
     g_status = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(g_status), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(g_status), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_status), 60);
     gtk_widget_add_css_class(g_status, "dim-label");
     gtk_box_append(GTK_BOX(root), g_status);
     g_root = root;

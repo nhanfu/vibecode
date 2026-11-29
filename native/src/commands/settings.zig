@@ -12,6 +12,8 @@ pub const AppSettings = struct {
     hideOnBlur: bool = false,
     seeThrough: bool = false,
     openAtLogin: ?bool = null,
+    /// The plugin ids in the order of the title bar's icons (the panels the user moved). Null: the plugins' order.
+    panelOrder: ?[]const []const u8 = null,
 };
 
 var arena_state: ?std.heap.ArenaAllocator = null;

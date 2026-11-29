@@ -17,6 +17,7 @@
 #include "keys.h"
 #include "shortcuts.h"
 #include "manager.h"
+#include "icons.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -263,6 +264,7 @@ static void on_plugins_changed(void *user);
 static GtkWidget *g_gear;           // the settings button in the title bar
 static GtkWidget *g_settings_tab[3]; // the page icons, in a vertical strip beside the pages
 static GtkWidget *g_settings_pop;   // the dropdown under it
+static GtkWidget *g_settings_root;  // its content: the strip and the panel
 static GtkWidget *g_settings_scroll; /* the one scrolled panel of the settings */
 static GtkWidget *g_sections;       /* its column of sections */
 static GtkWidget *g_section[3];
@@ -325,6 +327,7 @@ static GtkWidget *build_processes_page(void) {
     GtkWidget *foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     g_proc_note = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(g_proc_note), 0.0f);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_proc_note), 80);
     gtk_widget_set_hexpand(g_proc_note, TRUE);
     gtk_widget_add_css_class(g_proc_note, "dim-label");
     g_end_button = gtk_button_new_with_label("End process");
@@ -340,11 +343,8 @@ static GtkWidget *build_processes_page(void) {
 static void on_settings_tab(GtkButton *b, gpointer data);
 
 // One icon of the settings' strip.
-static GtkWidget *settings_tab(int page, const char *const *icons, int count, const char *tip) {
-    GIcon *icon = g_themed_icon_new_from_names((char **)icons, count);
-    GtkWidget *img = gtk_image_new_from_gicon(icon);
-    g_object_unref(icon);
-    gtk_image_set_pixel_size(GTK_IMAGE(img), 16);
+static GtkWidget *settings_tab(int page, const char *icon, const char *tip) {
+    GtkWidget *img = icon_image(icon, 16);
     GtkWidget *btn = gtk_button_new();
     gtk_button_set_child(GTK_BUTTON(btn), img);
     gtk_widget_add_css_class(btn, "stack-btn");
@@ -420,21 +420,18 @@ static void build_settings(void) {
     gtk_popover_set_has_arrow(GTK_POPOVER(g_settings_pop), FALSE);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    g_settings_root = root;
     gtk_widget_set_margin_start(root, 10);
     gtk_widget_set_margin_end(root, 10);
     gtk_widget_set_margin_top(root, 10);
     gtk_widget_set_margin_bottom(root, 10);
-    gtk_widget_set_size_request(root, 640, 560);
 
     /* the strip: one icon per section; a click goes to that section, and the icon of the section in view is lit */
     GtkWidget *tabs = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_add_css_class(tabs, "settings-tabs");
-    static const char *const plugin_icons[] = {"application-x-addon-symbolic", "application-x-executable-symbolic"};
-    static const char *const keyboard_icons[] = {"input-keyboard-symbolic", "preferences-desktop-keyboard-symbolic"};
-    static const char *const process_icons[] = {"utilities-system-monitor-symbolic", "computer-symbolic"};
-    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PLUGINS, plugin_icons, 2, "Plugins"));
-    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_SHORTCUTS, keyboard_icons, 2, "Keyboard shortcuts"));
-    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PROCESSES, process_icons, 2, "Processes"));
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PLUGINS, "puzzle", "Plugins"));
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_SHORTCUTS, "keyboard", "Keyboard shortcuts"));
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PROCESSES, "activity", "Processes"));
     gtk_box_append(GTK_BOX(root), tabs);
 
     /* one panel with every section in order, and one scrollbar for all of it */
@@ -444,7 +441,10 @@ static void build_settings(void) {
     gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_SHORTCUTS, "Keyboard shortcuts", shortcuts_widget()));
     gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PROCESSES, "Processes", build_processes_page()));
 
+    /* the panel is as wide as its sections (see place_settings): no horizontal scrollbar, only the vertical one */
     g_settings_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(g_settings_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(g_settings_scroll), TRUE);
     gtk_widget_set_vexpand(g_settings_scroll, TRUE);
     gtk_widget_set_hexpand(g_settings_scroll, TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(g_settings_scroll), g_sections);
@@ -454,11 +454,27 @@ static void build_settings(void) {
     gtk_popover_set_child(GTK_POPOVER(g_settings_pop), root);
 }
 
-// The dropdown is 560 px wide and sits under the gear at the right edge of the window: its right edge is moved to
-// the gear's right edge, so it stays on screen.
+// The dropdown hangs under the gear, its right edge on the gear's right edge. It is as wide as its sections need
+// (at least 560 px, at most the window), and as tall as the window below the gear.
 static void place_settings(void) {
-    int gear_width = gtk_widget_get_width(g_gear);
-    gtk_popover_set_offset(GTK_POPOVER(g_settings_pop), gear_width - 560, 0);
+    graphene_point_t zero = GRAPHENE_POINT_INIT(0, 0);
+    graphene_point_t gear_at = GRAPHENE_POINT_INIT(0, 0);
+    gtk_widget_compute_point(g_gear, g_window, &zero, &gear_at);
+    int win_w = gtk_widget_get_width(g_window), win_h = gtk_widget_get_height(g_window);
+    int gear_w = gtk_widget_get_width(g_gear);
+    int gear_bottom = (int)gear_at.y + gtk_widget_get_height(g_gear);
+
+    gtk_widget_set_size_request(g_settings_root, -1, -1);
+    int min = 0, natural = 0;
+    gtk_widget_measure(g_settings_root, GTK_ORIENTATION_HORIZONTAL, -1, &min, &natural, NULL, NULL);
+    int width = natural < 560 ? 560 : natural;
+    if (width > win_w - 16) width = win_w - 16;
+    /* the popover's frame (its shadow and padding, about 40 px) must fit too: GTK hides a popover that runs off the screen */
+    int height = win_h - gear_bottom - 52;
+    if (height < 320) height = 320;
+    gtk_widget_set_size_request(g_settings_root, width, height);
+    /* the popover centres itself under the gear: move it by half the difference of the two widths */
+    gtk_popover_set_offset(GTK_POPOVER(g_settings_pop), (gear_w - width) / 2, 0);
 }
 
 // Scrolls the panel to a section and lights its icon.
@@ -487,6 +503,8 @@ static gboolean scroll_when_mapped(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static void open_settings(int page);
+
 // Opens the dropdown with its sections refreshed; the page asked for is scrolled to.
 static void open_settings(int page) {
     refresh_sections();
@@ -505,9 +523,6 @@ static void on_gear_clicked(GtkButton *b, gpointer data) {
 }
 
 // ---- meter ----
-
-static const char *const CPU_ICONS[] = {"computer-symbolic", "utilities-system-monitor-symbolic", "processor-symbolic"};
-static const char *const MEM_ICONS[] = {"media-flash-symbolic", "drive-harddisk-symbolic", "memory-symbolic"};
 
 #define SEGMENTS 10
 
@@ -531,12 +546,9 @@ static void draw_segments(GtkDrawingArea *area, cairo_t *cr, int width, int heig
 }
 
 // An icon (the first of the names the theme has) and the 10 segments beside it.
-static GtkWidget *meter_part(const char *const *names, int count, GtkWidget **area, double *value) {
+static GtkWidget *meter_part(const char *icon, GtkWidget **area, double *value) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    GIcon *icon = g_themed_icon_new_from_names((char **)names, count);
-    GtkWidget *img = gtk_image_new_from_gicon(icon);
-    g_object_unref(icon);
-    gtk_image_set_pixel_size(GTK_IMAGE(img), 13);
+    GtkWidget *img = icon_image(icon, 14);
     gtk_widget_add_css_class(img, "dim-label");
     *area = gtk_drawing_area_new();
     gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(*area), 58);
@@ -563,8 +575,8 @@ static GtkWidget *build_meter(void) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_set_hexpand(box, FALSE);
     gtk_widget_add_css_class(box, "res-meter");
-    gtk_box_append(GTK_BOX(box), meter_part(CPU_ICONS, 3, &g_cpu_bar, &g_cpu_pct));
-    gtk_box_append(GTK_BOX(box), meter_part(MEM_ICONS, 3, &g_mem_bar, &g_mem_pct));
+    gtk_box_append(GTK_BOX(box), meter_part("cpu", &g_cpu_bar, &g_cpu_pct));
+    gtk_box_append(GTK_BOX(box), meter_part("memory", &g_mem_bar, &g_mem_pct));
     g_meter_text = gtk_label_new("…");
     gtk_widget_add_css_class(g_meter_text, "res-text");
     gtk_box_append(GTK_BOX(box), g_meter_text);
@@ -922,26 +934,6 @@ static void on_tab_clicked(GtkButton *button, gpointer data) {
     show_panel(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "index")));
 }
 
-// Icon names: the first one the theme has is used (the lucide names of the old app, as GTK names).
-static GIcon *panel_icon(const char *name) {
-    static const char *const code[] = {"applications-development-symbolic", "text-x-script-symbolic"};
-    static const char *const database[] = {"drive-harddisk-symbolic", "network-server-symbolic"};
-    static const char *const globe[] = {"applications-internet-symbolic", "web-browser-symbolic"};
-    static const char *const folder[] = {"folder-symbolic"};
-    static const char *const bot[] = {"applications-science-symbolic", "face-smile-symbolic"};
-    static const char *const terminal[] = {"utilities-terminal-symbolic", "terminal-symbolic"};
-    static const char *const puzzle[] = {"application-x-addon-symbolic", "application-x-executable-symbolic"};
-    const char *const *names = puzzle;
-    int count = 2;
-    if (!strcmp(name, "code")) { names = code; count = 2; }
-    else if (!strcmp(name, "database")) { names = database; count = 2; }
-    else if (!strcmp(name, "globe")) { names = globe; count = 2; }
-    else if (!strcmp(name, "folder")) { names = folder; count = 1; }
-    else if (!strcmp(name, "bot")) { names = bot; count = 2; }
-    else if (!strcmp(name, "terminal")) { names = terminal; count = 2; }
-    return g_themed_icon_new_from_names((char **)names, count);
-}
-
 // Closes a panel's process. A page plugin (a sidecar) is stopped and its page removed; the next choice starts it
 // again. A native panel is hidden: its library draws in this process, and it has no way to stop yet.
 static void on_stopped(int ok, const char *json, size_t n, void *user) {
@@ -1015,15 +1007,65 @@ static void on_tab_right_click(GtkGestureClick *gesture, int n, double x, double
 }
 
 // One icon button per panel, in the title bar.
+// A panel as the plugins list it, before it gets its widgets.
+typedef struct {
+    char id[64];
+    char title[64];
+    char icon[32];
+    int kind;
+} PanelInfo;
+
+// The panels in the order the user left them (panelOrder in the app settings); the others follow in the plugins' order.
+static int saved_panel_order(const PanelInfo *infos, int count, int *order) {
+    char out[4096];
+    long n = vibe_cmd("app_settings", "null", out, sizeof out - 1);
+    if (n < 0) return 0;
+    out[n] = 0;
+    JVal *root = json_parse(out);
+    size_t saved = 0;
+    const JVal *list = json_arr(root, "panelOrder", &saved);
+    int used[MAX_PANELS] = {0};
+    int found = 0;
+    for (size_t k = 0; list && k < saved; k++) {
+        const JVal *item = json_at(list, k);
+        const char *id = (item && item->type == J_STRING && item->string) ? item->string : "";
+        for (int i = 0; i < count; i++) {
+            if (!used[i] && !strcmp(infos[i].id, id)) {
+                order[found++] = i;
+                used[i] = 1;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (!used[i]) order[found++] = i;
+    }
+    json_free(root);
+    return found;
+}
+
 static void load_panels(void) {
     int count = vibe_plugin_panel_count();
     if (count > MAX_PANELS) count = MAX_PANELS;
-    int shown = 0;
+    PanelInfo infos[MAX_PANELS];
+    int have = 0;
     for (int i = 0; i < count; i++) {
+        PanelInfo *info = &infos[have];
+        info->kind = 0;
+        info->icon[0] = 0;
+        if (vibe_plugin_panel_info((size_t)i, info->id, sizeof info->id, info->title, sizeof info->title, info->icon, sizeof info->icon, &info->kind) != 0) continue;
+        have++;
+    }
+    int order[MAX_PANELS];
+    saved_panel_order(infos, have, order);
+    int shown = 0;
+    for (int k = 0; k < have; k++) {
+        const PanelInfo *info = &infos[order[k]];
         Panel *p = &g_panels[shown];
-        int kind = 0;
-        char icon[32] = "";
-        if (vibe_plugin_panel_info((size_t)i, p->id, sizeof p->id, p->title, sizeof p->title, icon, sizeof icon, &kind) != 0) continue;
+        snprintf(p->id, sizeof p->id, "%s", info->id);
+        snprintf(p->title, sizeof p->title, "%s", info->title);
+        const char *icon = info->icon;
+        int kind = info->kind;
         p->kind = kind;
         if (p->kind == PANEL_KIND_NATIVE && vibe_plugin_native_open(p->id) != 0) {
             fprintf(stderr, "plugin %s: its panel could not be opened\n", p->id);
@@ -1040,10 +1082,7 @@ static void load_panels(void) {
         gtk_widget_set_valign(p->status, GTK_ALIGN_CENTER);
         gtk_overlay_add_overlay(GTK_OVERLAY(p->pane), p->status);
 
-        GIcon *gicon = panel_icon(icon);
-        GtkWidget *img = gtk_image_new_from_gicon(gicon);
-        g_object_unref(gicon);
-        gtk_image_set_pixel_size(GTK_IMAGE(img), 13);
+        GtkWidget *img = icon_image(icon, 16);
         GtkWidget *btn = gtk_button_new();
         gtk_button_set_child(GTK_BUTTON(btn), img);
         gtk_widget_add_css_class(btn, "stack-btn");
@@ -1137,6 +1176,18 @@ static void on_fullscreen_changed(GObject *obj, GParamSpec *spec, gpointer data)
 }
 
 // Ctrl+K Ctrl+L / Ctrl+K Ctrl+R: moves the selected panel one place left or right in the title bar.
+// Keeps the order of the panels in the app settings (panelOrder), so the next start shows them in it.
+static void save_panel_order(void) {
+    char payload[2048];
+    size_t len = (size_t)snprintf(payload, sizeof payload, "{\"patch\":{\"panelOrder\":[");
+    for (int i = 0; i < g_panel_count && len < sizeof payload - 64; i++) {
+        len += (size_t)snprintf(payload + len, sizeof payload - len, "%s\"%s\"", i ? "," : "", g_panels[i].id);
+    }
+    snprintf(payload + len, sizeof payload - len, "]}}");
+    char answer[256];
+    vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
+}
+
 static void move_panel(int step) {
     int i = g_active;
     int j = i + step;
@@ -1151,8 +1202,10 @@ static void move_panel(int step) {
     /* the title bar icon follows its panel: after the one before it, or first */
     GtkWidget *before = (j > 0) ? g_panels[j - 1].tab : NULL;
     gtk_box_reorder_child_after(GTK_BOX(g_tabs), g_panels[j].tab, before);
+    save_panel_order();
     relayout();
 }
+
 
 // Ctrl+Shift+←/→: the previous or the next panel, in the title bar's order.
 static void cycle_panel(int step) {
@@ -1191,18 +1244,54 @@ static GtkWidget *g_theme_btn; // the light / dark button in the title bar, left
 static void update_theme_button(void) {
     if (!g_theme_btn) return;
     int dark = vibe_app_prefers_dark();
-    static const char *const moon[] = {"weather-clear-night-symbolic", "night-light-symbolic", "display-brightness-symbolic"};
-    static const char *const sun[] = {"weather-clear-symbolic", "display-brightness-symbolic", "daytime-sunset-symbolic"};
-    GIcon *icon = g_themed_icon_new_from_names((char **)(dark ? moon : sun), 3);
-    gtk_image_set_from_gicon(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(g_theme_btn))), icon);
-    g_object_unref(icon);
+    icon_set(gtk_button_get_child(GTK_BUTTON(g_theme_btn)), dark ? "moon" : "sun", 14);
     gtk_widget_set_tooltip_text(g_theme_btn, dark ? "Dark theme: switch to light" : "Light theme: switch to dark");
+}
+
+// The GTK theme of the shell: the desktop's theme in its light variant, and its "-dark" variant for the dark one
+// (Yaru and Yaru-dark). A theme with no installed "-dark" variant keeps its name and only gets the dark preference.
+static char g_base_theme[128] = "";
+
+static int theme_installed(const char *name) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/.themes/%s", g_get_home_dir(), name);
+    if (g_file_test(path, G_FILE_TEST_IS_DIR)) return 1;
+    snprintf(path, sizeof path, "%s/themes/%s", g_get_user_data_dir(), name);
+    if (g_file_test(path, G_FILE_TEST_IS_DIR)) return 1;
+    const char *const *dirs = g_get_system_data_dirs();
+    for (int i = 0; dirs[i]; i++) {
+        snprintf(path, sizeof path, "%s/themes/%s", dirs[i], name);
+        if (g_file_test(path, G_FILE_TEST_IS_DIR)) return 1;
+    }
+    return 0;
+}
+
+// The desktop's theme name, without its "-dark" suffix. Read once, before the shell changes it.
+static void read_base_theme(void) {
+    char *name = NULL;
+    g_object_get(gtk_settings_get_default(), "gtk-theme-name", &name, NULL);
+    snprintf(g_base_theme, sizeof g_base_theme, "%s", name ? name : "");
+    g_free(name);
+    size_t n = strlen(g_base_theme);
+    if (n > 5 && !strcmp(g_base_theme + n - 5, "-dark")) g_base_theme[n - 5] = '\0';
+}
+
+static void set_theme_variant(int dark) {
+    char dark_name[160];
+    snprintf(dark_name, sizeof dark_name, "%s-dark", g_base_theme);
+    const char *name = g_base_theme;
+    if (dark && theme_installed(dark_name)) name = dark_name;
+    g_object_set(gtk_settings_get_default(), "gtk-theme-name", name,
+                 "gtk-application-prefer-dark-theme", dark ? TRUE : FALSE, NULL);
 }
 
 // Sets the theme of the whole app: the shell's own widgets, the native panels (told by the settings command), and the
 // page panels, which are loaded again so their page follows it (their address carries the theme).
+static void apply_theme(int dark);
+static void open_settings(int page);
+static void show_panel(int index);
 static void apply_theme(int dark) {
-    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", dark ? TRUE : FALSE, NULL);
+    set_theme_variant(dark);
     char payload[64];
     snprintf(payload, sizeof payload, "{\"patch\":{\"theme\":\"%s\"}}", dark ? "dark" : "light");
     char answer[256];
@@ -1298,10 +1387,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_header_bar_pack_start(GTK_HEADER_BAR(g_bar), g_tabs);
     gtk_header_bar_set_title_widget(GTK_HEADER_BAR(g_bar), build_meter()); /* the CPU and memory status, in the middle */
     g_gear = gtk_button_new();
-    GIcon *gear_icon = g_themed_icon_new_from_names((char *[]){"emblem-system-symbolic", "preferences-system-symbolic", "applications-system-symbolic"}, 3);
-    GtkWidget *gear_img = gtk_image_new_from_gicon(gear_icon);
-    g_object_unref(gear_icon);
-    gtk_image_set_pixel_size(GTK_IMAGE(gear_img), 13);
+    GtkWidget *gear_img = icon_image("settings", 16);
     gtk_button_set_child(GTK_BUTTON(g_gear), gear_img);
     gtk_widget_add_css_class(g_gear, "stack-btn");
     gtk_widget_add_css_class(g_gear, "flat");
@@ -1310,13 +1396,14 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_header_bar_pack_end(GTK_HEADER_BAR(g_bar), g_gear);
     g_theme_btn = gtk_button_new();
     gtk_button_set_child(GTK_BUTTON(g_theme_btn), gtk_image_new());
-    gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(g_theme_btn))), 13);
+    gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(g_theme_btn))), 14);
     gtk_widget_add_css_class(g_theme_btn, "stack-btn");
     gtk_widget_add_css_class(g_theme_btn, "flat");
     g_signal_connect(g_theme_btn, "clicked", G_CALLBACK(on_theme_clicked), NULL);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(g_bar), g_theme_btn); /* packed after the gear: it sits to its left */
     /* the shell's widgets start in the theme the app's setting says, as its pages and native panels do */
-    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", vibe_app_prefers_dark() ? TRUE : FALSE, NULL);
+    read_base_theme();
+    set_theme_variant(vibe_app_prefers_dark());
     update_theme_button();
     build_settings();
     gtk_window_set_titlebar(GTK_WINDOW(g_window), g_bar);
