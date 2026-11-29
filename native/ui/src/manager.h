@@ -1,4 +1,4 @@
-/* The Plugins window: the installed plugins (on/off, start, stop, restart, start with the app, logs, remove), the
+/* The plugin panel: the installed plugins (on/off, start, stop, restart, start with the app, logs, remove), the
  * registry (install), and an install bar (a folder, an archive or a link). It runs commands through the shell,
  * which runs them on its worker thread and calls back on the UI thread. */
 #ifndef VIBE_MANAGER_H
@@ -14,6 +14,9 @@ typedef void (*ManagerRun)(const char *name, const char *payload, ManagerDone do
 /* Called after a change to the plugins (on, off, installed, removed): the shell reloads its panels. */
 typedef void (*ManagerChanged)(void *user);
 
-void manager_open(GtkWindow *parent, ManagerRun run, ManagerChanged changed, void *user);
+/* The panel as a widget, built once. */
+GtkWidget *manager_widget(void);
+/* Shows the panel's state: a fresh list and registry. */
+void manager_show(ManagerRun run, ManagerChanged changed, void *user);
 
 #endif

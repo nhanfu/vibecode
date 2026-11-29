@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 // Native UI (GTK4): the window shell, the CPU/Memory meter with its hover list, and the process tree (Ctrl+Shift+Esc).
 // It calls the Zig command layer in-process through native/src/ui_bridge.zig; there is no webview here.
 // Plugins are the panels: the title bar has an icon for each one (plugin.json "panel"); native panels draw their own
@@ -5,11 +6,16 @@
 
 #include <gtk/gtk.h>
 #include <graphene.h>
+#include <ctype.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <webkit/webkit.h>
 #include <string.h>
 
 #include "json.h"
 #include "keys.h"
+#include "shortcuts.h"
 #include "manager.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -56,7 +62,7 @@ static size_t g_count;
 static GtkWidget *g_window;
 static GtkWidget *g_cpu_bar, *g_mem_bar, *g_meter_text, *g_popover;
 static double g_cpu_pct, g_mem_pct;  // the two meter values, 0..100
-static GtkWidget *g_tree_window, *g_tree_view;
+static GtkWidget *g_tree_view;
 static GtkTreeStore *g_tree_store;
 static GHashTable *g_expanded; // pid -> TRUE for the rows the user opened
 static int g_tree_built_once;
@@ -245,31 +251,58 @@ static GtkTreeViewColumn *text_column(const char *title, int col, gboolean right
     return c;
 }
 
-static gboolean on_tree_close(GtkWindow *win, gpointer data) {
-    (void)data;
-    gtk_widget_set_visible(GTK_WIDGET(win), FALSE);
-    return TRUE;
+// ---- settings: a dropdown under the gear (Plugins, Keyboard shortcuts, Processes) ----
+
+enum { PAGE_PLUGINS, PAGE_SHORTCUTS, PAGE_PROCESSES };
+
+static void open_plugins(void);
+static void rebuild_tree(void);
+static void shell_run(const char *name, const char *payload, ManagerDone done, void *user);
+static void on_plugins_changed(void *user);
+
+static GtkWidget *g_gear;           // the settings button in the title bar
+static GtkWidget *g_settings_tab[3]; // the page icons, in a vertical strip beside the pages
+static GtkWidget *g_settings_pop;   // the dropdown under it
+static GtkWidget *g_settings_scroll; /* the one scrolled panel of the settings */
+static GtkWidget *g_sections;       /* its column of sections */
+static GtkWidget *g_section[3];
+static GtkWidget *g_end_button;     // ends the selected process
+static GtkWidget *g_proc_note;      // the totals under the process list
+
+static void update_proc_note(void) {
+    char text[160], mem[32];
+    fmt_bytes(mem, sizeof mem, g_totals.mem_bytes);
+    snprintf(text, sizeof text, "%zu processes · CPU %.1f%% · %s", (size_t)g_totals.processes, g_totals.cpu, mem);
+    gtk_label_set_text(GTK_LABEL(g_proc_note), text);
 }
 
-static gboolean on_tree_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType st, gpointer d) {
-    (void)c; (void)code; (void)st; (void)d;
-    if (key != GDK_KEY_Escape) return FALSE;
-    gtk_widget_set_visible(g_tree_window, FALSE);
-    return TRUE;
+// The pid of the selected process, or 0.
+static int selected_pid(void) {
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(g_tree_view));
+    GtkTreeModel *model = NULL;
+    GtkTreeIter it;
+    if (!gtk_tree_selection_get_selected(sel, &model, &it)) return 0;
+    int pid = 0;
+    gtk_tree_model_get(model, &it, COL_PID, &pid, -1);
+    return pid;
 }
 
-static void build_tree_window(GtkApplication *app) {
-    g_expanded = g_hash_table_new(NULL, NULL);
-    g_tree_store = gtk_tree_store_new(N_COLS,
-        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT);
+static void on_selection_changed(GtkTreeSelection *sel, gpointer data) {
+    (void)sel; (void)data;
+    int pid = selected_pid();
+    gtk_widget_set_sensitive(g_end_button, pid > 0 && pid != (int)getpid());
+}
 
-    g_tree_window = gtk_application_window_new(app);
-    gtk_window_set_title(GTK_WINDOW(g_tree_window), "Processes");
-    gtk_window_set_default_size(GTK_WINDOW(g_tree_window), 960, 560);
-    gtk_window_set_transient_for(GTK_WINDOW(g_tree_window), GTK_WINDOW(g_window));
-    g_signal_connect(g_tree_window, "close-request", G_CALLBACK(on_tree_close), NULL);
+// Ends the selected process (SIGTERM). Only the processes the app started are listed, and never the app itself.
+static void on_end_process(GtkButton *b, gpointer data) {
+    (void)b; (void)data;
+    int pid = selected_pid();
+    if (pid <= 0 || pid == (int)getpid()) return;
+    kill(pid, SIGTERM);
+    rebuild_tree();
+}
 
+static GtkWidget *build_processes_page(void) {
     g_tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(g_tree_store));
     gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(g_tree_view), TRUE);
     gtk_tree_view_append_column(GTK_TREE_VIEW(g_tree_view), text_column("Process", COL_NAME, FALSE, TRUE));
@@ -281,33 +314,194 @@ static void build_tree_window(GtkApplication *app) {
     gtk_tree_view_append_column(GTK_TREE_VIEW(g_tree_view), text_column("Path", COL_PATH, FALSE, FALSE));
     g_signal_connect(g_tree_view, "row-expanded", G_CALLBACK(on_row_expanded), NULL);
     g_signal_connect(g_tree_view, "row-collapsed", G_CALLBACK(on_row_collapsed), NULL);
+    gtk_tree_selection_set_mode(gtk_tree_view_get_selection(GTK_TREE_VIEW(g_tree_view)), GTK_SELECTION_SINGLE);
+    g_signal_connect(gtk_tree_view_get_selection(GTK_TREE_VIEW(g_tree_view)), "changed", G_CALLBACK(on_selection_changed), NULL);
 
-    GtkWidget *scroller = gtk_scrolled_window_new();
-    gtk_widget_set_vexpand(scroller, TRUE);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), g_tree_view);
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_widget_set_margin_start(box, 12);
-    gtk_widget_set_margin_end(box, 12);
-    gtk_widget_set_margin_top(box, 12);
-    gtk_widget_set_margin_bottom(box, 12);
-    GtkWidget *note = gtk_label_new("VIBE CODE and what it started, grouped by tab");
-    gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
-    gtk_widget_add_css_class(note, "dim-label");
-    gtk_box_append(GTK_BOX(box), note);
-    gtk_box_append(GTK_BOX(box), scroller);
-    gtk_window_set_child(GTK_WINDOW(g_tree_window), box);
+    /* not scrolled on its own: the settings page scrolls as a whole */
+    gtk_widget_set_size_request(g_tree_view, -1, 380);
 
-    GtkEventController *esc = gtk_event_controller_key_new();
-    g_signal_connect(esc, "key-pressed", G_CALLBACK(on_tree_key), NULL);
-    gtk_widget_add_controller(g_tree_window, esc);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_append(GTK_BOX(box), g_tree_view);
+    GtkWidget *foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    g_proc_note = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(g_proc_note), 0.0f);
+    gtk_widget_set_hexpand(g_proc_note, TRUE);
+    gtk_widget_add_css_class(g_proc_note, "dim-label");
+    g_end_button = gtk_button_new_with_label("End process");
+    gtk_widget_set_sensitive(g_end_button, FALSE);
+    g_signal_connect(g_end_button, "clicked", G_CALLBACK(on_end_process), NULL);
+    gtk_box_append(GTK_BOX(foot), g_proc_note);
+    gtk_box_append(GTK_BOX(foot), g_end_button);
+    gtk_box_append(GTK_BOX(box), foot);
+    return box;
 }
 
-static void open_tree(void) {
-    if (!g_tree_window) return;
+
+static void on_settings_tab(GtkButton *b, gpointer data);
+
+// One icon of the settings' strip.
+static GtkWidget *settings_tab(int page, const char *const *icons, int count, const char *tip) {
+    GIcon *icon = g_themed_icon_new_from_names((char **)icons, count);
+    GtkWidget *img = gtk_image_new_from_gicon(icon);
+    g_object_unref(icon);
+    gtk_image_set_pixel_size(GTK_IMAGE(img), 16);
+    GtkWidget *btn = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(btn), img);
+    gtk_widget_add_css_class(btn, "stack-btn");
+    gtk_widget_add_css_class(btn, "flat");
+    gtk_widget_set_tooltip_text(btn, tip);
+    g_object_set_data(G_OBJECT(btn), "page", GINT_TO_POINTER(page));
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_settings_tab), NULL);
+    g_settings_tab[page] = btn;
+    return btn;
+}
+
+// One section of the settings: its title, then its content.
+static GtkWidget *settings_section(int page, const char *title, GtkWidget *content) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *head = gtk_label_new(title);
+    gtk_label_set_xalign(GTK_LABEL(head), 0.0f);
+    gtk_widget_add_css_class(head, "title-4");
+    gtk_widget_set_margin_top(head, 6);
+    gtk_box_append(GTK_BOX(box), head);
+    gtk_box_append(GTK_BOX(box), content);
+    g_section[page] = box;
+    return box;
+}
+
+// Where a section starts, in the coordinates of the sections column.
+static double section_top(int page) {
+    graphene_point_t zero = GRAPHENE_POINT_INIT(0, 0);
+    graphene_point_t out = GRAPHENE_POINT_INIT(0, 0);
+    if (!g_section[page] || !gtk_widget_compute_point(g_section[page], g_sections, &zero, &out)) return 0.0;
+    return out.y;
+}
+
+// The section the top of the view is in: its icon is lit.
+static void light_current_section(void) {
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_settings_scroll));
+    double value = gtk_adjustment_get_value(adj);
+    double bottom = value + gtk_adjustment_get_page_size(adj);
+    int current = 0;
+    for (int i = 0; i < 3; i++) {
+        if (section_top(i) <= value + 24.0) current = i;
+    }
+    /* at the end of the panel the last section is the one in view, even when it cannot be scrolled to the top */
+    if (bottom >= gtk_adjustment_get_upper(adj) - 2.0) current = 2;
+    for (int i = 0; i < 3; i++) {
+        if (i == current) gtk_widget_add_css_class(g_settings_tab[i], "on");
+        else gtk_widget_remove_css_class(g_settings_tab[i], "on");
+    }
+}
+
+static void on_scroll_changed(GtkAdjustment *adj, gpointer data) {
+    (void)adj; (void)data;
+    light_current_section();
+}
+
+// The processes list is read while its section is on screen.
+static int settings_processes_shown(void) {
+    if (!g_settings_pop || !gtk_widget_is_visible(g_settings_pop)) return 0;
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_settings_scroll));
+    double value = gtk_adjustment_get_value(adj);
+    double page = gtk_adjustment_get_page_size(adj);
+    double top = section_top(2);
+    double bottom = top + (g_section[2] ? gtk_widget_get_height(g_section[2]) : 0);
+    return top < value + page && bottom > value;
+}
+
+static void build_settings(void) {
+    g_expanded = g_hash_table_new(NULL, NULL);
+    g_tree_store = gtk_tree_store_new(N_COLS,
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT);
+    g_settings_pop = gtk_popover_new();
+    gtk_widget_set_parent(g_settings_pop, g_gear);
+    gtk_popover_set_has_arrow(GTK_POPOVER(g_settings_pop), FALSE);
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_margin_start(root, 10);
+    gtk_widget_set_margin_end(root, 10);
+    gtk_widget_set_margin_top(root, 10);
+    gtk_widget_set_margin_bottom(root, 10);
+    gtk_widget_set_size_request(root, 640, 560);
+
+    /* the strip: one icon per section; a click goes to that section, and the icon of the section in view is lit */
+    GtkWidget *tabs = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_add_css_class(tabs, "settings-tabs");
+    static const char *const plugin_icons[] = {"application-x-addon-symbolic", "application-x-executable-symbolic"};
+    static const char *const keyboard_icons[] = {"input-keyboard-symbolic", "preferences-desktop-keyboard-symbolic"};
+    static const char *const process_icons[] = {"utilities-system-monitor-symbolic", "computer-symbolic"};
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PLUGINS, plugin_icons, 2, "Plugins"));
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_SHORTCUTS, keyboard_icons, 2, "Keyboard shortcuts"));
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PROCESSES, process_icons, 2, "Processes"));
+    gtk_box_append(GTK_BOX(root), tabs);
+
+    /* one panel with every section in order, and one scrollbar for all of it */
+    g_sections = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
+    gtk_widget_set_margin_end(g_sections, 8);
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PLUGINS, "Plugins", manager_widget()));
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_SHORTCUTS, "Keyboard shortcuts", shortcuts_widget()));
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PROCESSES, "Processes", build_processes_page()));
+
+    g_settings_scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(g_settings_scroll, TRUE);
+    gtk_widget_set_hexpand(g_settings_scroll, TRUE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(g_settings_scroll), g_sections);
+    g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_settings_scroll)), "value-changed",
+                     G_CALLBACK(on_scroll_changed), NULL);
+    gtk_box_append(GTK_BOX(root), g_settings_scroll);
+    gtk_popover_set_child(GTK_POPOVER(g_settings_pop), root);
+}
+
+// The dropdown is 560 px wide and sits under the gear at the right edge of the window: its right edge is moved to
+// the gear's right edge, so it stays on screen.
+static void place_settings(void) {
+    int gear_width = gtk_widget_get_width(g_gear);
+    gtk_popover_set_offset(GTK_POPOVER(g_settings_pop), gear_width - 560, 0);
+}
+
+// Scrolls the panel to a section and lights its icon.
+static void show_settings_page(int page) {
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_settings_scroll));
+    gtk_adjustment_set_value(adj, section_top(page));
+    light_current_section();
+}
+
+static void on_settings_tab(GtkButton *b, gpointer data) {
+    (void)data;
+    show_settings_page(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "page")));
+}
+
+// Refreshes what a section shows (the plugins, the shortcuts, the processes).
+static void refresh_sections(void) {
+    manager_show(shell_run, on_plugins_changed, NULL);
+    shortcuts_reload();
     refresh();
     rebuild_tree();
-    gtk_widget_set_visible(g_tree_window, TRUE);
-    gtk_window_present(GTK_WINDOW(g_tree_window));
+    update_proc_note();
+}
+
+static gboolean scroll_when_mapped(gpointer data) {
+    show_settings_page(GPOINTER_TO_INT(data));
+    return G_SOURCE_REMOVE;
+}
+
+// Opens the dropdown with its sections refreshed; the page asked for is scrolled to.
+static void open_settings(int page) {
+    refresh_sections();
+    place_settings();
+    gtk_popover_popup(GTK_POPOVER(g_settings_pop));
+    g_idle_add(scroll_when_mapped, GINT_TO_POINTER(page));
+}
+
+static void on_gear_clicked(GtkButton *b, gpointer data) {
+    (void)b; (void)data;
+    if (gtk_widget_is_visible(g_settings_pop)) {
+        gtk_popover_popdown(GTK_POPOVER(g_settings_pop));
+        return;
+    }
+    open_settings(PAGE_PLUGINS);
 }
 
 // ---- meter ----
@@ -390,6 +584,7 @@ static GtkWidget *build_meter(void) {
 static void install_css(void) {
     static const char css[] =
         ".stack-btn { min-height: 24px; min-width: 28px; padding: 0 6px; border-radius: 6px; }"
+        ".settings-tabs .stack-btn { min-height: 40px; min-width: 40px; padding: 0; }"
         ".stack-btn.on { background-color: alpha(@theme_fg_color, 0.12); color: @theme_fg_color; }"
         ".res-text { font-size: 12px; font-variant-numeric: tabular-nums; }"
         "";
@@ -407,12 +602,17 @@ static gboolean on_tick(gpointer data) {
     if (refresh() != 0) return G_SOURCE_CONTINUE;
     update_meter();
     update_popover();
-    if (g_tree_window && gtk_widget_is_visible(g_tree_window)) rebuild_tree();
+    if (settings_processes_shown()) {
+        refresh();
+        rebuild_tree();
+        update_proc_note();
+    }
     return G_SOURCE_CONTINUE;
 }
 
 static void open_plugins(void);
-static gboolean on_main_close(GtkWindow *win, gpointer data);
+static void open_settings(int page);
+static void rebuild_tree(void);
 
 // ---- keys, fullscreen and the panels: the shell is their host (docs/plugins.md) ----
 
@@ -707,6 +907,16 @@ static void toggle_pin(int index) {
     relayout();
 }
 
+static void cycle_panel(int step);
+
+static gboolean on_tabs_scroll(GtkEventControllerScroll *c, double dx, double dy, gpointer data) {
+    (void)c; (void)data;
+    double d = dy + dx;
+    if (d == 0.0) return FALSE;
+    cycle_panel(d > 0 ? 1 : -1);
+    return TRUE;
+}
+
 static void on_tab_clicked(GtkButton *button, gpointer data) {
     (void)data;
     show_panel(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "index")));
@@ -889,13 +1099,9 @@ static void on_plugins_changed(void *user) {
 }
 
 static void open_plugins(void) {
-    manager_open(GTK_WINDOW(g_window), shell_run, on_plugins_changed, NULL);
+    open_settings(PAGE_PLUGINS);
 }
 
-static void on_plugins_button(GtkButton *b, gpointer data) {
-    (void)b; (void)data;
-    open_plugins();
-}
 
 // ---- keys ----
 
@@ -996,7 +1202,7 @@ static void run_command(const char *name) {
     else if (!strcmp(name, "theme")) toggle_theme();
     else if (!strcmp(name, "viewPlugins")) open_plugins();
     else if (!strcmp(name, "keyboardShortcuts")) open_keybindings_file();
-    else if (!strcmp(name, "processTree")) open_tree();
+    else if (!strcmp(name, "processTree")) open_settings(PAGE_PROCESSES);
     else if (!strcmp(name, "fullscreen")) set_fullscreen(!g_fullscreen);
     else if (!strcmp(name, "miniAppPrev")) cycle_panel(-1);
     else if (!strcmp(name, "miniAppNext")) cycle_panel(1);
@@ -1063,20 +1269,24 @@ static void on_activate(GtkApplication *app, gpointer data) {
     g_signal_connect(g_window, "notify::fullscreened", G_CALLBACK(on_fullscreen_changed), NULL);
 
     g_bar = gtk_header_bar_new();
-    g_tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    g_tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2); /* the panel icons, in the title bar: icons only */
+    GtkEventController *tab_wheel = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL | GTK_EVENT_CONTROLLER_SCROLL_HORIZONTAL);
+    g_signal_connect(tab_wheel, "scroll", G_CALLBACK(on_tabs_scroll), NULL);
+    gtk_widget_add_controller(g_tabs, tab_wheel);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(g_bar), g_tabs);
     gtk_header_bar_set_title_widget(GTK_HEADER_BAR(g_bar), build_meter()); /* the CPU and memory status, in the middle */
-    GtkWidget *plugins_btn = gtk_button_new();
-    GIcon *plugin_icon = panel_icon("puzzle");
-    GtkWidget *plugin_img = gtk_image_new_from_gicon(plugin_icon);
-    g_object_unref(plugin_icon);
-    gtk_image_set_pixel_size(GTK_IMAGE(plugin_img), 13);
-    gtk_button_set_child(GTK_BUTTON(plugins_btn), plugin_img);
-    gtk_widget_add_css_class(plugins_btn, "stack-btn");
-    gtk_widget_add_css_class(plugins_btn, "flat");
-    gtk_widget_set_tooltip_text(plugins_btn, "Plugins (Ctrl+Shift+X)");
-    g_signal_connect(plugins_btn, "clicked", G_CALLBACK(on_plugins_button), NULL);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(g_bar), plugins_btn);
+    g_gear = gtk_button_new();
+    GIcon *gear_icon = g_themed_icon_new_from_names((char *[]){"emblem-system-symbolic", "preferences-system-symbolic", "applications-system-symbolic"}, 3);
+    GtkWidget *gear_img = gtk_image_new_from_gicon(gear_icon);
+    g_object_unref(gear_icon);
+    gtk_image_set_pixel_size(GTK_IMAGE(gear_img), 13);
+    gtk_button_set_child(GTK_BUTTON(g_gear), gear_img);
+    gtk_widget_add_css_class(g_gear, "stack-btn");
+    gtk_widget_add_css_class(g_gear, "flat");
+    gtk_widget_set_tooltip_text(g_gear, "Settings: plugins, keyboard shortcuts, processes");
+    g_signal_connect(g_gear, "clicked", G_CALLBACK(on_gear_clicked), NULL);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(g_bar), g_gear);
+    build_settings();
     gtk_window_set_titlebar(GTK_WINDOW(g_window), g_bar);
 
     g_overlay = gtk_overlay_new();
@@ -1093,7 +1303,6 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_window_set_child(GTK_WINDOW(g_window), g_overlay);
     gtk_widget_add_tick_callback(g_content, on_layout_tick, NULL, NULL);
 
-    build_tree_window(app);
     load_panels();
 
     GtkEventController *keys = gtk_event_controller_key_new();

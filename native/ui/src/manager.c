@@ -5,7 +5,7 @@
 
 #include "json.h"
 
-static GtkWidget *g_win;
+static GtkWidget *g_root; /* the plugin panel: placed in the settings dropdown */
 static GtkWidget *g_install_entry;
 static GtkWidget *g_installed_box;
 static GtkWidget *g_browse_box;
@@ -26,6 +26,13 @@ typedef struct {
 } Req;
 
 static void handle_done(int ok, const char *json, size_t n, void *user);
+
+/* The window the panel is in (for dialogs), or NULL before it is shown in one. */
+static GtkWindow *dialog_parent(void) {
+    if (!g_root) return NULL;
+    GtkRoot *root = gtk_widget_get_root(g_root);
+    return GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL;
+}
 
 static void say(const char *text) {
     gtk_label_set_text(GTK_LABEL(g_status), text);
@@ -147,7 +154,7 @@ static void on_remove(GtkButton *b, gpointer data) {
     static const char *const buttons[] = {"Cancel", "Remove", "Remove and delete its data", NULL};
     gtk_alert_dialog_set_buttons(dialog, buttons);
     gtk_alert_dialog_set_cancel_button(dialog, 0);
-    gtk_alert_dialog_choose(dialog, GTK_WINDOW(g_win), NULL, on_remove_choice, g_strdup(id));
+    gtk_alert_dialog_choose(dialog, dialog_parent(), NULL, on_remove_choice, g_strdup(id));
     g_object_unref(dialog);
 }
 
@@ -283,7 +290,7 @@ static void install_from(const char *source, const char *sha, const char *title)
     static const char *const buttons[] = {"Cancel", "Install", NULL};
     gtk_alert_dialog_set_buttons(dialog, buttons);
     gtk_alert_dialog_set_cancel_button(dialog, 0);
-    gtk_alert_dialog_choose(dialog, GTK_WINDOW(g_win), NULL, on_install_choice, ask);
+    gtk_alert_dialog_choose(dialog, dialog_parent(), NULL, on_install_choice, ask);
     g_object_unref(dialog);
 }
 
@@ -384,7 +391,7 @@ static void show_logs(const char *id, const char *json_text) {
     }
     GtkWidget *win = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(win), id);
-    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(g_win));
+    gtk_window_set_transient_for(GTK_WINDOW(win), dialog_parent());
     gtk_window_set_default_size(GTK_WINDOW(win), 720, 460);
     GtkWidget *view = gtk_text_view_new();
     gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
@@ -446,17 +453,9 @@ static void on_registry_refresh(GtkButton *b, gpointer data) {
     refresh_registry();
 }
 
-static gboolean on_close(GtkWindow *win, gpointer data) {
-    (void)data;
-    gtk_widget_set_visible(GTK_WIDGET(win), FALSE);
-    return TRUE;
-}
-
+/* The lists are not scrolled on their own: the settings page scrolls as a whole. */
 static GtkWidget *scrolled(GtkWidget *child) {
-    GtkWidget *s = gtk_scrolled_window_new();
-    gtk_widget_set_vexpand(s, TRUE);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(s), child);
-    return s;
+    return child;
 }
 
 static void on_install_button(GtkButton *b, gpointer data) {
@@ -466,10 +465,6 @@ static void on_install_button(GtkButton *b, gpointer data) {
 
 static void build_window(void) {
     g_installed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-    g_win = gtk_window_new();
-    gtk_window_set_title(GTK_WINDOW(g_win), "Plugins");
-    gtk_window_set_default_size(GTK_WINDOW(g_win), 860, 620);
-    g_signal_connect(g_win, "close-request", G_CALLBACK(on_close), NULL);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_margin_start(root, 12);
@@ -521,20 +516,21 @@ static void build_window(void) {
     gtk_label_set_ellipsize(GTK_LABEL(g_status), PANGO_ELLIPSIZE_END);
     gtk_widget_add_css_class(g_status, "dim-label");
     gtk_box_append(GTK_BOX(root), g_status);
-    gtk_window_set_child(GTK_WINDOW(g_win), root);
+    g_root = root;
 }
 
-void manager_open(GtkWindow *parent, ManagerRun run, ManagerChanged changed, void *user) {
+/* The panel itself: the list of plugins and their controls, as a widget to place anywhere. */
+GtkWidget *manager_widget(void) {
+    if (!g_root) build_window();
+    return g_root;
+}
+
+/* Shows the panel's state: the callbacks, and a fresh list and registry. */
+void manager_show(ManagerRun run, ManagerChanged changed, void *user) {
     g_run = run;
     g_changed = changed;
     g_user = user;
-    if (!g_win) build_window();
-    gtk_window_set_transient_for(GTK_WINDOW(g_win), parent);
-    gtk_window_present(GTK_WINDOW(g_win));
+    if (!g_root) build_window();
     refresh_installed();
     refresh_registry();
-}
-
-void manager_close(void) {
-    if (g_win) gtk_widget_set_visible(g_win, FALSE);
 }

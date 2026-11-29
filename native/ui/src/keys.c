@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "keys.h"
 
+#include <glib.h>
+
 #include "json.h"
 
 #include <ctype.h>
@@ -365,4 +367,115 @@ const char *keys_for(const char *command, char *out, size_t cap) {
         }
     }
     return out;
+}
+
+/* The keys in force, one entry per key: the rule that wins for it (the last one with that key). "noop" rules are
+ * left out: they only swallow a press. Returns the number of entries. */
+int keys_list_count(void) {
+    int n = 0;
+    for (int r = 0; r < g_rule_count; r++) {
+        if (!strcmp(g_rules[r].command, "noop")) continue;
+        int last = 1;
+        for (int q = r + 1; q < g_rule_count; q++) {
+            if (!strcmp(g_rules[q].key, g_rules[r].key)) { last = 0; break; }
+        }
+        if (last) n++;
+    }
+    return n;
+}
+
+int keys_list_at(int index, char *command, size_t cc, char *key, size_t ck, char *when, size_t cw) {
+    int n = 0;
+    for (int r = 0; r < g_rule_count; r++) {
+        if (!strcmp(g_rules[r].command, "noop")) continue;
+        int last = 1;
+        for (int q = r + 1; q < g_rule_count; q++) {
+            if (!strcmp(g_rules[q].key, g_rules[r].key)) { last = 0; break; }
+        }
+        if (!last) continue;
+        if (n++ == index) {
+            snprintf(command, cc, "%s", g_rules[r].command);
+            snprintf(key, ck, "%s", g_rules[r].key);
+            snprintf(when, cw, "%s", g_rules[r].when);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* ---- the file, as rules (for the shortcuts editor) ---- */
+
+/* The rules of a keybindings.json text, in order (comments allowed; a "-command" rule is kept as it is). Returns
+ * their count, or -1 when the text is not a JSON array. */
+int keys_parse_file(const char *text, KeyEntry *out, int max) {
+    if (!text || !*text) return 0;
+    char *clean = strip_comments(text);
+    JVal *root = json_parse(clean);
+    free(clean);
+    if (!root || root->type != J_ARRAY) {
+        json_free(root);
+        return -1;
+    }
+    int n = 0;
+    for (size_t i = 0; i < root->count && n < max; i++) {
+        const JVal *rule = json_at(root, i);
+        snprintf(out[n].command, sizeof out[n].command, "%s", json_str(rule, "command"));
+        snprintf(out[n].key, sizeof out[n].key, "%s", json_str(rule, "key"));
+        snprintf(out[n].when, sizeof out[n].when, "%s", json_str(rule, "when"));
+        n++;
+    }
+    json_free(root);
+    return n;
+}
+
+static void append_json_string(GString *out, const char *s) {
+    g_string_append_c(out, '"');
+    for (const char *p = s; *p; p++) {
+        if (*p == '"' || *p == '\\') g_string_append_printf(out, "\\%c", *p);
+        else if (*p == '\n') g_string_append(out, "\\n");
+        else g_string_append_c(out, *p);
+    }
+    g_string_append_c(out, '"');
+}
+
+/* The rules as keybindings.json text (plain JSON, one rule per line). Free with g_free. */
+char *keys_format_file(const KeyEntry *entries, int count) {
+    GString *out = g_string_new("[\n");
+    for (int i = 0; i < count; i++) {
+        g_string_append(out, "  { \"key\": ");
+        append_json_string(out, entries[i].key);
+        g_string_append(out, ", \"command\": ");
+        append_json_string(out, entries[i].command);
+        if (entries[i].when[0]) {
+            g_string_append(out, ", \"when\": ");
+            append_json_string(out, entries[i].when);
+        }
+        g_string_append(out, i + 1 < count ? " },\n" : " }\n");
+    }
+    g_string_append(out, "]\n");
+    return g_string_free(out, FALSE);
+}
+
+/* 1 when the key text is a key or chord that can be read, else 0. */
+int keys_check_key(const char *text) {
+    char key[96];
+    return canon_key(text, key, sizeof key);
+}
+
+/* 1 when a `when` clause reads (an empty one always does), else 0. */
+int keys_check_when(const char *text) {
+    KeyContext ctx = {0, NULL};
+    return keys_when(text, &ctx) != -1;
+}
+
+/* Every rule in force, defaults and the user's, in order: how many, and entry i (user set when it came from the file). */
+int keys_rule_count(void) { return g_rule_count; }
+
+int keys_rule_at(int index, char *command, size_t cc, char *key, size_t ck, char *when, size_t cw, int *user) {
+    if (index < 0 || index >= g_rule_count) return -1;
+    snprintf(command, cc, "%s", g_rules[index].command);
+    snprintf(key, ck, "%s", g_rules[index].key);
+    snprintf(when, cw, "%s", g_rules[index].when);
+    if (user) *user = g_rules[index].user;
+    return 0;
 }
