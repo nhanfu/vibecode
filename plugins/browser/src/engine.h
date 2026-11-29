@@ -159,6 +159,8 @@ void engine_view_eval(EngineView *v, const char *script,
 /* Downloads a web address into memory (a small file: an image, a JSON answer), by the browser's own network stack.
  * done gets the bytes, or NULL and 0 when it failed; it runs on the main thread. Call it from the main thread. */
 void engine_fetch(const char *url, void (*done)(void *user, const char *data, gsize len), void *user);
+/* Prints the page to a PDF file (the whole page, with its backgrounds); done runs on the main thread. */
+void engine_view_print_pdf(EngineView *v, const char *pdf_path, void (*done)(void *user, gboolean ok), void *user);
 /* Saves the visible part of the page as PNG. */
 void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(void *user, gboolean ok), void *user);
 void engine_view_focus(EngineView *v);

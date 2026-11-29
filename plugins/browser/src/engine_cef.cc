@@ -1895,6 +1895,31 @@ void engine_view_edit(EngineView *v, EngineEdit cmd) {
   }
 }
 
+namespace {
+class PdfDone : public CefPdfPrintCallback {
+ public:
+  PdfDone(void (*done)(void*, gboolean), void* user) : done_(done), user_(user) {}
+  void OnPdfPrintFinished(const CefString&, bool ok) override {
+    if (done_) done_(user_, ok);
+  }
+  IMPLEMENT_REFCOUNTING(PdfDone);
+
+ private:
+  void (*done_)(void*, gboolean);
+  void* user_;
+};
+}  // namespace
+
+void engine_view_print_pdf(EngineView *v, const char *pdf_path, void (*done)(void *user, gboolean ok), void *user) {
+  if (!v || !v->client || !v->client->browser || !pdf_path) {
+    if (done) done(user, FALSE);
+    return;
+  }
+  CefPdfPrintSettings settings;
+  settings.print_background = true;
+  v->client->browser->GetHost()->PrintToPDF(CefString(pdf_path), settings, new PdfDone(done, user));
+}
+
 void engine_view_devtools(EngineView *v, double x, double y) {
   if (!v || !v->client || !v->client->browser) return;
   CefWindowInfo info;

@@ -68,6 +68,10 @@ void engine_fetch(const char *url, void (*done)(void *user, const char *data, gs
   (void)url;
   if (done) done(user, NULL, 0);
 }
+void engine_view_print_pdf(EngineView *v, const char *pdf_path, void (*done)(void *user, gboolean ok), void *user) {
+  (void)v; (void)pdf_path;
+  if (done) done(user, FALSE);
+}
 void engine_view_focus(EngineView *v) { (void)v; }
 void engine_dialog_answer(guint64 request_id, gboolean ok, const char *text) { (void)request_id; (void)ok; (void)text; }
 void engine_file_answer(guint64 request_id, const char *const *paths) { (void)request_id; (void)paths; }

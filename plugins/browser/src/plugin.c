@@ -2670,6 +2670,44 @@ static gboolean on_tab_key(GtkEventControllerKey *c, guint keyval, guint code, G
   return TRUE;
 }
 
+/* Ctrl+P: the page is printed to a PDF in the download folder, and the downloads bubble offers to open it. */
+static char *downloads_dir(void);
+typedef struct { guint64 id; char *path; } PrintReq;
+static guint64 next_print_id = (guint64)1 << 62;
+
+static void print_done(void *user, gboolean ok) {
+  PrintReq *r = user;
+  on_download_done(NULL, r->id, ok, ok ? r->path : NULL);
+  g_free(r->path);
+  g_free(r);
+}
+
+static void print_page(void) {
+  if (!cur || uri_is_internal(view_uri(cur->view))) return;
+  char *dir = downloads_dir();
+  const char *title = view_title(cur->view);
+  char *base = g_strdup(title && *title ? title : "page");
+  for (char *c = base; *c; c++) if (*c == '/' || *c == '\\' || *c == ':') *c = '_';
+  char *path = NULL;
+  for (int n = 0; n < 1000; n++) {
+    char *name = n ? g_strdup_printf("%s (%d).pdf", base, n) : g_strdup_printf("%s.pdf", base);
+    path = g_build_filename(dir, name, NULL);
+    g_free(name);
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) break;
+    g_free(path);
+    path = NULL;
+  }
+  g_free(base); g_free(dir);
+  if (!path) return;
+  PrintReq *r = g_new0(PrintReq, 1);
+  r->id = next_print_id++;
+  r->path = path;
+  char *name = g_path_get_basename(path);
+  on_download_started(NULL, r->id, name);
+  g_free(name);
+  engine_view_print_pdf(cur->view, path, print_done, r);
+}
+
 static void select_tab_at(guint i) {
   if (!tabs || tabs->len == 0) return;
   if (i >= tabs->len) i = tabs->len - 1;
@@ -2806,6 +2844,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
     case 'h': open_internal("history"); return TRUE;
     case 'j': open_internal("downloads"); return TRUE;
     case 'r': on_reload(NULL, NULL); return TRUE;
+    case 'p': print_page(); return TRUE;
     case 'u': if (cur) open_view_source(view_uri(cur->view), cur->priv); return TRUE;
     case '=': case '+': case GDK_KEY_KP_Add: zoom(0.1); return TRUE;
     case '-': case GDK_KEY_KP_Subtract: zoom(-0.1); return TRUE;
@@ -2968,7 +3007,7 @@ static GtkWidget *icon_button(const char *icon, const char *tip, GCallback cb, g
 
 static void on_plus(GtkButton *b, gpointer d) { (void)b; (void)d; tab_new(NULL, FALSE, TRUE); }
 
-enum { ACT_NEWTAB = 1, ACT_PRIVATE, ACT_HISTORY, ACT_BOOKMARKS, ACT_SETTINGS, ACT_FIND, ACT_REOPEN, ACT_DOWNLOADS };
+enum { ACT_NEWTAB = 1, ACT_PRIVATE, ACT_HISTORY, ACT_BOOKMARKS, ACT_SETTINGS, ACT_FIND, ACT_REOPEN, ACT_DOWNLOADS, ACT_PRINT };
 
 static void menu_act(GtkButton *b, gpointer d) {
   (void)d;
@@ -2981,6 +3020,7 @@ static void menu_act(GtkButton *b, gpointer d) {
     case ACT_BOOKMARKS: open_internal("bookmarks"); break;
     case ACT_SETTINGS: open_internal("settings"); break;
     case ACT_FIND: find_show(TRUE); break;
+    case ACT_PRINT: print_page(); break;
     case ACT_REOPEN: reopen_closed(); break;
     default: break;
   }
@@ -3577,6 +3617,7 @@ static GtkWidget *build_ui(void) {
   gtk_box_append(GTK_BOX(menu_box), menu_item("Find in page", "Ctrl+F", "edit-find-symbolic", ACT_FIND));
   gtk_box_append(GTK_BOX(menu_box), menu_item("History", "Ctrl+H", "document-open-recent-symbolic", ACT_HISTORY));
   gtk_box_append(GTK_BOX(menu_box), menu_item("Downloads", "Ctrl+J", "folder-download-symbolic", ACT_DOWNLOADS));
+  gtk_box_append(GTK_BOX(menu_box), menu_item("Print\342\200\246 (save as PDF)", "Ctrl+P", "document-print-symbolic", ACT_PRINT));
   gtk_box_append(GTK_BOX(menu_box), menu_item("Bookmarks", "Ctrl+Shift+O", "user-bookmarks-symbolic", ACT_BOOKMARKS));
   gtk_box_append(GTK_BOX(menu_box), menu_sep());
   gtk_box_append(GTK_BOX(menu_box), zoom_row());
@@ -3776,6 +3817,9 @@ static void run_command(Client *c, const char *cmd, const char *arg) {
     reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "devtools") == 0) {
     engine_view_devtools(v, 0, 0);
+    reply(c, "ok", "");
+  } else if (g_strcmp0(cmd, "print") == 0) {
+    print_page();
     reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "viewsource") == 0) {
     open_view_source(view_uri(v), cur->priv);
