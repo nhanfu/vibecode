@@ -2954,6 +2954,7 @@ static const char *LOOK_RULES =
   ".vb-browser .vb-omnibox entry, .vb-browser .vb-omnibox entry:focus, .vb-browser .vb-omnibox entry:focus-within {\n"
   "  outline: none; box-shadow: none; border: none; background: transparent; }\n"
   ".vb-browser .vb-omnibox .vb-icon { min-width: 28px; min-height: 28px; }\n"
+  ".vb-browser .vb-omni-entry text, .vb-browser .vb-omni-entry placeholder { margin: 0; padding: 0; min-height: 0; }\n"
   ".vb-browser .vb-loadbar trough { min-height: 2px; background: transparent; border: none; border-radius: 0; }\n"
   ".vb-browser .vb-loadbar progress { min-height: 2px; background-color: @vb_accent; border-radius: 0; }\n"
   ".vb-browser .vb-find { background-color: @vb_toolbar; border-radius: 10px; padding: 6px 8px;\n"

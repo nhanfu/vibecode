@@ -471,3 +471,7 @@ that file (`input.files[0].name`). Without a window manager, or with the desktop
 Still open, and it can only be settled on the user's own screen: the report of the address bar placeholder clipped at the
 top. It does not show here at 100%, 140% text or 2x scale; if it persists, a screenshot of the whole window (with the
 tab strip) and the screen's scale are needed.
+
+Hardening for the placeholder report (not a confirmed fix, since it could not be reproduced): the address bar's inner text
+and placeholder nodes get no margin, padding or minimum height of their own, so a theme of the host shell cannot make
+them taller than the bar. The look here is unchanged. The report stays open until the user's screen confirms it.
