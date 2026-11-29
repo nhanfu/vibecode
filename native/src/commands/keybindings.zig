@@ -27,3 +27,15 @@ pub fn read(_: cmd.Invocation, output: []u8) ![]const u8 {
     defer cmd.gpa.free(text);
     return cmd.json(output, @as(?[]const u8, text));
 }
+
+/// `{ text }`: writes the whole keybindings.json (the editor saves the rules it changed).
+pub fn write(invocation: cmd.Invocation, output: []u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(cmd.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = try cmd.args(struct { text: []const u8 }, a, invocation);
+    var buffer: [4096]u8 = undefined;
+    const file = try filePath(&buffer);
+    std.Io.Dir.cwd().writeFile(cmd.io, .{ .sub_path = file, .data = args.text }) catch |err| return cmd.fail(output, @errorName(err));
+    return cmd.json(output, null);
+}

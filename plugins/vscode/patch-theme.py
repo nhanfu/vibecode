@@ -20,17 +20,24 @@ Idempotent. Usage: patch-theme.py <server/out/vs/code/browser/workbench/workbenc
 """
 import sys
 
-MARK = "VIBE CODE: theme and settings"
+MARK = "VIBE CODE: theme and settings"      # the first version: the query only
+MARK2 = "VIBE CODE (v2)"                  # the query, remembered in the page's storage
 ANCHOR = '<meta id="vscode-workbench-web-configuration" data-settings="{{WORKBENCH_WEB_CONFIGURATION}}">\n'
 PATCH = ANCHOR + """
 		<script>
-			// VIBE CODE: theme and settings from the address (see plugins/vscode/patch-theme.py)
+			// VIBE CODE (v2): theme and settings from the address, remembered (see plugins/vscode/patch-theme.py)
 			(function () {
 				try {
 					var q = new URLSearchParams(location.search);
 					var forced = q.get('vibeTheme');
-					var extra = {};
 					var raw = q.get('vibeSettings');
+					// VS Code drops the query when it opens a folder (File > Open Folder, a recent project): what the app
+					// sent last is kept in the page's storage, so the next page of this address still follows the app
+					try {
+						if (forced) localStorage.setItem('vibe.theme', forced); else forced = localStorage.getItem('vibe.theme');
+						if (raw) localStorage.setItem('vibe.settings', raw); else raw = localStorage.getItem('vibe.settings');
+					} catch (e) {}
+					var extra = {};
 					if (raw) {
 						try {
 							var b = atob(raw.replace(/-/g, '+').replace(/_/g, '/'));
@@ -98,7 +105,8 @@ LOAD_PATCHED = """<script>
 		});
 		(async () => {
 			try {
-				const forced = new URLSearchParams(location.search).get('vibeTheme');
+				let forced = new URLSearchParams(location.search).get('vibeTheme');
+				if (!forced) { try { forced = localStorage.getItem('vibe.theme'); } catch (e) {} }
 				if ((forced === 'light' || forced === 'dark') && indexedDB.databases) {
 					if ((await indexedDB.databases()).some((d) => d.name === 'vscode-web-db')) await dropThemeChoices();
 				}
@@ -112,7 +120,11 @@ LOAD_PATCHED = """<script>
 
 path = sys.argv[1]
 text = open(path, encoding="utf8").read()
-if MARK in text:
+if MARK in text and MARK2 not in text:  # the first version: take it out, then patch again
+    import re
+    text = re.sub(r"\n\t\t<script>\n\t\t\t// VIBE CODE: theme and settings from the address.*?</script>\n", "\n", text, count=1, flags=re.S)
+    text = re.sub(r"<script>\n\t\t// VIBE CODE: theme and settings \(see.*?\t</script>\n", LOAD, text, count=1, flags=re.S)
+if MARK2 in text:
     print("already patched")
 elif text.count(ANCHOR) != 1 or text.count(LOAD) != 1:
     sys.exit("workbench.html is not as expected; the theme patch needs a look")

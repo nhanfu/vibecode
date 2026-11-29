@@ -18,6 +18,8 @@ const Allocator = std.mem.Allocator;
 
 extern "c" fn fork() c_int;
 extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+extern "c" fn setsid() c_int;
+extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 extern "c" fn close(fd: c_int) c_int;
 
 /// The app's version, for `minAppVersion` checks (src-tauri/Cargo.toml).
@@ -51,13 +53,22 @@ const Sidecar = struct {
     autostart: bool = false,
 };
 
+/// A native library the app loads into its process (ABI in plugins/ghostty/src/vibe_plugin.h): `library` is a
+/// path inside the plugin folder; `command` is the program its panel runs (empty: the user's shell).
+const NativeSpec = struct {
+    library: []const u8,
+    command: []const []const u8 = &.{},
+    /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir). Older plugins keep working.
+    abi: u32 = 1,
+};
+
 const McpSpec = struct {
     name: []const u8,
     path: []const u8,
     bearer: bool = false,
 };
 
-const Manifest = struct {
+pub const Manifest = struct {
     id: []const u8,
     name: []const u8,
     version: []const u8 = "",
@@ -66,6 +77,7 @@ const Manifest = struct {
     homepage: []const u8 = "",
     panel: ?PanelSpec = null,
     sidecar: ?Sidecar = null,
+    native: ?NativeSpec = null,
     mcp: ?McpSpec = null,
     minAppVersion: []const u8 = "",
     platforms: []const []const u8 = &.{},
@@ -73,7 +85,7 @@ const Manifest = struct {
 
 const Source = enum { bundled, user, dev };
 
-const Plugin = struct {
+pub const Plugin = struct {
     manifest: Manifest,
     dir: []const u8,
     source: Source,
@@ -107,6 +119,79 @@ fn fileExists(path: []const u8) bool {
     return stat.kind == .file;
 }
 
+/// The absolute path of an enabled plugin's native library, for the app to load; null when there is none.
+/// The plugins a host shows as panels: enabled, with a panel declared, and available on this system.
+pub fn panelPlugins(a: Allocator) ![]const Plugin {
+    var out: std.ArrayList(Plugin) = .empty;
+    for (try discover(a)) |p| {
+        if (p.manifest.panel == null) continue;
+        if (!isEnabled(p.manifest.id)) continue;
+        if (problem(a, p) catch null) |_| continue;
+        try out.append(a, p);
+    }
+    return out.items;
+}
+
+pub const PageResult = struct { url: ?[]const u8, message: []const u8 };
+
+/// Starts the plugin's sidecar (if it is not up) for a host that shows the page itself, and returns the address
+/// the page takes: the same as the React pane builds it (`vibeTheme`, and `vibeSettings` when the plugin has a
+/// settings file). Blocks while the sidecar starts, so a host calls it off its UI thread.
+pub fn pageUrl(a: Allocator, id: []const u8, dark: bool) PageResult {
+    const p = (find(a, id) catch null) orelse return .{ .url = null, .message = "no such plugin" };
+    if (!isEnabled(id)) return .{ .url = null, .message = "the plugin is turned off" };
+    const side = p.manifest.sidecar orelse return .{ .url = null, .message = "this plugin has no page" };
+    if (side.theme) |t| applyTheme(a, id, t, !dark) catch {};
+
+    markStarting(id, true);
+    const ep = ensure(a, p) catch |err| {
+        markStarting(id, false);
+        const message = startMessage(err);
+        setError(id, message);
+        return .{ .url = null, .message = message };
+    };
+    markStarting(id, false);
+    clearError(id);
+
+    const theme = if (dark) "dark" else "light";
+    const settings = settingsForPage(a, p) catch null;
+    const sep: []const u8 = if (std.mem.indexOfScalar(u8, side.url, '?') != null) "&" else "?";
+    const url = if (settings) |text|
+        std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}{s}vibeTheme={s}&vibeSettings={s}", .{ ep.port, side.url, sep, theme, text })
+    else
+        std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}{s}vibeTheme={s}", .{ ep.port, side.url, sep, theme });
+    return .{ .url = url catch return .{ .url = null, .message = "out of memory" }, .message = "" };
+}
+
+/// The discovered plugins that bring a native library, in discovery order (a host lists and opens them).
+pub fn nativePlugins(a: Allocator) ![]const Plugin {
+    var out: std.ArrayList(Plugin) = .empty;
+    for (try discover(a)) |p| {
+        if (p.manifest.native != null) try out.append(a, p);
+    }
+    return out.items;
+}
+
+pub fn nativeLibrary(a: Allocator, id: []const u8) !?[]const u8 {
+    const p = (try find(a, id)) orelse return null;
+    const native = p.manifest.native orelse return null;
+    return try std.fs.path.join(a, &.{ p.dir, native.library });
+}
+
+/// The native ABI version the plugin declares in plugin.json (null when it is not native).
+pub fn nativeAbi(a: Allocator, id: []const u8) !?u32 {
+    const p = (try find(a, id)) orelse return null;
+    const native = p.manifest.native orelse return null;
+    return native.abi;
+}
+
+/// The plugin's private data folder (`<userData>/plugin-data/<id>`), created if it is missing.
+pub fn pluginDataDir(a: Allocator, id: []const u8) ![]const u8 {
+    const dir = try std.fmt.allocPrint(a, "{s}/plugin-data/{s}", .{ try userDataDir(a), id });
+    try std.Io.Dir.cwd().createDirPath(cmd.io, dir);
+    return dir;
+}
+
 fn dirExists(path: []const u8) bool {
     const stat = std.Io.Dir.cwd().statFile(cmd.io, path, .{}) catch return false;
     return stat.kind == .directory;
@@ -121,6 +206,11 @@ fn problem(a: Allocator, p: Plugin) !?[]const u8 {
     }
     if (m.sidecar) |side| {
         if (try programPath(a, p.dir, side.command) == null) return "its program is missing (not built or installed)";
+    }
+    if (m.native) |native| {
+        if (native.abi < 1 or native.abi > 2) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1 or 2)", .{native.abi});
+        if (native.library.len == 0) return "its native library is not named";
+        if (!fileExists(try std.fs.path.join(a, &.{ p.dir, native.library }))) return "its native library is missing (not built)";
     }
     return null;
 }
@@ -356,6 +446,18 @@ fn removeRunning(id: []const u8) ?Running {
         if (std.mem.eql(u8, r.id, id)) return running.swapRemove(i);
     }
     return null;
+}
+
+/// A running sidecar: the plugin's id and its process (the root of that plugin's processes).
+pub const SidecarPid = struct { id: []const u8, pid: c_int };
+
+/// The running sidecars, for the process view. Allocated from `a`.
+pub fn sidecarPids(a: Allocator) ![]SidecarPid {
+    state_mutex.lockUncancelable(cmd.io);
+    defer state_mutex.unlock(cmd.io);
+    const out = try a.alloc(SidecarPid, running.items.len);
+    for (running.items, 0..) |r, i| out[i] = .{ .id = r.id, .pid = r.pid };
+    return out;
 }
 
 fn killGroup(pid: c_int) void {
@@ -685,6 +787,8 @@ const PluginInfo = struct {
     overrides: bool,
     enabled: bool,
     hasSidecar: bool,
+    /// the native library and the panel's command (null when the plugin is not native)
+    native: ?NativeSpec,
     hasSettings: bool,
     autostart: bool,
     status: []const u8,
@@ -746,6 +850,7 @@ fn info(a: Allocator, p: Plugin) !PluginInfo {
         .overrides = p.overrides,
         .enabled = is_enabled,
         .hasSidecar = p.manifest.sidecar != null,
+        .native = p.manifest.native,
         .hasSettings = settingsPath(a, p) != null,
         .autostart = autostarts(p),
         .status = status,

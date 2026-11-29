@@ -53,8 +53,7 @@ The sidecar `command` must stay inside the plugin's folder.
 - **`sidecar.theme`** — `{ file, key, dark, light }`: before the sidecar starts, and when the app's theme
   changes, the setting `key` in `file` (relative to the plugin's data folder) is set to the `dark` or `light`
   value, keeping the rest of the file. The file must be plain JSON (no comments).
-- **`mcp`** — an MCP server (a path on the sidecar) added to every chat's `--mcp-config`, next to the
-  app's own `vibe-browser`.
+- **`mcp`** — an MCP server (a path on the sidecar) added to every chat's `--mcp-config`.
 
 A plugin whose sidecar program is missing is listed as not available and ignored.
 
@@ -114,6 +113,10 @@ the manager only offers an entry that fits this system.
 - `src/renderer/src/components/PluginManager.tsx`: the Plugins panel.
 - `src/renderer/src/components/PluginPane.tsx`: the frame, shown in the plugin's own panel (`Stack.tsx`).
 
+## Keys in a plugin's page
+
+A plugin's page is a frame on its own address, so the app's keys (F11, Ctrl+Shift+←/→, Ctrl+Shift+R) do not reach the app while the page has the focus. A page passes them up with the script in `docs/plugin-keys-forward.js` (a `<script>` in the page's HTML). The app accepts these messages only from `http://127.0.0.1:<port>`, the address of a plugin's sidecar. Pages that do not include the script keep those keys to themselves; "Exit full screen" in the app's full-screen mode works without a key.
+
 ## Not yet
 
 A title-bar button of its own for a plugin that replaces nothing (it opens inside the manager for now),
@@ -123,13 +126,7 @@ the renderer. The manifest is the contract those will extend; nothing in it need
 ## Renderer modules (experimental)
 
 A plugin can bring a renderer module: `"renderer": "ui.js"` in its `plugin.json`, with the file at
-`plugins/<id>/ui.js`. The file is an ES module exporting `activate(api)`, which the app calls at startup:
-
-```js
-export function activate(api) {
-  api.addCommand({ id: 'hello-ui.hello', label: 'Hello from a renderer plugin', run: () => api.notify('Hi') })
-}
-```
+`plugins/<id>/ui.js`. The file is an ES module exporting `activate(api)`, which the app calls at startup.
 
 - `api.addCommand({ id, label, run })` adds a command to the palette (Ctrl+Shift+P). Ids must be unique.
 - `api.notify(text)` shows a message (for now an alert).
@@ -137,3 +134,21 @@ export function activate(api) {
 Only modules in the checkout's `plugins/` folder are loaded, and they are bundled into the app at build
 time (`src/renderer/src/rendererPlugins.ts`). A change to `ui.js` reloads the window in dev; the app does
 not restart. Installed (user) plugins and a permission prompt for modules are not done yet.
+
+## `native`: a library the app loads
+
+A plugin can ship a native library. The app loads it into its own process and shows a panel the library
+draws (no sidecar, no web page). The Ghostty terminal (`plugins/ghostty/`) is the first one.
+
+```json
+{
+  "id": "ghostty",
+  "panel":  { "title": "Terminal", "icon": "terminal" },
+  "native": { "library": "bin/libvibe-terminal.so", "command": [] }
+}
+```
+
+`library` is a path inside the plugin folder. `command` is what the panel runs; empty means the user's shell.
+The functions the library exports, and the host table it receives, are in `plugins/ghostty/src/vibe_plugin.h`
+(ABI version 1). The library runs inside the app, so it is built for the same GTK and must be trusted as code.
+Build it with `plugins/ghostty/build.sh`, which needs the libghostty-vt submodule.
