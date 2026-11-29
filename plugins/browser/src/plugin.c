@@ -1096,21 +1096,79 @@ static void on_download_done(void *user, guint64 id, gboolean ok, const char *pa
 
 /* ---- permissions ---- */
 
-static void on_permission_answer(GObject *src, GAsyncResult *res, gpointer data) {
-  GtkAlertDialog *dlg = GTK_ALERT_DIALOG(src);
-  guint64 *id = data;
-  GError *err = NULL;
-  int choice = gtk_alert_dialog_choose_finish(dlg, res, &err);
-  g_clear_error(&err);
-  engine_permission_answer(*id, choice == 1);
-  g_free(id);
-  g_object_unref(dlg);
-}
-
 /* An origin is a URL ("https://host") or a bare host. */
 static char *origin_host(const char *origin) {
   if (!origin || !*origin) return NULL;
   return strstr(origin, "://") ? host_of(origin) : g_strdup(origin);
+}
+
+/* A permission prompt is a bubble under the padlock, one at a time; "Remember" keeps the choice for the site. */
+typedef struct { guint64 id; EnginePermission kind; char *host; char *what; } PermReq;
+static GQueue perm_queue = G_QUEUE_INIT;
+static PermReq *perm_cur = NULL;
+static GtkWidget *perm_pop = NULL, *perm_label = NULL, *perm_remember = NULL;
+
+static void perm_free(PermReq *r) { g_free(r->host); g_free(r->what); g_free(r); }
+
+static char *perm_list(const char *verb, EnginePermission kind) {
+  return g_strdup_printf("perm-%s-%d", verb, (int)kind);
+}
+
+static void perm_show_next(void) {
+  if (perm_cur || g_queue_is_empty(&perm_queue) || !perm_pop) return;
+  perm_cur = g_queue_pop_head(&perm_queue);
+  char *msg = g_strdup_printf("%s wants to %s", perm_cur->host ? perm_cur->host : "This site", perm_cur->what);
+  gtk_label_set_text(GTK_LABEL(perm_label), msg);
+  g_free(msg);
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(perm_remember), FALSE);
+  gtk_popover_popup(GTK_POPOVER(perm_pop));
+}
+
+static void perm_answer(gboolean allow) {
+  PermReq *r = perm_cur;
+  if (!r) return;
+  perm_cur = NULL;
+  if (r->host && gtk_check_button_get_active(GTK_CHECK_BUTTON(perm_remember))) {
+    char *l = perm_list(allow ? "allow" : "deny", r->kind);
+    host_list_set(l, r->host, TRUE);
+    g_free(l);
+  }
+  engine_permission_answer(r->id, allow);
+  perm_free(r);
+  gtk_popover_popdown(GTK_POPOVER(perm_pop));
+  perm_show_next();
+}
+static void on_perm_allow(GtkButton *b, gpointer d) { (void)b; (void)d; perm_answer(TRUE); }
+static void on_perm_block(GtkButton *b, gpointer d) { (void)b; (void)d; perm_answer(FALSE); }
+
+static void perm_build(void) {
+  perm_pop = gtk_popover_new();
+  gtk_widget_add_css_class(perm_pop, "vb-popover");
+  gtk_popover_set_autohide(GTK_POPOVER(perm_pop), FALSE); /* it stays until it is answered */
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_start(box, 8);
+  gtk_widget_set_margin_end(box, 8);
+  gtk_widget_set_margin_top(box, 6);
+  gtk_widget_set_margin_bottom(box, 6);
+  perm_label = gtk_label_new("");
+  gtk_label_set_wrap(GTK_LABEL(perm_label), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(perm_label), 0);
+  gtk_label_set_max_width_chars(GTK_LABEL(perm_label), 40);
+  perm_remember = gtk_check_button_new_with_label("Remember for this site");
+  GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(btns, GTK_ALIGN_END);
+  GtkWidget *block = gtk_button_new_with_label("Block");
+  GtkWidget *allow = gtk_button_new_with_label("Allow");
+  gtk_widget_add_css_class(allow, "suggested-action");
+  g_signal_connect(block, "clicked", G_CALLBACK(on_perm_block), NULL);
+  g_signal_connect(allow, "clicked", G_CALLBACK(on_perm_allow), NULL);
+  gtk_box_append(GTK_BOX(btns), block);
+  gtk_box_append(GTK_BOX(btns), allow);
+  gtk_box_append(GTK_BOX(box), perm_label);
+  gtk_box_append(GTK_BOX(box), perm_remember);
+  gtk_box_append(GTK_BOX(box), btns);
+  gtk_popover_set_child(GTK_POPOVER(perm_pop), box);
+  gtk_widget_set_parent(perm_pop, lock_btn);
 }
 
 static void on_permission(void *user, EngineView *v, EnginePermission kind, const char *origin, guint64 request_id) {
@@ -1125,17 +1183,32 @@ static void on_permission(void *user, EngineView *v, EnginePermission kind, cons
     default: break;
   }
   char *h = origin_host(origin);
-  char *msg = g_strdup_printf("%s wants to %s.", h ? h : "This site", what);
-  g_free(h);
-  GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", msg);
-  g_free(msg);
-  const char *buttons[] = {"Deny", "Allow", NULL};
-  gtk_alert_dialog_set_buttons(dlg, buttons);
-  gtk_alert_dialog_set_cancel_button(dlg, 0);
-  gtk_alert_dialog_set_default_button(dlg, 0);
-  guint64 *id = g_new(guint64, 1);
-  *id = request_id;
-  gtk_alert_dialog_choose(dlg, GTK_WINDOW(gtk_widget_get_root(panel)), NULL, on_permission_answer, id);
+  if (h) { /* a choice remembered for the site answers at once */
+    char *la = perm_list("allow", kind), *ld = perm_list("deny", kind);
+    gboolean yes = host_list_has(la, h), no = host_list_has(ld, h);
+    g_free(la); g_free(ld);
+    if (yes || no) { engine_permission_answer(request_id, yes); g_free(h); return; }
+  }
+  PermReq *r = g_new0(PermReq, 1);
+  r->id = request_id; r->kind = kind; r->host = h; r->what = g_strdup(what);
+  g_queue_push_tail(&perm_queue, r);
+  perm_show_next();
+}
+
+/* The page withdrew its question (it navigated away, or the tab closed). */
+static void on_permission_cancelled(void *user, EngineView *v, guint64 request_id) {
+  (void)user; (void)v;
+  if (perm_cur && perm_cur->id == request_id) {
+    perm_free(perm_cur);
+    perm_cur = NULL;
+    if (perm_pop) gtk_popover_popdown(GTK_POPOVER(perm_pop));
+    perm_show_next();
+    return;
+  }
+  for (GList *l = perm_queue.head; l; l = l->next) {
+    PermReq *r = l->data;
+    if (r->id == request_id) { g_queue_delete_link(&perm_queue, l); perm_free(r); return; }
+  }
 }
 
 /* ---- JavaScript dialogs ---- */
@@ -2038,6 +2111,7 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
       .new_view_request = on_new_view,
       .find_result = on_find_result,
       .permission_request = on_permission,
+      .permission_cancelled = on_permission_cancelled,
       .tls_error = on_tls_error,
       .download_started = on_download_started,
       .download_progress = on_download_progress,
@@ -3190,6 +3264,7 @@ static GtkWidget *build_ui(void) {
   gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(lock_btn), "channel-insecure-symbolic");
   gtk_widget_add_css_class(lock_btn, "vb-icon");
   gtk_widget_set_tooltip_text(lock_btn, "Site settings");
+  perm_build();
   entry = gtk_entry_new();
   gtk_widget_add_css_class(entry, "vb-omni-entry");
   gtk_widget_set_valign(entry, GTK_ALIGN_CENTER);
