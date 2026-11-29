@@ -6,6 +6,7 @@
  */
 #include <gtk/gtk.h>
 #include <cairo.h>
+#include <signal.h>
 #include <strings.h>
 
 #include <atomic>
@@ -1575,6 +1576,21 @@ int engine_subprocess_run(int argc, char **argv) {
   return CefExecuteProcess(args, app, nullptr);
 }
 
+// The profile folder of this process. CEF keeps one profile per folder: a second app that opens "cef-cache" while
+// another running app holds it (its SingletonLock symlink names that app's pid) gets "cef-cache-<pid>" instead,
+// so it runs the browser with a profile of its own.
+static std::string cef_cache_name(const std::string &data_dir) {
+  char target[512];
+  ssize_t n = readlink(join_path(data_dir, "cef-cache/SingletonLock").c_str(), target, sizeof target - 1);
+  if (n > 0) {
+    target[n] = 0;  // "host-pid"
+    const char *dash = strrchr(target, '-');
+    pid_t owner = dash ? (pid_t)atoi(dash + 1) : 0;
+    if (owner > 0 && owner != getpid() && kill(owner, 0) == 0) return "cef-cache-" + std::to_string(getpid());
+  }
+  return "cef-cache";
+}
+
 int engine_init(const char *runtime_dir, const char *data_dir) {
   if (g_initialized) return 0;
   if (!runtime_dir || !data_dir) return 1;
@@ -1592,7 +1608,7 @@ int engine_init(const char *runtime_dir, const char *data_dir) {
   CefString(&settings.browser_subprocess_path) = join_path(rt, "vibe-browser-helper");
   CefString(&settings.resources_dir_path) = rt;
   CefString(&settings.locales_dir_path) = join_path(rt, "locales");
-  CefString(&settings.root_cache_path) = join_path(g_data_dir, "cef-cache");
+  CefString(&settings.root_cache_path) = join_path(g_data_dir, cef_cache_name(g_data_dir));
 
   static char arg0[] = "vibe-browser";
   static char *argv[] = {arg0, nullptr};
