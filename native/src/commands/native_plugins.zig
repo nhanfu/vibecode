@@ -8,9 +8,6 @@ const std = @import("std");
 const cmd = @import("root.zig");
 const plugins = @import("plugins.zig");
 
-extern fn zero_native_gtk_app_overlay() ?*anyopaque;
-extern fn zero_native_gtk_app_eval(script: [*c]const u8) void;
-
 const Host = extern struct {
     abi: c_int,
     app_overlay: *const fn () callconv(.c) ?*anyopaque,
@@ -23,21 +20,20 @@ const InitFn = *const fn (*const Host) callconv(.c) c_int;
 const OpenFn = *const fn ([*c][*c]u8) callconv(.c) c_int;
 const FrameFn = *const fn (f64, f64, f64, f64, c_int) callconv(.c) void;
 
-/// The host functions a native shell provides (native/ui). The page-based app leaves them null and uses the
-/// zero-native window's overlay and page instead.
+/// The host functions the native shell provides (native/ui): the window's overlay, and script calls (dropped:
+/// the shell has no page).
 pub const OverlayFn = *const fn () callconv(.c) ?*anyopaque;
 pub const EvalFn = *const fn ([*c]const u8) callconv(.c) void;
 pub var shell_overlay: ?OverlayFn = null;
 pub var shell_eval: ?EvalFn = null;
 
 fn overlayForPlugin() callconv(.c) ?*anyopaque {
-    if (shell_overlay) |f| return f();
-    return zero_native_gtk_app_overlay();
+    const f = shell_overlay orelse return null;
+    return f();
 }
 
 fn evalForPlugin(script: [*c]const u8) callconv(.c) void {
-    if (shell_eval) |f| return f(script);
-    zero_native_gtk_app_eval(script);
+    if (shell_eval) |f| f(script);
 }
 
 const Loaded = struct {
@@ -75,32 +71,6 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
     const key = try cmd.gpa.dupe(u8, id);
     try loaded.put(cmd.gpa, key, .{ .lib = lib, .open = open_fn, .frame = frame_fn });
     return loaded.getPtr(key).?;
-}
-
-/// `{ id, command }`: creates the plugin's panel and starts `command` in it (empty: the user's shell).
-pub fn open(invocation: cmd.Invocation, output: []u8) ![]const u8 {
-    var arena = std.heap.ArenaAllocator.init(cmd.gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const args = try cmd.args(struct { id: []const u8, command: []const []const u8 }, a, invocation);
-    const lib = load(a, args.id) catch |err| return cmd.fail(output, @errorName(err));
-
-    const argv = try a.alloc([*c]u8, args.command.len + 1);
-    for (args.command, 0..) |part, i| argv[i] = (try a.dupeZ(u8, part)).ptr;
-    argv[args.command.len] = null;
-    if (lib.open(argv.ptr) != 0) return cmd.fail(output, "the panel could not be created");
-    return cmd.json(output, true);
-}
-
-/// `{ id, x, y, width, height, visible }`: where the plugin's panel sits in the window (CSS pixels).
-pub fn frame(invocation: cmd.Invocation, output: []u8) ![]const u8 {
-    var arena = std.heap.ArenaAllocator.init(cmd.gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const args = try cmd.args(struct { id: []const u8, x: f64, y: f64, width: f64, height: f64, visible: bool }, a, invocation);
-    const lib = loaded.getPtr(args.id) orelse return cmd.fail(output, "the panel is not open");
-    lib.frame(args.x, args.y, args.width, args.height, @intFromBool(args.visible));
-    return cmd.json(output, null);
 }
 
 /// Opens a plugin's panel from a host that is not the page: the library is loaded on first use, and the panel is

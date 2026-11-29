@@ -1,36 +1,17 @@
 const std = @import("std");
-const zero_native = @import("zero-native");
 
-pub const Invocation = zero_native.bridge.Invocation;
-pub const Handler = zero_native.BridgeHandler;
-pub const Policy = zero_native.BridgeCommandPolicy;
+/// A command's request: the JSON payload the caller passes (`null` when there is none).
+pub const Request = struct { payload: []const u8 = "null" };
+pub const Invocation = struct { request: Request };
+
+/// A command the shell may run by name: `run` writes its JSON result into the output buffer.
+pub const Command = struct {
+    name: []const u8,
+    run: *const fn (Invocation, []u8) anyerror![]const u8,
+};
 
 pub var io: std.Io = undefined;
 pub var gpa: std.mem.Allocator = undefined;
-
-pub const origins = [_][]const u8{ "zero://app", "zero://inline", "http://127.0.0.1:5173" };
-
-var context_marker: u8 = 0;
-
-pub fn handler(comptime name: []const u8, comptime func: fn (Invocation, []u8) anyerror![]const u8) Handler {
-    return .{
-        .name = name,
-        .context = &context_marker,
-        .invoke_fn = struct {
-            fn call(context: *anyopaque, invocation: Invocation, output: []u8) anyerror![]const u8 {
-                _ = context;
-                return func(invocation, output);
-            }
-        }.call,
-    };
-}
-
-pub fn policy(comptime names: []const []const u8) []const Policy {
-    comptime var list: [names.len]Policy = undefined;
-    inline for (names, 0..) |name, i| list[i] = .{ .name = name, .origins = &origins };
-    const frozen = list;
-    return &frozen;
-}
 
 /// Decodes the request payload into `T`, with strings allocated in `a` (the handler's arena).
 pub fn args(comptime T: type, a: std.mem.Allocator, invocation: Invocation) !T {
@@ -95,12 +76,3 @@ pub fn tempDir() []const u8 {
 
 /// Bounds a helper program (clipboard tools, a browser launcher) so a stuck one cannot freeze the UI.
 pub const helper_timeout: std.Io.Timeout = .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(2000), .clock = .awake } };
-
-/// The runtime, captured when the app starts, so commands can send events to the page.
-pub var runtime: ?*zero_native.Runtime = null;
-
-/// Sends a named event to the page: its listeners receive `args_json`, a JSON array of the arguments.
-pub fn emit(name: []const u8, args_json: []const u8) void {
-    const rt = runtime orelse return;
-    rt.emitWindowEvent(1, name, args_json) catch {};
-}

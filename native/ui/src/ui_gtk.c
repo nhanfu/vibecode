@@ -6,6 +6,10 @@
 #include <gtk/gtk.h>
 #include <graphene.h>
 #include <webkit/webkit.h>
+#include <string.h>
+
+#include "json.h"
+#include "manager.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,6 +32,7 @@ typedef struct {
 void vibe_ui_init(void);
 int vibe_app_snapshot(CProc *procs, size_t cap, CTotals *totals);
 void vibe_ui_set_host(void *(*overlay)(void), void (*eval)(const char *script));
+long vibe_cmd(const char *name, const char *payload, char *out, size_t cap);
 int vibe_plugin_panel_count(void);
 int vibe_plugin_panel_info(size_t index, char *id, size_t id_cap, char *title, size_t title_cap, char *icon, size_t icon_cap, int *kind);
 int vibe_plugin_page_url(const char *id, int dark, char *out, size_t cap);
@@ -405,11 +410,17 @@ static gboolean on_tick(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
+static void open_plugins(void);
+
 static gboolean on_main_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType st, gpointer d) {
     (void)c; (void)code; (void)d;
     const GdkModifierType want = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
     if (key == GDK_KEY_Escape && (st & want) == want) {
         open_tree();
+        return TRUE;
+    }
+    if ((key == GDK_KEY_X || key == GDK_KEY_x) && (st & want) == want) {
+        open_plugins();
         return TRUE;
     }
     return FALSE;
@@ -497,33 +508,83 @@ static void refresh_status(int index) {
     }
 }
 
-typedef struct {
+/* Work for the worker thread: a page's sidecar to start, or a command to run. The answer comes back to the UI thread. */
+#define CMD_OUT (1024 * 1024)
+
+typedef struct Job {
+    int kind;      /* JOB_PAGE or JOB_CMD */
+    /* JOB_PAGE: the plugin, its index in the panel list, the app's theme; the answer is text */
     char id[64];
     int index;
     int dark;
-    int ok;
     char text[1024];
-} PageJob;
+    /* JOB_CMD: the command and its payload; the answer is out[0..n) (NUL-terminated at n) */
+    char *name;
+    char *payload;
+    char *out;
+    size_t n;
+    ManagerDone done;
+    void *user;
+    int ok;
+} Job;
 
-static gboolean page_ready(gpointer data);
+enum { JOB_PAGE, JOB_CMD };
 
-// One long-lived worker runs every page start. A sidecar is spawned from this thread and dies when it exits (its
+static gboolean page_ready(Job *job);
+
+// One long-lived worker runs every job. A sidecar is spawned from this thread and dies when it exits (its
 // parent-death signal), so the thread must outlive the sidecars: it stops only at shutdown (a NULL job).
 static GAsyncQueue *g_page_queue;
 
-static gpointer page_worker(gpointer data) {
+static gboolean job_ready(gpointer data) {
+    Job *job = data;
+    if (job->kind == JOB_PAGE) {
+        page_ready(job); /* frees the job */
+        return G_SOURCE_REMOVE;
+    }
+    job->done(job->ok, job->out, job->n, job->user);
+    g_free(job->name);
+    g_free(job->payload);
+    g_free(job->out);
+    g_free(job);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer worker(gpointer data) {
     (void)data;
     for (;;) {
-        PageJob *job = g_async_queue_pop(g_page_queue);
+        Job *job = g_async_queue_pop(g_page_queue);
         if (!job) break;
-        job->ok = vibe_plugin_page_url(job->id, job->dark, job->text, sizeof job->text) == 0;
-        g_idle_add(page_ready, job);
+        if (job->kind == JOB_PAGE) {
+            job->ok = vibe_plugin_page_url(job->id, job->dark, job->text, sizeof job->text) == 0;
+        } else {
+            long rc = vibe_cmd(job->name, job->payload, job->out, CMD_OUT);
+            job->ok = rc >= 0;
+            job->n = rc >= 0 ? (size_t)rc : strlen(job->out);
+            job->out[job->n] = 0;
+        }
+        g_idle_add(job_ready, job);
     }
     return NULL;
 }
 
-static gboolean page_ready(gpointer data) {
-    PageJob *job = data;
+// Runs a command on the worker thread; `done` is called on the UI thread with its JSON answer.
+static void shell_run(const char *name, const char *payload, ManagerDone done, void *user) {
+    Job *job = g_new0(Job, 1);
+    job->kind = JOB_CMD;
+    job->name = g_strdup(name);
+    job->payload = g_strdup(payload);
+    job->out = g_malloc(CMD_OUT + 1);
+    job->done = done;
+    job->user = user;
+    g_async_queue_push(g_page_queue, job);
+}
+
+static gboolean page_ready(Job *job) {
+    if (job->index < 0 || job->index >= g_panel_count || strcmp(g_panels[job->index].id, job->id) != 0) {
+        g_free(job); /* the panels were reloaded meanwhile */
+        return G_SOURCE_REMOVE;
+    }
     Panel *p = &g_panels[job->index];
     p->starting = 0;
     if (job->ok) {
@@ -548,7 +609,8 @@ static void start_page(int index) {
     Panel *p = &g_panels[index];
     p->starting = 1;
     p->error[0] = 0;
-    PageJob *job = g_new0(PageJob, 1);
+    Job *job = g_new0(Job, 1);
+    job->kind = JOB_PAGE;
     snprintf(job->id, sizeof job->id, "%s", p->id);
     job->index = index;
     job->dark = vibe_app_prefers_dark();
@@ -643,16 +705,48 @@ static void load_panels(void) {
     g_panel_count = shown;
 }
 
+// Rebuilds the panel list after a plugin was turned on or off, installed or removed.
+static void reload_panels(void) {
+    if (g_active >= 0 && g_panels[g_active].kind == PANEL_KIND_NATIVE) hide_native_frame(&g_panels[g_active]);
+    GtkWidget *child;
+    while ((child = gtk_widget_get_first_child(g_tabs))) gtk_box_remove(GTK_BOX(g_tabs), child);
+    for (int i = 0; i < g_panel_count; i++) {
+        if (g_panels[i].web) gtk_overlay_remove_overlay(GTK_OVERLAY(g_slot), g_panels[i].web);
+    }
+    memset(g_panels, 0, sizeof g_panels);
+    memset(g_tab_buttons, 0, sizeof g_tab_buttons);
+    g_panel_count = 0;
+    g_active = -1;
+    g_frame_known = 0;
+    load_panels();
+    show_panel(g_panel_count > 0 ? 0 : -1);
+}
+
+static void on_plugins_changed(void *user) {
+    (void)user;
+    reload_panels();
+}
+
+static void open_plugins(void) {
+    manager_open(GTK_WINDOW(g_window), shell_run, on_plugins_changed, NULL);
+}
+
+static void on_plugins_button(GtkButton *b, gpointer data) {
+    (void)b; (void)data;
+    open_plugins();
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     vibe_plugin_warm_up();
     vibe_ui_set_host(shell_overlay, shell_eval);
     g_page_queue = g_async_queue_new();
-    g_thread_unref(g_thread_new("vibe-page", page_worker, NULL));
+    g_thread_unref(g_thread_new("vibe-worker", worker, NULL));
     install_css();
 
     g_window = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(g_window), "VIBE CODE");
+    gtk_window_set_icon_name(GTK_WINDOW(g_window), "vibe-code");
     gtk_window_set_default_size(GTK_WINDOW(g_window), 1100, 700);
 
     GtkWidget *bar = gtk_header_bar_new();
@@ -660,6 +754,17 @@ static void on_activate(GtkApplication *app, gpointer data) {
     g_tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(bar), g_tabs);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(bar), build_meter());
+    GtkWidget *plugins_btn = gtk_button_new();
+    GIcon *plugin_icon = panel_icon("puzzle");
+    GtkWidget *plugin_img = gtk_image_new_from_gicon(plugin_icon);
+    g_object_unref(plugin_icon);
+    gtk_image_set_pixel_size(GTK_IMAGE(plugin_img), 13);
+    gtk_button_set_child(GTK_BUTTON(plugins_btn), plugin_img);
+    gtk_widget_add_css_class(plugins_btn, "stack-btn");
+    gtk_widget_add_css_class(plugins_btn, "flat");
+    gtk_widget_set_tooltip_text(plugins_btn, "Plugins (Ctrl+Shift+X)");
+    g_signal_connect(plugins_btn, "clicked", G_CALLBACK(on_plugins_button), NULL);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(bar), plugins_btn);
     gtk_window_set_titlebar(GTK_WINDOW(g_window), bar);
 
     g_overlay = gtk_overlay_new();

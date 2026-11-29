@@ -7,6 +7,7 @@ const cmd = @import("commands/root.zig");
 const appcmds = @import("commands/appcmds.zig");
 const plugins = @import("commands/plugins.zig");
 const settings = @import("commands/settings.zig");
+const registry = @import("commands/registry.zig");
 const native_plugins = @import("commands/native_plugins.zig");
 
 /// One process as C sees it. Strings are copied into fixed buffers, NUL-terminated and cut to fit.
@@ -163,4 +164,24 @@ export fn vibe_plugin_native_frame(id: [*:0]const u8, x: f64, y: f64, width: f64
 export fn vibe_app_prefers_dark() c_int {
     vibe_ui_init();
     return if (std.mem.eql(u8, settings.get().theme, "light")) 0 else 1;
+}
+
+/// Runs the command `name` (commands/registry.zig) with the JSON `payload` and writes its JSON answer to `out`.
+/// Returns the answer's length, or -1 when there is no such command or it failed (the reason is written to `out`).
+/// Commands that wait on a network or a sidecar block: the shell runs them on its worker thread.
+export fn vibe_cmd(name: [*:0]const u8, payload: [*:0]const u8, out: [*]u8, cap: usize) c_long {
+    vibe_ui_init();
+    const command = registry.find(std.mem.span(name)) orelse {
+        copyTo(out[0..cap], "{\"__error\":\"no such command\"}");
+        return -1;
+    };
+    const invocation = cmd.Invocation{ .request = .{ .payload = std.mem.span(payload) } };
+    const answer = command.run(invocation, out[0..cap]) catch |err| {
+        var buf: [96]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{{\"__error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
+        copyTo(out[0..cap], text);
+        return -1;
+    };
+    if (answer.ptr != out) std.mem.copyForwards(u8, out[0..answer.len], answer);
+    return @intCast(answer.len);
 }

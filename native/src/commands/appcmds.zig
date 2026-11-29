@@ -46,7 +46,6 @@ pub fn appOpenExternal(invocation: cmd.Invocation, output: []u8) ![]const u8 {
 }
 
 pub fn appRelaunch(_: cmd.Invocation, output: []u8) ![]const u8 {
-    if (std.c.getenv("ZERO_NATIVE_FRONTEND_URL") != null) return cmd.json(output, false);
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
