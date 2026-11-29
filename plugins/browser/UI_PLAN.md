@@ -409,3 +409,12 @@ bookmark opens a menu (new tab, private tab, remove). Bar shows and hides as boo
 Not checked: the right-click menu itself (no pointer device under Xvfb).
 Left: B5 dropdown (width, first row, inline completion), C1 ">>" overflow menu and drag to reorder, C3 downloads
 bubble, C4 permission bubble, C5 tab drop marker.
+
+### 10.11 Status of B5 (address bar dropdown)
+Done, checked with screenshots (typing is simulated with the new control command `type TEXT`, which has no
+browser-ctl subcommand yet): the dropdown is as wide as the address bar and sits under it; the first row is what
+was typed ("Google search", or the address to open); a page is listed once (bookmark before history, compared
+without scheme, "www." and closing slash); inline completion adds the rest of the best address, selected, and only
+while the text grows (Backspace removes it); suggestions start from the first character.
+Not checked with a real keyboard: Backspace over the selection, and Enter taking the completed address.
+Left: C1 ">>" menu and reorder, C3, C4, C5.

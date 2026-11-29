@@ -1960,25 +1960,25 @@ static void markup_match(GString *out, const char *text, const char *needle) {
   }
 }
 
-static GtkWidget *suggest_row(Item *it, gboolean bookmark, const char *typed) {
+static GtkWidget *suggest_row_ex(const char *icon, const char *title_text, const char *sub, const char *target, const char *typed) {
   GtkWidget *b = gtk_button_new();
   gtk_widget_add_css_class(b, "vb-suggest");
   gtk_widget_set_focusable(b, FALSE); /* the arrow keys move through the rows, not the focus */
   GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  GtkWidget *ic = gtk_image_new_from_icon_name(bookmark ? "vb-star-symbolic" : "document-open-recent-symbolic");
+  GtkWidget *ic = gtk_image_new_from_icon_name(icon);
   gtk_image_set_pixel_size(GTK_IMAGE(ic), 16);
   gtk_widget_add_css_class(ic, "vb-muted");
   GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_hexpand(col, TRUE);
   GString *m = g_string_new(NULL);
-  markup_match(m, it->title[0] ? it->title : it->url, typed);
+  markup_match(m, title_text, typed);
   GtkWidget *title = gtk_label_new(NULL);
   gtk_label_set_markup(GTK_LABEL(title), m->str);
   g_string_free(m, TRUE);
   gtk_label_set_xalign(GTK_LABEL(title), 0);
   gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
   gtk_label_set_max_width_chars(GTK_LABEL(title), 60);
-  GtkWidget *url = gtk_label_new(it->url);
+  GtkWidget *url = gtk_label_new(sub);
   gtk_widget_add_css_class(url, "vb-suggest-url");
   gtk_label_set_xalign(GTK_LABEL(url), 0);
   gtk_label_set_ellipsize(GTK_LABEL(url), PANGO_ELLIPSIZE_END);
@@ -1988,44 +1988,124 @@ static GtkWidget *suggest_row(Item *it, gboolean bookmark, const char *typed) {
   gtk_box_append(GTK_BOX(row), ic);
   gtk_box_append(GTK_BOX(row), col);
   gtk_button_set_child(GTK_BUTTON(b), row);
-  g_object_set_data_full(G_OBJECT(b), "url", g_strdup(it->url), g_free);
+  g_object_set_data_full(G_OBJECT(b), "url", g_strdup(target), g_free);
   g_signal_connect(b, "clicked", G_CALLBACK(suggest_pick), NULL);
   return b;
 }
 
+static GtkWidget *suggest_row(Item *it, gboolean bookmark, const char *typed) {
+  return suggest_row_ex(bookmark ? "vb-star-symbolic" : "document-open-recent-symbolic",
+                        it->title[0] ? it->title : it->url, it->url, it->url, typed);
+}
+
+/* An address without its scheme, "www." and closing slash: what two entries are compared by, and what is completed. */
+static char *plain_address(const char *u) {
+  const char *p = strstr(u, "://");
+  p = p ? p + 3 : u;
+  if (g_str_has_prefix(p, "www.")) p += 4;
+  char *r = g_strdup(p);
+  size_t n = strlen(r);
+  if (n > 0 && r[n - 1] == '/') r[n - 1] = 0;
+  return r;
+}
+
+static GtkWidget *omni_widget = NULL; /* the rounded address bar: the dropdown is as wide as it is */
+static gboolean completing = FALSE;   /* the bar's text is being set by the inline completion */
+static int typed_len = 0;             /* the length of the text at the last change: completion only when it grows */
+
+static void suggest_place(void) {
+  if (!omni_widget || !entry) return;
+  graphene_point_t in = GRAPHENE_POINT_INIT(0, 0), out;
+  int ow = gtk_widget_get_width(omni_widget), ew = gtk_widget_get_width(entry);
+  if (!gtk_widget_compute_point(omni_widget, entry, &in, &out)) return;
+  gtk_widget_set_size_request(suggest_box, ow > 200 ? ow - 16 : 560, -1);
+  gtk_popover_set_offset(GTK_POPOVER(suggest_pop), (int)(out.x + ow / 2.0 - ew / 2.0), 6);
+}
+
 /* Suggestions: the newest bookmark and history matches for the text being typed (at most six). */
+typedef struct { char *typed, *full; } CompleteReq;
+
+/* After the edit has finished (inside it the toolkit would drop the selection again). Only if nothing was typed since. */
+static gboolean complete_idle(gpointer data) {
+  CompleteReq *r = data;
+  if (entry && bar_typing && g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(entry)), r->typed) == 0) {
+    int len = (int)g_utf8_strlen(r->typed, -1);
+    completing = TRUE;
+    gtk_editable_set_text(GTK_EDITABLE(entry), r->full);
+    gtk_editable_select_region(GTK_EDITABLE(entry), len, -1);
+    completing = FALSE;
+    typed_len = (int)strlen(r->typed);
+  }
+  g_free(r->typed);
+  g_free(r->full);
+  g_free(r);
+  return G_SOURCE_REMOVE;
+}
+
 static void on_entry_changed(GtkEditable *e, gpointer d) {
   (void)d;
+  if (completing) return;
   const char *text = gtk_editable_get_text(e);
+  int len = text ? (int)strlen(text) : 0;
+  gboolean grew = len > typed_len;
+  typed_len = len;
   if (!suggest_rows) suggest_rows = g_ptr_array_new();
   while (gtk_widget_get_first_child(suggest_box)) gtk_box_remove(GTK_BOX(suggest_box), gtk_widget_get_first_child(suggest_box));
   g_ptr_array_set_size(suggest_rows, 0);
   suggest_sel = -1;
   /* Only what the user types: the address bar is also set by the page it shows. */
-  if (!bar_typing || !text || strlen(text) < 2) {
+  if (!bar_typing || !text || strlen(text) < 1) {
     gtk_popover_popdown(GTK_POPOVER(suggest_pop));
     return;
   }
+  /* First row: what was typed, to search for or to open. */
+  {
+    char *target = to_url(text);
+    if (target) {
+      gboolean local, addr = strstr(text, "://") || looks_like_address(text, &local);
+      char *eng = setting_string("search-engine", "google");
+      char *sub = addr ? g_strdup(target) : g_strdup_printf("%s search", g_strcmp0(eng, "duckduckgo") == 0 ? "DuckDuckGo" : g_strcmp0(eng, "bing") == 0 ? "Bing" : "Google");
+      GtkWidget *row = suggest_row_ex(addr ? "vb-reload-symbolic" : "system-search-symbolic", text, sub, target, NULL);
+      gtk_box_append(GTK_BOX(suggest_box), row);
+      g_ptr_array_add(suggest_rows, row);
+      g_free(sub); g_free(eng); g_free(target);
+    }
+  }
+  guint fixed = suggest_rows->len;
+  GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   char *needle = g_utf8_casefold(text, -1);
+  char *complete = NULL;
   GPtrArray *sources[2] = {bookmark_items(), history_items()};
-  for (int s = 0; s < 2 && suggest_rows->len < 6; s++) {
+  for (int s = 0; s < 2 && suggest_rows->len < fixed + 6; s++) {
     GPtrArray *a = sources[s];
-    for (guint i = a->len; i-- > 0 && suggest_rows->len < 6;) {
+    for (guint i = a->len; i-- > 0 && suggest_rows->len < fixed + 6;) {
       Item *it = g_ptr_array_index(a, i);
       if (!strstr(it->key, needle)) continue; /* the key is casefolded once, when the item is stored */
+      char *plain = plain_address(it->url);
+      if (g_hash_table_contains(seen, plain)) { g_free(plain); continue; } /* a bookmark hides the same page in the history */
+      if (!complete && !strchr(text, ' ') && g_ascii_strncasecmp(plain, text, strlen(text)) == 0 && strlen(plain) > strlen(text))
+        complete = g_strdup(plain);
+      g_hash_table_add(seen, plain);
       GtkWidget *row = suggest_row(it, s == 0, text);
       gtk_box_append(GTK_BOX(suggest_box), row);
       g_ptr_array_add(suggest_rows, row);
     }
   }
+  g_hash_table_destroy(seen);
   g_free(needle);
+  suggest_place();
   if (suggest_rows->len) gtk_popover_popup(GTK_POPOVER(suggest_pop));
   else gtk_popover_popdown(GTK_POPOVER(suggest_pop));
+  /* Inline completion: the rest of the best address is added, selected, so that Enter takes it and Backspace removes it. */
+  if (complete && grew) {
+    CompleteReq *r = g_new0(CompleteReq, 1);
+    r->typed = g_strdup(text);
+    r->full = complete; /* owned by the request */
+    g_idle_add(complete_idle, r);
+  } else {
+    g_free(complete);
+  }
 }
-
-
-
-
 
 static void on_star(GtkButton *b, gpointer d) {
   (void)b; (void)d;
@@ -2764,6 +2844,7 @@ static GtkWidget *build_ui(void) {
   reload_btn = icon_button("vb-reload-symbolic", "Reload (Ctrl+R)", G_CALLBACK(on_reload), NULL);
 
   GtkWidget *omni = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+  omni_widget = omni;
   gtk_widget_add_css_class(omni, "vb-omnibox");
   gtk_widget_set_hexpand(omni, TRUE);
   lock_btn = gtk_menu_button_new();
@@ -3098,6 +3179,18 @@ static void run_command(Client *c, const char *cmd, const char *arg) {
   } else if (g_strcmp0(cmd, "theme") == 0) { /* theme light|dark: as the app's theme setting would say */
     if (g_strcmp0(arg, "dark") != 0 && g_strcmp0(arg, "light") != 0) return reply_err(c, "usage: theme light|dark");
     vibe_plugin_set_theme(g_strcmp0(arg, "dark") == 0);
+    reply(c, "ok", "");
+  } else if (g_strcmp0(cmd, "type") == 0) { /* type TEXT: as typed in the address bar, one character at a time */
+    gtk_widget_grab_focus(entry);
+    gtk_editable_delete_text(GTK_EDITABLE(entry), 0, -1);
+    bar_typing = TRUE;
+    for (const char *p = arg ? arg : ""; *p; p = g_utf8_next_char(p)) {
+      int pos = -1;
+      gtk_editable_delete_selection(GTK_EDITABLE(entry));
+      pos = gtk_editable_get_position(GTK_EDITABLE(entry));
+      gtk_editable_insert_text(GTK_EDITABLE(entry), p, (int)(g_utf8_next_char(p) - p), &pos);
+      gtk_editable_set_position(GTK_EDITABLE(entry), pos);
+    }
     reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "devtools") == 0) {
     engine_view_devtools(v, 0, 0);
