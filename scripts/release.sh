@@ -4,8 +4,11 @@
 #
 #   scripts/release.sh
 #
+# DBX is not built here: its published archive (release dbx-v<version>) is downloaded, the same file the
+# registry lists. Pass --build to build it from source instead.
+#
 # Flags:
-#   --build       run each plugin's build.sh first (dbx and browser take long; browser downloads CEF)
+#   --build       run each plugin's build.sh first, DBX included (long; browser downloads CEF)
 #   --no-publish  build and package only: no GitHub release, no plugins/index.json change
 #   --replace     upload over the asset of a release that already exists (same tag and version).
 #                 Without it, a version whose release tag is taken is bumped (patch) in plugin.json first.
@@ -78,6 +81,26 @@ pack_args() {
       ARGS=(-C "$PLUGINS/browser" plugin.json bin) ;;
     *) die "no plugin named '$1' (dbx, vscode, ghostty, browser)" ;;
   esac
+}
+
+# A plugin's archive from its published release (<id>-v<version>), with no build: the file is downloaded into
+# dist/plugins and its digest checked against plugins/index.json. Nothing is published or changed.
+fetch_prebuilt() {
+  local id="$1" version tag asset archive sha expected
+  version="$(manifest "$id" version)"
+  tag="$id-v$version"
+  asset="$id-$version-linux-x64.tar.gz"
+  archive="$DIST/plugins/$asset"
+  mkdir -p "$DIST/plugins"
+  log "$id $version: prebuilt archive from release $tag"
+  gh release download "$tag" -R "$REPO" --pattern "$asset" --dir "$DIST/plugins" --clobber \
+    || die "release $tag has no $asset: publish it first, or build the plugin with --build"
+  sha="$(sha256sum "$archive" | cut -d' ' -f1)"
+  expected="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(next(p["sha256"] for p in m["plugins"] if p["id"]==sys.argv[2]))' "$PLUGINS/index.json" "$id" 2>/dev/null || true)"
+  echo "    sha256 $sha"
+  if [ -n "$expected" ] && [ "$expected" != "$sha" ]; then
+    die "$asset differs from plugins/index.json (index $expected)"
+  fi
 }
 
 build_plugin() {
@@ -223,6 +246,10 @@ PY
 # ---------------------------------------------------------------- run
 build_app
 for id in "${PLUGIN_IDS[@]}"; do
+  if [ "$id" = dbx ] && [ "$BUILD" -eq 0 ]; then
+    fetch_prebuilt "$id"   # DBX is upstream's code: its published archive is used; --build builds it from source
+    continue
+  fi
   [ "$BUILD" -eq 1 ] && build_plugin "$id"
   publish_plugin "$id"
 done
