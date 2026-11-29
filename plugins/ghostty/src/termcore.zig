@@ -75,8 +75,11 @@ fn decodePng(_: ?*anyopaque, alloc_ref: [*c]const c.GhosttyAllocator, data: [*c]
     return true;
 }
 
-/// Answers from the terminal (cursor reports, kitty graphics replies) go back to the program.
+/// Answers from the terminal go back to the program: cursor reports and kitty graphics replies. Colour replies
+/// (OSC 10/11/4 queries, ESC ]) are dropped: programs such as Claude Code and herdr read them to pick a theme, and
+/// the theme they then pick colours the text differently from what this panel showed before.
 fn writePty(_: c.GhosttyTerminal, _: ?*anyopaque, data: [*c]const u8, len: usize) callconv(.c) void {
+    if (len >= 2 and data[0] == 0x1b and data[1] == ']') return;
     tc_write(data, len);
 }
 
