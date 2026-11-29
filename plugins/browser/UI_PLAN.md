@@ -400,3 +400,12 @@ Done, checked in the standalone (dark) with screenshots:
 - B2 The first click in the address bar selects the whole address. B4 The placeholder names the search engine in use.
 Left for wave 4: B3 (domain in bold), B5 dropdown, B6 done in wave 3, B7 zoom indicator, C1 (overflow menu, right-click,
 reorder), C2–C5.
+
+### 10.10 Status of wave 4 (second part)
+Done, checked with screenshots in the standalone (dark): B3 host in bold and the rest dimmed while the bar is not being
+edited; C2 find shows "1/2" and Shift+Enter goes to the previous match; B7 a zoom indicator ("120%") in the address bar,
+click resets; C1 the bookmarks bar clips what does not fit instead of stretching the panel, and a right click on a
+bookmark opens a menu (new tab, private tab, remove). Bar shows and hides as bookmarks are added and removed.
+Not checked: the right-click menu itself (no pointer device under Xvfb).
+Left: B5 dropdown (width, first row, inline completion), C1 ">>" overflow menu and drag to reorder, C3 downloads
+bubble, C4 permission bubble, C5 tab drop marker.

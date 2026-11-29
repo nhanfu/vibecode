@@ -2593,6 +2593,57 @@ static void bm_apply(void) {
   gtk_widget_set_visible(bm_bar, any && !fullscreen_tab && setting_bool("bookmarks-bar", TRUE));
 }
 
+/* Right click on a bookmark: open in a new tab, open in a private tab, or remove it. */
+static gboolean bm_remove_idle(gpointer data) { /* after the menu is unparented from the button that is about to go */
+  bookmark_remove(data);
+  g_free(data);
+  refresh_bookmarks_bar();
+  sync_toolbar();
+  return G_SOURCE_REMOVE;
+}
+
+static void bm_menu_act(GtkButton *b, gpointer d) {
+  GtkWidget *pop = d;
+  const char *url = g_object_get_data(G_OBJECT(pop), "url");
+  int act = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "act"));
+  char *u = g_strdup(url);
+  gtk_popover_popdown(GTK_POPOVER(pop));
+  if (act == 0) tab_new(u, FALSE, TRUE);
+  else if (act == 1) tab_new(u, TRUE, TRUE);
+  else g_idle_add_full(G_PRIORITY_LOW, bm_remove_idle, g_strdup(u), NULL);
+  g_free(u);
+}
+
+static void on_bm_popover_closed(GtkPopover *p, gpointer d) {
+  (void)d;
+  g_idle_add(ctx_unparent_idle, g_object_ref(p));
+}
+
+static void on_bm_right(GtkGestureClick *g, int n, double x, double y, gpointer url) {
+  (void)n;
+  GtkWidget *btn = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+  GtkWidget *pop = gtk_popover_new();
+  gtk_widget_add_css_class(pop, "vb-ctx");
+  g_object_set_data_full(G_OBJECT(pop), "url", g_strdup(url), g_free);
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  const char *names[3] = {"Open in new tab", "Open in private tab", "Remove"};
+  for (int i = 0; i < 3; i++) {
+    GtkWidget *it = gtk_button_new_with_label(names[i]);
+    gtk_button_set_has_frame(GTK_BUTTON(it), FALSE);
+    gtk_widget_set_halign(gtk_button_get_child(GTK_BUTTON(it)), GTK_ALIGN_START);
+    g_object_set_data(G_OBJECT(it), "act", GINT_TO_POINTER(i));
+    g_signal_connect(it, "clicked", G_CALLBACK(bm_menu_act), pop);
+    gtk_box_append(GTK_BOX(box), it);
+  }
+  gtk_popover_set_child(GTK_POPOVER(pop), box);
+  gtk_widget_set_parent(pop, btn);
+  g_signal_connect(pop, "closed", G_CALLBACK(on_bm_popover_closed), NULL);
+  GdkRectangle r = {(int)x, (int)y, 1, 1};
+  gtk_popover_set_pointing_to(GTK_POPOVER(pop), &r);
+  gtk_popover_popup(GTK_POPOVER(pop));
+  gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+}
+
 /* One button per bookmark, in the order they were saved. Called after each change to the bookmarks. */
 static void refresh_bookmarks_bar(void) {
   if (!bm_bar) return;
@@ -2609,6 +2660,10 @@ static void refresh_bookmarks_bar(void) {
     gtk_widget_add_css_class(btn, "vb-bm");
     gtk_widget_set_tooltip_text(btn, it->url);
     g_signal_connect(btn, "clicked", G_CALLBACK(on_bm_open), it->url);
+    GtkGesture *rc = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(rc), GDK_BUTTON_SECONDARY);
+    g_signal_connect(rc, "pressed", G_CALLBACK(on_bm_right), it->url);
+    gtk_widget_add_controller(btn, GTK_EVENT_CONTROLLER(rc));
     gtk_box_append(GTK_BOX(bm_bar), btn);
   }
   bm_apply();
@@ -2756,6 +2811,7 @@ static GtkWidget *build_ui(void) {
   gtk_box_append(GTK_BOX(bar), menu_btn);
   gtk_box_append(GTK_BOX(root), bar);
   bm_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+  gtk_widget_set_overflow(bm_bar, GTK_OVERFLOW_HIDDEN); /* what does not fit is clipped, not stretched */
   gtk_widget_add_css_class(bm_bar, "vb-bookmarks");
   gtk_box_append(GTK_BOX(root), bm_bar);
   refresh_bookmarks_bar();
