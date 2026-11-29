@@ -48,7 +48,7 @@ typedef struct Tab {
   GtkWidget *shape;                 /* drawing area: the tab shape */
   GtkWidget *close_btn;
   GtkWidget *spinner;
-  gboolean active, hovered, sep_right;
+  gboolean active, hovered, sep_right, pinned;
   char *tls_uri;                    /* the page that failed TLS, for "Continue anyway" */
   char *tls_host;
 } Tab;
@@ -89,6 +89,10 @@ static void relayout_tabs(void);
 static void tab_redraw_all(void);
 static void tab_update_loading(Tab *t);
 static GtkWidget *status = NULL;
+static GtkWidget *bm_bar = NULL;             /* the bookmarks bar under the toolbar */
+static void refresh_bookmarks_bar(void);
+static void on_tab_context(GtkGestureClick *g, int n, double x, double y, gpointer data);
+static const int pin_width = 36;             /* a pinned tab: its icon only */
 
 /* ---- helpers ---- */
 
@@ -770,6 +774,7 @@ static gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user
       apply_site_all();
     } else if (g_strcmp0(act, "unbookmark") == 0 && url) {
       bookmark_remove(url);
+      refresh_bookmarks_bar();
     } else if (g_strcmp0(act, "tls-allow") == 0 && t && t->tls_uri && t->tls_host) {
       engine_allow_certificate(t->tls_host);
       tab_load(t, t->tls_uri);
@@ -858,7 +863,7 @@ static void refresh_tab_flags(void) {
   for (guint i = 0; tabs && i < tabs->len; i++) {
     Tab *t = tab_at(i);
     t->active = (t == cur);
-    gtk_widget_set_opacity(t->close_btn, (t->active || t->hovered) ? 1.0 : 0.0);
+    gtk_widget_set_opacity(t->close_btn, !t->pinned && (t->active || t->hovered) ? 1.0 : 0.0);
     if (t->active) gtk_widget_add_css_class(t->tabw, "vb-tab-active");
     else gtk_widget_remove_css_class(t->tabw, "vb-tab-active");
   }
@@ -879,10 +884,16 @@ static void relayout_tabs(void) {
   if (!tabrow_widget || !tabs || tabs->len == 0) return;
   int avail = gtk_widget_get_width(tabrow_widget) - tab_space;
   if (avail <= 0) return;
-  int w = avail / (int)tabs->len;
+  int pinned = 0;
+  for (guint i = 0; i < tabs->len; i++) if (tab_at(i)->pinned) pinned++;
+  int rest = (int)tabs->len - pinned;
+  int w = rest > 0 ? (avail - pinned * pin_width) / rest : 0;
   if (w > 240) w = 240;
   if (w < 80) w = 80;
-  for (guint i = 0; i < tabs->len; i++) gtk_widget_set_size_request(tab_at(i)->shape, w, 32);
+  for (guint i = 0; i < tabs->len; i++) {
+    Tab *t = tab_at(i);
+    gtk_widget_set_size_request(t->shape, t->pinned ? pin_width : w, 32);
+  }
 }
 
 static void on_tab_enter(GtkEventControllerMotion *m, double x, double y, gpointer data) {
@@ -997,6 +1008,10 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
   GtkGesture *click = gtk_gesture_click_new();
   g_signal_connect(click, "pressed", G_CALLBACK(on_tab_pressed), t);
   gtk_widget_add_controller(t->tabw, GTK_EVENT_CONTROLLER(click));
+  GtkGesture *context = gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(context), GDK_BUTTON_SECONDARY);
+  g_signal_connect(context, "pressed", G_CALLBACK(on_tab_context), t);
+  gtk_widget_add_controller(t->tabw, GTK_EVENT_CONTROLLER(context));
   GtkDragSource *drag = gtk_drag_source_new();
   gtk_drag_source_set_actions(drag, GDK_ACTION_MOVE);
   g_signal_connect(drag, "prepare", G_CALLBACK(tab_drag_prepare), t);
@@ -1260,6 +1275,7 @@ static void on_star(GtkButton *b, gpointer d) {
   const char *uri = view_uri(cur->view);
   if (!*uri || uri_is_internal(uri) || strcmp(uri, "about:blank") == 0) return;
   bookmark_toggle(uri, view_title(cur->view));
+  refresh_bookmarks_bar();
   sync_toolbar();
 }
 
@@ -1374,6 +1390,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
   if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) { next_tab(shift || keyval == GDK_KEY_ISO_Left_Tab ? -1 : 1); return TRUE; }
   if (shift && k == 'n') { tab_new(NULL, TRUE, TRUE); return TRUE; }
   if (shift && k == 't') { reopen_closed(); return TRUE; }
+  if (shift && k == 'b' && bm_bar) { gtk_widget_set_visible(bm_bar, !gtk_widget_get_visible(bm_bar)); return TRUE; }
   if (shift) return FALSE;
   switch (k) {
     case 't': tab_new(NULL, FALSE, TRUE); return TRUE;
@@ -1436,6 +1453,9 @@ static const char *LOOK_RULES =
   ".vb-browser .vb-omnibox menubutton.vb-icon > button { min-width: 28px; min-height: 28px; }\n"
   ".vb-browser .vb-newtab { min-width: 28px; min-height: 28px; margin: 2px 4px; }\n"
   ".vb-browser .vb-toolbar { background-color: @vb_toolbar; padding: 6px 8px; min-height: 46px; }\n"
+  ".vb-browser .vb-bookmarks { background-color: @vb_toolbar; padding: 0 8px 4px 8px; min-height: 28px; }\n"
+  ".vb-browser .vb-bm { min-height: 24px; padding: 2px 8px; border-radius: 12px; background: none; border: none; box-shadow: none; color: @vb_fg; font-size: 12.5px; }\n"
+  ".vb-browser .vb-bm:hover { background-color: alpha(@vb_fg, 0.08); }\n"
   ".vb-browser .vb-omnibox { background-color: @vb_omni; border-radius: 17px; min-height: 34px;\n"
   "  margin: 0 8px; padding: 0 6px 0 4px; }\n"
   ".vb-browser .vb-omnibox:focus-within { background-color: @vb_toolbar; box-shadow: 0 1px 6px alpha(#000, 0.22); }\n"
@@ -1649,6 +1669,98 @@ static GtkWidget *dots_icon(void) {
   return box;
 }
 
+/* A pinned tab moves to the front of the strip, after the other pinned tabs; unpinned, it stays
+   right after them. Only the order and the flag change: the page is not reloaded. */
+static void tab_place(Tab *t, guint at) {
+  g_ptr_array_remove(tabs, t);
+  g_ptr_array_insert(tabs, (gint)at, t);
+  GtkWidget *before = at == 0 ? NULL : tab_at(at - 1)->tabw;
+  gtk_box_reorder_child_after(GTK_BOX(strip), t->tabw, before);
+}
+
+static void tab_set_pinned(Tab *t, gboolean on) {
+  if (t->pinned == on) return;
+  guint others = 0;
+  for (guint i = 0; i < tabs->len; i++) if (tab_at(i) != t && tab_at(i)->pinned) others++;
+  t->pinned = on;
+  gtk_widget_set_visible(t->toggle_label, !on);
+  gtk_widget_set_visible(t->close_btn, !on);
+  gtk_widget_set_halign(t->strip_box, on ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
+  gtk_widget_set_margin_start(t->strip_box, on ? 0 : 12);
+  gtk_widget_set_margin_end(t->strip_box, on ? 0 : 4);
+  tab_place(t, others);
+  relayout_tabs();
+  refresh_tab_flags();
+}
+
+static void on_tab_menu_pin(GtkButton *b, gpointer data) {
+  Tab *t = data;
+  GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
+  if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+  tab_set_pinned(t, !t->pinned);
+}
+
+static void on_tab_menu_close(GtkButton *b, gpointer data) {
+  GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
+  if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+  on_tab_close(b, data);
+}
+
+static void on_tab_menu_closed(GtkPopover *p, gpointer data) {
+  (void)data;
+  gtk_widget_unparent(GTK_WIDGET(p));
+}
+
+/* Right-click on a tab: Chrome's tab menu (pin or unpin, close). */
+static void on_tab_context(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+  (void)g; (void)n; (void)x; (void)y;
+  Tab *t = data;
+  GtkWidget *pop = gtk_popover_new();
+  gtk_widget_set_parent(pop, t->tabw);
+  gtk_widget_add_css_class(pop, "vb-popover");
+  gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
+  g_signal_connect(pop, "closed", G_CALLBACK(on_tab_menu_closed), NULL);
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_popover_set_child(GTK_POPOVER(pop), box);
+  GtkWidget *pin = gtk_button_new_with_label(t->pinned ? "Unpin tab" : "Pin tab");
+  gtk_widget_add_css_class(pin, "flat");
+  g_signal_connect(pin, "clicked", G_CALLBACK(on_tab_menu_pin), t);
+  GtkWidget *close = gtk_button_new_with_label("Close tab");
+  gtk_widget_add_css_class(close, "flat");
+  g_signal_connect(close, "clicked", G_CALLBACK(on_tab_menu_close), t);
+  gtk_box_append(GTK_BOX(box), pin);
+  gtk_box_append(GTK_BOX(box), close);
+  gtk_popover_popup(GTK_POPOVER(pop));
+}
+
+/* A bookmark on the bar: opened in the current tab. */
+static void on_bm_open(GtkButton *b, gpointer data) {
+  (void)b;
+  const char *url = data;
+  if (cur) engine_view_load(cur->view, url);
+  else tab_new(url, FALSE, TRUE);
+}
+
+/* One button per bookmark, in the order they were saved. Called after each change to the bookmarks. */
+static void refresh_bookmarks_bar(void) {
+  if (!bm_bar) return;
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(bm_bar))) gtk_box_remove(GTK_BOX(bm_bar), child);
+  GPtrArray *items = bookmark_items();
+  for (guint i = 0; items && i < items->len; i++) {
+    Item *it = g_ptr_array_index(items, i);
+    GtkWidget *label = gtk_label_new(it->title && *it->title ? it->title : it->url);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 22);
+    GtkWidget *btn = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(btn), label);
+    gtk_widget_add_css_class(btn, "vb-bm");
+    gtk_widget_set_tooltip_text(btn, it->url);
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_bm_open), it->url);
+    gtk_box_append(GTK_BOX(bm_bar), btn);
+  }
+}
+
 static GtkWidget *build_ui(void) {
   GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(root, "vb-browser");
@@ -1725,6 +1837,10 @@ static GtkWidget *build_ui(void) {
   gtk_box_append(GTK_BOX(bar), omni);
   gtk_box_append(GTK_BOX(bar), menu_btn);
   gtk_box_append(GTK_BOX(root), bar);
+  bm_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+  gtk_widget_add_css_class(bm_bar, "vb-bookmarks");
+  gtk_box_append(GTK_BOX(root), bm_bar);
+  refresh_bookmarks_bar();
 
   progress = gtk_progress_bar_new();
   gtk_widget_add_css_class(progress, "vb-loadbar");
