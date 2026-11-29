@@ -1238,6 +1238,8 @@ static void tab_select(Tab *t) {
 }
 
 static void sync_toolbar(void);
+static void decorate_entry(void);
+static void zoom_indicator(void);
 
 static void on_tab_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
   (void)g; (void)n; (void)x; (void)y;
@@ -1313,10 +1315,10 @@ static void on_favicon(void *user, EngineView *v, GdkTexture *tex) {
 }
 
 static void on_find_result(void *user, EngineView *v, int matches, int active) {
-  (void)user; (void)active;
+  (void)user;
   if (!cur || v != cur->view) return;
   const char *text = gtk_editable_get_text(GTK_EDITABLE(find_entry));
-  char *s = !text || !*text ? g_strdup("") : matches < 0 ? g_strdup("No matches") : g_strdup_printf("%d matches", matches);
+  char *s = !text || !*text ? g_strdup("") : matches <= 0 ? g_strdup("0/0") : g_strdup_printf("%d/%d", active > 0 ? active : 1, matches);
   gtk_label_set_text(GTK_LABEL(find_status), s);
   g_free(s);
 }
@@ -1782,6 +1784,7 @@ static void sync_toolbar(void) {
     char *vs = t->source_uri && g_strcmp0(uri, t->source_uri) == 0 ? g_strconcat("view-source:", uri, NULL) : NULL;
     const char *shown = vs ? vs : failed ? failed : *uri && strcmp(uri, "about:blank") != 0 && !uri_is_internal(uri) ? uri : "";
     gtk_editable_set_text(GTK_EDITABLE(entry), shown);
+    decorate_entry();
     g_free(vs);
     g_free(failed);
   }
@@ -1819,6 +1822,7 @@ static void sync_toolbar(void) {
   gtk_label_set_text(GTK_LABEL(shield_ignore), h ? h : "Open a site to set its options");
   g_free(h);
   if (progress) gtk_widget_set_visible(progress, engine_view_loading(t->view));
+  zoom_indicator();
 }
 
 static void on_back(GtkButton *b, gpointer d) { (void)b; (void)d; if (cur) engine_view_back(cur->view); }
@@ -1863,8 +1867,41 @@ static void open_from_bar(const char *url) {
   if (cur) engine_view_focus(cur->view);
 }
 
+/* Not editing: the host in the normal colour and bold, the rest of the address dimmed, as in Chrome. */
+static gboolean entry_focused = FALSE;
+static void decorate_entry(void) {
+  if (!entry) return;
+  const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
+  PangoAttrList *al = NULL;
+  if (!entry_focused && text && (g_str_has_prefix(text, "https://") || g_str_has_prefix(text, "http://"))) {
+    const char *h = strstr(text, "://") + 3;
+    const char *e = h + strcspn(h, "/?#");
+    guint hs = (guint)(h - text), he = (guint)(e - text);
+    al = pango_attr_list_new();
+    PangoAttribute *dim = pango_attr_foreground_alpha_new(0x9000);
+    dim->start_index = 0; dim->end_index = hs;
+    pango_attr_list_insert(al, dim);
+    PangoAttribute *dim2 = pango_attr_foreground_alpha_new(0x9000);
+    dim2->start_index = he; dim2->end_index = G_MAXUINT;
+    pango_attr_list_insert(al, dim2);
+    PangoAttribute *b = pango_attr_weight_new(PANGO_WEIGHT_SEMIBOLD);
+    b->start_index = hs; b->end_index = he;
+    pango_attr_list_insert(al, b);
+  }
+  gtk_entry_set_attributes(GTK_ENTRY(entry), al);
+  if (al) pango_attr_list_unref(al);
+}
+
+static void on_entry_bar_entered(GtkEventControllerFocus *f, gpointer d) {
+  (void)f; (void)d;
+  entry_focused = TRUE;
+  decorate_entry();
+}
+
 static void on_entry_bar_left(GtkEventControllerFocus *f, gpointer d) {
   (void)f; (void)d;
+  entry_focused = FALSE;
+  decorate_entry();
   bar_typing = FALSE;
   gtk_popover_popdown(GTK_POPOVER(suggest_pop));
 }
@@ -2045,12 +2082,31 @@ static void find_step(gboolean forward) {
   if (text && *text) engine_view_find(cur->view, text, forward);
 }
 
+static gboolean on_find_key(GtkEventControllerKey *c, guint keyval, guint code, GdkModifierType st, gpointer d) {
+  (void)c; (void)code; (void)d;
+  if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) && (st & GDK_SHIFT_MASK)) { find_step(FALSE); return TRUE; }
+  return FALSE;
+}
+
 static void on_find_next(GtkButton *b, gpointer d) { (void)b; (void)d; find_step(TRUE); }
 static void on_find_prev(GtkButton *b, gpointer d) { (void)b; (void)d; find_step(FALSE); }
 
 static void on_find_close(GtkButton *b, gpointer d) {
   (void)b; (void)d;
   find_show(FALSE);
+}
+
+static GtkWidget *zoom_ind = NULL; /* in the address bar: shown while the page is not at 100% */
+static void zoom_indicator(void) {
+  if (!zoom_ind) return;
+  double z = cur ? engine_view_zoom(cur->view) : 1.0;
+  gboolean off = z > 0.995 && z < 1.005;
+  gtk_widget_set_visible(zoom_ind, !off);
+  if (!off) {
+    char *s = g_strdup_printf("%.0f%%", z * 100.0);
+    gtk_button_set_label(GTK_BUTTON(zoom_ind), s);
+    g_free(s);
+  }
 }
 
 static void zoom(double delta) {
@@ -2061,6 +2117,7 @@ static void zoom(double delta) {
   if (z < 0.3) z = 0.3;
   if (z > 3.0) z = 3.0;
   engine_view_set_zoom(cur->view, z);
+  zoom_indicator();
   if (zoom_label) {
     char *s = g_strdup_printf("%.0f%%", z * 100.0);
     gtk_button_set_label(GTK_BUTTON(zoom_label), s);
@@ -2673,11 +2730,18 @@ static GtkWidget *build_ui(void) {
   g_signal_connect(entry_click, "pressed", G_CALLBACK(on_entry_pressed), NULL);
   gtk_widget_add_controller(entry, GTK_EVENT_CONTROLLER(entry_click));
   GtkEventController *entry_focus = gtk_event_controller_focus_new();
+  g_signal_connect(entry_focus, "enter", G_CALLBACK(on_entry_bar_entered), NULL);
   g_signal_connect(entry_focus, "leave", G_CALLBACK(on_entry_bar_left), NULL);
   gtk_widget_add_controller(entry, entry_focus);
   star_btn = icon_button("vb-star-border-symbolic", "Bookmark this page (Ctrl+D)", G_CALLBACK(on_star), NULL);
   gtk_box_append(GTK_BOX(omni), lock_btn);
   gtk_box_append(GTK_BOX(omni), entry);
+  zoom_ind = gtk_button_new_with_label("100%");
+  gtk_widget_add_css_class(zoom_ind, "vb-zoom-level");
+  gtk_widget_set_tooltip_text(zoom_ind, "Reset zoom (Ctrl+0)");
+  gtk_widget_set_visible(zoom_ind, FALSE);
+  g_signal_connect(zoom_ind, "clicked", G_CALLBACK(on_zoom_reset), NULL);
+  gtk_box_append(GTK_BOX(omni), zoom_ind);
   gtk_box_append(GTK_BOX(omni), star_btn);
 
   GtkWidget *menu_btn = gtk_menu_button_new();
@@ -2718,6 +2782,10 @@ static GtkWidget *build_ui(void) {
   gtk_entry_set_placeholder_text(GTK_ENTRY(find_entry), "Find in page");
   g_signal_connect(find_entry, "changed", G_CALLBACK(on_find_changed), NULL);
   g_signal_connect(find_entry, "activate", G_CALLBACK(on_find_next), NULL);
+  GtkEventController *find_keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(find_keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(find_keys, "key-pressed", G_CALLBACK(on_find_key), NULL);
+  gtk_widget_add_controller(find_entry, find_keys);
   find_status = gtk_label_new("");
   gtk_widget_add_css_class(find_status, "vb-muted");
   gtk_box_append(GTK_BOX(find_bar), find_entry);
