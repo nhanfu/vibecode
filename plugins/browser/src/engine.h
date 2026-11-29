@@ -26,6 +26,26 @@ typedef enum {
   ENGINE_PERM_OTHER
 } EnginePermission;
 
+/* JavaScript dialogs of a page (alert, confirm, prompt, and the "leave this site?" question). The UI must answer
+ * with engine_dialog_answer(request_id, ok, text); text is the prompt's input (NULL for the others). */
+typedef enum { ENGINE_DIALOG_ALERT, ENGINE_DIALOG_CONFIRM, ENGINE_DIALOG_PROMPT, ENGINE_DIALOG_UNLOAD } EngineDialogKind;
+
+/* A file chooser asked for by the page (<input type=file>). */
+typedef enum { ENGINE_FILE_OPEN, ENGINE_FILE_OPEN_MULTIPLE, ENGINE_FILE_FOLDER, ENGINE_FILE_SAVE } EngineFileMode;
+
+/* What is under the pointer when the page's context menu is asked for. Strings are NULL when absent and valid only
+ * during the call. x, y are in the view widget's coordinates. */
+typedef struct {
+  const char *page_uri;
+  const char *link_url;
+  const char *image_url;
+  const char *selection;
+  gboolean editable, can_cut, can_copy, can_paste, can_select_all;
+  double x, y;
+} EngineContext;
+
+typedef enum { ENGINE_EDIT_CUT, ENGINE_EDIT_COPY, ENGINE_EDIT_PASTE, ENGINE_EDIT_SELECT_ALL } EngineEdit;
+
 /* Events of one view. Any member may be NULL. */
 typedef struct {
   void *user;
@@ -54,6 +74,16 @@ typedef struct {
   void (*download_done)(void *user, guint64 download_id, gboolean ok, const char *path);
   /* the page's favicon, as PNG bytes (may be NULL when the page has none); called when it changes */
   void (*favicon)(void *user, EngineView *v, GdkTexture *texture);
+  /* a JavaScript dialog; answer with engine_dialog_answer */
+  void (*js_dialog)(void *user, EngineView *v, EngineDialogKind kind, const char *origin, const char *message,
+                    const char *default_text, guint64 request_id);
+  /* a file chooser; answer with engine_file_answer. extensions is NULL-terminated (".png", ...) or empty. */
+  void (*file_dialog)(void *user, EngineView *v, EngineFileMode mode, const char *title, const char *default_path,
+                      const char *const *extensions, guint64 request_id);
+  /* the page's right-click menu: the UI shows its own */
+  void (*context_menu)(void *user, EngineView *v, const EngineContext *ctx);
+  /* the page enters or leaves full screen (a video): the UI hides its bars while on */
+  void (*fullscreen_changed)(void *user, EngineView *v, gboolean on);
 } EngineEvents;
 
 /* Navigation filter: called before a navigation starts. Return TRUE to cancel it (the UI handled it,
@@ -120,6 +150,21 @@ void engine_view_eval(EngineView *v, const char *script,
 /* Saves the visible part of the page as PNG. */
 void engine_view_screenshot(EngineView *v, const char *png_path, void (*done)(void *user, gboolean ok), void *user);
 void engine_view_focus(EngineView *v);
+
+/* Answers a js_dialog / file_dialog event. paths is NULL-terminated (NULL or empty: cancelled). */
+void engine_dialog_answer(guint64 request_id, gboolean ok, const char *text);
+void engine_file_answer(guint64 request_id, const char *const *paths);
+
+/* Editing commands of the focused frame, DevTools (opened at x, y in the view) and saving a URL into the
+ * download folder. (View source is the address "view-source:URL" in a tab: CEF's own ViewSource() opens the
+ * system's text editor.) */
+void engine_view_edit(EngineView *v, EngineEdit cmd);
+void engine_view_devtools(EngineView *v, double x, double y);
+void engine_view_download(EngineView *v, const char *url);
+/* A mouse click at x, y in the view (button 1 left, 2 middle, 3 right): for tests and the control socket. */
+void engine_view_click(EngineView *v, double x, double y, int button);
+/* Leaves page full screen (Esc). */
+void engine_view_exit_fullscreen(EngineView *v);
 
 #ifdef __cplusplus
 }
