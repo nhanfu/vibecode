@@ -257,6 +257,15 @@ void bookmark_remove(const char *url) {
   }
 }
 
+void bookmark_move(guint from, guint to) {
+  guint n = bookmarks->len;
+  if (from >= n || to > n || from == to || from + 1 == to) return;
+  if (to > from) to--;
+  Item *it = g_ptr_array_steal_index(bookmarks, from);
+  g_ptr_array_insert(bookmarks, (gint)to, it);
+  save_bookmarks();
+}
+
 GPtrArray *bookmark_items(void) { return bookmarks; }
 
 void pinned_save(const char *lines) {

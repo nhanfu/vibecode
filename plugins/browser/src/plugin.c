@@ -103,6 +103,7 @@ static void relayout_tabs(void);
 static void tab_redraw_all(void);
 static void tab_update_loading(Tab *t);
 static GtkWidget *status = NULL;
+static GtkWidget *bm_holder = NULL, *bm_probe = NULL, *bm_more = NULL, *bm_more_box = NULL; /* the bar's frame, its width probe, the ">>" button and its list */
 static GtkWidget *bm_bar = NULL;             /* the bookmarks bar under the toolbar */
 static GtkWidget *toolbar_widget = NULL;     /* the navigation bar */
 static Tab *fullscreen_tab = NULL;           /* the tab whose page is full screen: the bars are hidden meanwhile */
@@ -3079,9 +3080,10 @@ static void on_bm_open(GtkButton *b, gpointer data) {
 /* The bar is shown when there is something on it, the user has not hidden it (Ctrl+Shift+B), and no page is full screen:
    an empty bar would only take 40 px under the toolbar. */
 static void bm_apply(void) {
-  if (!bm_bar) return;
-  gboolean any = gtk_widget_get_first_child(bm_bar) != NULL;
-  gtk_widget_set_visible(bm_bar, any && !fullscreen_tab && setting_bool("bookmarks-bar", TRUE));
+  if (!bm_bar || !bm_holder) return;
+  GPtrArray *it = bookmark_items();
+  gboolean any = it && it->len > 0;
+  gtk_widget_set_visible(bm_holder, any && !fullscreen_tab && setting_bool("bookmarks-bar", TRUE));
 }
 
 /* Right click on a bookmark: open in a new tab, open in a private tab, or remove it. */
@@ -3135,11 +3137,83 @@ static void on_bm_right(GtkGestureClick *g, int n, double x, double y, gpointer 
   gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
 }
 
+static GdkContentProvider *bm_drag_prepare(GtkDragSource *src, double x, double y, gpointer data) {
+  (void)src; (void)x; (void)y;
+  GValue v = G_VALUE_INIT;
+  g_value_init(&v, G_TYPE_STRING);
+  g_value_take_string(&v, g_strdup_printf("bm:%u", GPOINTER_TO_UINT(data)));
+  GdkContentProvider *p = gdk_content_provider_new_for_value(&v);
+  g_value_unset(&v);
+  return p;
+}
+
+static void refresh_bookmarks_bar(void);
+
+/* What does not fit in the bar goes behind a ">>" button, as in Chrome. */
+static void bm_layout(int width) {
+  if (!bm_bar || !bm_more || width <= 0) return;
+  int more_w = 0;
+  gtk_widget_measure(bm_more, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &more_w, NULL, NULL);
+  guint n = 0;
+  for (GtkWidget *c = gtk_widget_get_first_child(bm_bar); c && c != bm_more; c = gtk_widget_get_next_sibling(c)) n++;
+  int used = 16; /* the bar's padding */
+  guint fit = 0;
+  GtkWidget *c = gtk_widget_get_first_child(bm_bar);
+  int widths[512];
+  for (guint i = 0; i < n && i < 512; i++, c = gtk_widget_get_next_sibling(c)) {
+    gtk_widget_set_visible(c, TRUE); /* measured as it would be shown */
+    gtk_widget_measure(c, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &widths[i], NULL, NULL);
+  }
+  for (guint i = 0; i < n && i < 512; i++) {
+    int need = used + widths[i] + 2 + (i + 1 < n ? more_w + 2 : 0);
+    if (need > width) break;
+    used += widths[i] + 2;
+    fit++;
+  }
+  /* fit = how many show; if all fit no ">>" is needed */
+  if (fit >= n) { fit = n; }
+  c = gtk_widget_get_first_child(bm_bar);
+  for (guint i = 0; i < n; i++, c = gtk_widget_get_next_sibling(c)) gtk_widget_set_visible(c, i < fit);
+  gtk_widget_set_visible(bm_more, fit < n);
+  /* the list behind ">>" */
+  GtkWidget *k;
+  while ((k = gtk_widget_get_first_child(bm_more_box))) gtk_box_remove(GTK_BOX(bm_more_box), k);
+  GPtrArray *items = bookmark_items();
+  for (guint i = fit; items && i < items->len; i++) {
+    Item *it = g_ptr_array_index(items, i);
+    GtkWidget *b = gtk_button_new_with_label(it->title && *it->title ? it->title : it->url);
+    gtk_button_set_has_frame(GTK_BUTTON(b), FALSE);
+    gtk_widget_set_halign(gtk_button_get_child(GTK_BUTTON(b)), GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b))), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b))), 40);
+    g_signal_connect(b, "clicked", G_CALLBACK(on_bm_open), it->url);
+    gtk_box_append(GTK_BOX(bm_more_box), b);
+  }
+}
+
+static void on_bm_probe_resize(GtkDrawingArea *a, int w, int h, gpointer d) { (void)a; (void)h; (void)d; bm_layout(w); }
+
+/* Dropping a dragged bookmark on the bar: it goes where the pointer is. */
+static gboolean on_bm_drop(GtkDropTarget *dt, const GValue *value, double x, double y, gpointer d) {
+  (void)dt; (void)y; (void)d;
+  if (!G_VALUE_HOLDS_STRING(value) || !g_str_has_prefix(g_value_get_string(value), "bm:")) return FALSE;
+  guint from = (guint)g_ascii_strtoull(g_value_get_string(value) + 3, NULL, 10);
+  guint target = 0, i = 0;
+  for (GtkWidget *c = gtk_widget_get_first_child(bm_bar); c && c != bm_more; c = gtk_widget_get_next_sibling(c), i++) {
+    graphene_point_t p = GRAPHENE_POINT_INIT(0, 0), out;
+    if (gtk_widget_get_visible(c) && gtk_widget_compute_point(c, bm_bar, &p, &out) && x > out.x + gtk_widget_get_width(c) / 2.0)
+      target = i + 1;
+  }
+  bookmark_move(from, target);
+  refresh_bookmarks_bar();
+  return TRUE;
+}
+
 /* One button per bookmark, in the order they were saved. Called after each change to the bookmarks. */
 static void refresh_bookmarks_bar(void) {
   if (!bm_bar) return;
   GtkWidget *child;
-  while ((child = gtk_widget_get_first_child(bm_bar))) gtk_box_remove(GTK_BOX(bm_bar), child);
+  while ((child = gtk_widget_get_first_child(bm_bar)) && child != bm_more) gtk_box_remove(GTK_BOX(bm_bar), child);
   GPtrArray *items = bookmark_items();
   for (guint i = 0; items && i < items->len; i++) {
     Item *it = g_ptr_array_index(items, i);
@@ -3155,9 +3229,14 @@ static void refresh_bookmarks_bar(void) {
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(rc), GDK_BUTTON_SECONDARY);
     g_signal_connect(rc, "pressed", G_CALLBACK(on_bm_right), it->url);
     gtk_widget_add_controller(btn, GTK_EVENT_CONTROLLER(rc));
-    gtk_box_append(GTK_BOX(bm_bar), btn);
+    GtkDragSource *ds = gtk_drag_source_new(); /* drag to reorder */
+    gtk_drag_source_set_actions(ds, GDK_ACTION_MOVE);
+    g_signal_connect(ds, "prepare", G_CALLBACK(bm_drag_prepare), GUINT_TO_POINTER(i));
+    gtk_widget_add_controller(btn, GTK_EVENT_CONTROLLER(ds));
+    gtk_box_insert_child_after(GTK_BOX(bm_bar), btn, i == 0 ? NULL : gtk_widget_get_prev_sibling(bm_more));
   }
   bm_apply();
+  bm_layout(bm_probe ? gtk_widget_get_width(bm_probe) : 0);
 }
 
 /* Pinned tabs are kept across runs: their addresses, in strip order. Nothing is written while they are
@@ -3307,9 +3386,33 @@ static GtkWidget *build_ui(void) {
   gtk_box_append(GTK_BOX(bar), menu_btn);
   gtk_box_append(GTK_BOX(root), bar);
   bm_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-  gtk_widget_set_overflow(bm_bar, GTK_OVERFLOW_HIDDEN); /* what does not fit is clipped, not stretched */
+  gtk_widget_set_overflow(bm_bar, GTK_OVERFLOW_HIDDEN);
   gtk_widget_add_css_class(bm_bar, "vb-bookmarks");
-  gtk_box_append(GTK_BOX(root), bm_bar);
+  bm_more = gtk_menu_button_new();
+  gtk_menu_button_set_child(GTK_MENU_BUTTON(bm_more), gtk_label_new("\302\273")); /* >> */
+  gtk_widget_set_tooltip_text(bm_more, "More bookmarks")
+  gtk_widget_add_css_class(bm_more, "vb-bm");
+  gtk_widget_set_visible(bm_more, FALSE);
+  GtkWidget *more_pop = gtk_popover_new();
+  gtk_widget_add_css_class(more_pop, "vb-popover");
+  bm_more_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_popover_set_child(GTK_POPOVER(more_pop), bm_more_box);
+  gtk_menu_button_set_popover(GTK_MENU_BUTTON(bm_more), more_pop);
+  gtk_box_append(GTK_BOX(bm_bar), bm_more);
+  GtkDropTarget *bm_drop = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
+  g_signal_connect(bm_drop, "drop", G_CALLBACK(on_bm_drop), NULL);
+  gtk_widget_add_controller(bm_bar, GTK_EVENT_CONTROLLER(bm_drop));
+  /* the frame: an overlay with a zero-height drawing area whose width is the room the bar has */
+  bm_holder = gtk_overlay_new();
+  gtk_overlay_set_child(GTK_OVERLAY(bm_holder), bm_bar);
+  bm_probe = gtk_drawing_area_new();
+  gtk_widget_set_hexpand(bm_probe, TRUE);
+  gtk_widget_set_can_target(bm_probe, FALSE);
+  gtk_widget_set_valign(bm_probe, GTK_ALIGN_START);
+  gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(bm_probe), 0);
+  g_signal_connect(bm_probe, "resize", G_CALLBACK(on_bm_probe_resize), NULL);
+  gtk_overlay_add_overlay(GTK_OVERLAY(bm_holder), bm_probe);
+  gtk_box_append(GTK_BOX(root), bm_holder);
   refresh_bookmarks_bar();
 
   progress = gtk_progress_bar_new();

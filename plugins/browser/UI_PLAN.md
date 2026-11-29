@@ -436,3 +436,9 @@ a day, by the engine's network stack (new `engine_fetch`, bounded to 8 MB), kept
 `bg.txt`, and put in the page as a data URI; the open New Tab reloads when a new picture arrives. Settings > New tab turns
 it off (`ntp-bg`); nothing is fetched then. This is the only request the browser makes by itself (to bing.com).
 Checked with screenshots in light and dark.
+
+### 10.14 Wave 4 finished (C1, C3, C4, C5)
+- C3 downloads: the bubble has Cancel while running, then Open and Show in folder; closing a running row stops it; the bubble is hidden when the last row is closed. Checked with a 3 MB file.
+- C4 permissions: a bubble under the padlock (one at a time, queued), Allow / Block, "Remember for this site" (kept per permission kind in the settings; a remembered choice answers at once); withdrawn requests close it. Checked with a geolocation request.
+- C1 bookmarks: what does not fit goes behind a ">>" button (checked with 19 bookmarks); dragging a bookmark reorders (not checked: no pointer under Xvfb).
+- C5 tabs: an accent marker shows where the dragged tab would go, and the tab itself is the drag image (not checked: same reason). Pinned tabs already stayed in front.

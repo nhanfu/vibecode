@@ -31,6 +31,7 @@ void history_clear(void);
 gboolean bookmark_exists(const char *url);
 void bookmark_toggle(const char *url, const char *title);
 void bookmark_remove(const char *url);
+void bookmark_move(guint from, guint to); /* to = the index it goes in front of, 0 .. n */
 GPtrArray *bookmark_items(void);
 /* The pinned tabs' addresses, one per line, kept for the next start (NULL when none were saved). */
 void pinned_save(const char *lines);
