@@ -955,7 +955,10 @@ typedef struct {
   GtkWidget *row;
   GtkWidget *label;
   GtkWidget *bar;
+  GtkWidget *cancel_btn, *open_btn, *folder_btn;
   guint64 id;          /* the engine's download id; the key in downloads */
+  char *path;          /* the saved file, once done */
+  gboolean cancelled;
 } DlRow;
 
 static GHashTable *downloads = NULL; /* download id -> DlRow, for the rows still shown */
@@ -971,10 +974,31 @@ static DlRow *dl_row_for(guint64 id) { return downloads ? g_hash_table_lookup(do
 static void on_dl_close(GtkButton *b, gpointer data) {
   (void)b;
   DlRow *r = data;
+  if (!r->path) engine_download_cancel(r->id); /* closing a running download stops it */
   g_hash_table_remove(downloads, &r->id);
   gtk_box_remove(GTK_BOX(downloads_box), r->row);
+  g_free(r->path);
   g_free(r);
+  if (!gtk_widget_get_first_child(downloads_box)) gtk_widget_set_visible(downloads_box, FALSE); /* no bubble without rows */
 }
+
+static void on_dl_cancel(GtkButton *b, gpointer data) {
+  (void)b;
+  DlRow *r = data;
+  r->cancelled = TRUE;
+  engine_download_cancel(r->id);
+}
+
+static void dl_launch(const char *path, gboolean folder) {
+  char *target = folder ? g_path_get_dirname(path) : g_strdup(path);
+  char *uri = g_filename_to_uri(target, NULL, NULL);
+  if (uri) g_app_info_launch_default_for_uri(uri, NULL, NULL);
+  g_free(uri);
+  g_free(target);
+}
+
+static void on_dl_open(GtkButton *b, gpointer data) { (void)b; DlRow *r = data; if (r->path) dl_launch(r->path, FALSE); }
+static void on_dl_folder(GtkButton *b, gpointer data) { (void)b; DlRow *r = data; if (r->path) dl_launch(r->path, TRUE); }
 
 static void on_download_started(void *user, guint64 id, const char *file_name) {
   (void)user;
@@ -995,9 +1019,24 @@ static void on_download_started(void *user, guint64 id, const char *file_name) {
   gtk_widget_set_valign(r->bar, GTK_ALIGN_CENTER);
   GtkWidget *close = gtk_button_new_from_icon_name("vb-close-symbolic");
   gtk_widget_add_css_class(close, "vb-icon");
+  gtk_widget_set_tooltip_text(close, "Close");
   g_signal_connect(close, "clicked", G_CALLBACK(on_dl_close), r);
+  r->cancel_btn = gtk_button_new_with_label("Cancel");
+  gtk_widget_add_css_class(r->cancel_btn, "vb-dl-btn");
+  g_signal_connect(r->cancel_btn, "clicked", G_CALLBACK(on_dl_cancel), r);
+  r->open_btn = gtk_button_new_with_label("Open");
+  gtk_widget_add_css_class(r->open_btn, "vb-dl-btn");
+  gtk_widget_set_visible(r->open_btn, FALSE);
+  g_signal_connect(r->open_btn, "clicked", G_CALLBACK(on_dl_open), r);
+  r->folder_btn = gtk_button_new_with_label("Show in folder");
+  gtk_widget_add_css_class(r->folder_btn, "vb-dl-btn");
+  gtk_widget_set_visible(r->folder_btn, FALSE);
+  g_signal_connect(r->folder_btn, "clicked", G_CALLBACK(on_dl_folder), r);
   gtk_box_append(GTK_BOX(r->row), r->label);
   gtk_box_append(GTK_BOX(r->row), r->bar);
+  gtk_box_append(GTK_BOX(r->row), r->cancel_btn);
+  gtk_box_append(GTK_BOX(r->row), r->open_btn);
+  gtk_box_append(GTK_BOX(r->row), r->folder_btn);
   gtk_box_append(GTK_BOX(r->row), close);
   gtk_box_append(GTK_BOX(downloads_box), r->row);
   gtk_widget_set_visible(downloads_box, TRUE);
@@ -1036,14 +1075,21 @@ static void on_download_done(void *user, guint64 id, gboolean ok, const char *pa
   g_ptr_array_add(done_downloads, d);
   DlRow *r = dl_row_for(id);
   if (!r) return;
+  gtk_widget_set_visible(r->cancel_btn, FALSE);
   if (ok) {
     char *name = path ? g_path_get_basename(path) : g_strdup("download");
     char *text = g_strdup_printf("Saved %s", name);
     dl_row_update(r, text, 1.0);
     g_free(text);
     g_free(name);
+    r->path = g_strdup(path ? path : "");
+    gtk_widget_set_visible(r->bar, FALSE);
+    gtk_widget_set_visible(r->open_btn, TRUE);
+    gtk_widget_set_visible(r->folder_btn, TRUE);
   } else {
-    dl_row_update(r, "Download failed", -1);
+    dl_row_update(r, r->cancelled ? "Download cancelled" : "Download failed", -1);
+    r->path = g_strdup(""); /* finished: closing needs no cancel */
+    gtk_widget_set_visible(r->bar, FALSE);
   }
 }
 
@@ -2662,6 +2708,9 @@ static const char *LOOK_RULES =
   ".vb-browser .vb-find entry { min-width: 220px; }\n"
   ".vb-browser .vb-bubble { background-color: @vb_toolbar; border-radius: 6px; padding: 4px 10px;\n"
   "  margin: 10px; box-shadow: 0 1px 4px alpha(#000, 0.25); color: @vb_muted; }\n"
+  ".vb-browser .vb-dl-btn { min-height: 24px; padding: 0 10px; border-radius: 12px; border: none; box-shadow: none;\n"
+  "  background: transparent; color: @vb_accent; font-size: 12.5px; }\n"
+  ".vb-browser .vb-dl-btn:hover { background-color: alpha(@vb_accent, 0.14); }\n"
   ".vb-browser .vb-downloads { background-color: @vb_toolbar; border-top: 1px solid @vb_line; padding: 6px 10px; }\n"
   ".vb-browser .vb-dl { background-color: @vb_omni; border-radius: 10px; padding: 4px 6px 4px 12px; margin: 2px 6px 2px 0; }\n"
   ".vb-browser .vb-muted { color: @vb_muted; }\n"

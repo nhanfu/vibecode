@@ -21,6 +21,7 @@ void engine_set_nav_filter(EngineNavFilter fn, void *user) { (void)fn; (void)use
 void engine_set_page_provider(EnginePageProvider fn, void *user) { (void)fn; (void)user; }
 void engine_set_block_filter(EngineBlockFilter fn, void *user) { (void)fn; (void)user; }
 void engine_set_download_dir(const char *dir) { (void)dir; }
+void engine_download_cancel(guint64 id) { (void)id; }
 
 void engine_permission_answer(guint64 request_id, gboolean allow) { (void)request_id; (void)allow; }
 void engine_allow_certificate(const char *host) { (void)host; }

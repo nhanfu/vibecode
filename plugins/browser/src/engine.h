@@ -115,6 +115,8 @@ void engine_set_nav_filter(EngineNavFilter fn, void *user);
 void engine_set_page_provider(EnginePageProvider fn, void *user);
 void engine_set_block_filter(EngineBlockFilter fn, void *user);
 void engine_set_download_dir(const char *dir);
+/* Stops a download that is still running (the download_done event then says it failed). */
+void engine_download_cancel(guint64 download_id);
 /* The theme of the pages: dark or light. Sites that have a dark style (prefers-color-scheme) use it; sites that have
  * none are darkened by the engine's automatic dark mode. Applies to every view, open and future. */
 void engine_set_dark(gboolean dark);

@@ -215,6 +215,7 @@ struct PendingEval {
 struct DownloadRec {
   EngineEvents ev;
   std::string path;
+  CefRefPtr<CefDownloadItemCallback> cb;  // to cancel it
 };
 
 struct PendingPerm {
@@ -946,11 +947,12 @@ bool ViewClient::OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadIt
 }
 
 void ViewClient::OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
-                                   CefRefPtr<CefDownloadItemCallback>) {
+                                   CefRefPtr<CefDownloadItemCallback> cb) {
   guint64 id = item->GetId();
   auto it = g_downloads.find(id);
   if (it == g_downloads.end()) return;
   if (item->IsInProgress()) {
+    it->second.cb = cb;
     if (it->second.ev.download_progress) {
       int64_t total = item->GetTotalBytes();
       it->second.ev.download_progress(it->second.ev.user, id, item->GetReceivedBytes(), total > 0 ? total : -1,
@@ -1654,6 +1656,11 @@ void engine_set_block_filter(EngineBlockFilter fn, void *user) {
 }
 
 void engine_set_download_dir(const char *dir) { g_download_dir = dir ? dir : ""; }
+
+void engine_download_cancel(guint64 id) {
+  auto it = g_downloads.find(id);
+  if (it != g_downloads.end() && it->second.cb) it->second.cb->Cancel();
+}
 
 void engine_permission_answer(guint64 request_id, gboolean allow) {
   auto it = g_perms.find(request_id);
