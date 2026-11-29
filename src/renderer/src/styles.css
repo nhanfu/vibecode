@@ -2200,7 +2200,7 @@ kbd {
 }
 
 /* App CPU and memory in the title bar: two segmented status bars */
-.res-meter { position: relative; display: flex; align-items: center; gap: 12px; padding: 0 8px; cursor: default; }
+.res-meter { position: relative; display: flex; align-items: center; gap: 12px; padding: 0 8px; cursor: default; -webkit-app-region: no-drag; }
 .res-text { font: 12px var(--mono); color: var(--text-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .res-bar { display: flex; align-items: center; gap: 5px; color: var(--text-dim); }
 .res-icon { display: inline-flex; }
@@ -2219,3 +2219,27 @@ kbd {
 .res-head span:not(:first-child) { text-align: right; }
 .res-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .res-foot { margin-top: 6px; padding: 4px; border-top: 1px solid var(--border); color: var(--text-dim); }
+
+/* the process view (Ctrl+Shift+Esc): the app's processes as a tree, each tab's totals above it */
+.pt-overlay { position: fixed; inset: 0; z-index: 200; display: flex; justify-content: center; align-items: flex-start; padding-top: 56px; background: #00000059; -webkit-app-region: no-drag; }
+.pt-dialog { width: min(860px, 94vw); max-height: 78vh; display: flex; flex-direction: column; background: var(--glass-strong); backdrop-filter: blur(16px); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: 0 18px 50px -10px var(--shadow); font: 12px var(--mono); color: var(--text); }
+.pt-head { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.pt-head b { font: 600 13px var(--sans); }
+.pt-sum { flex: 1; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pt-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.pt-chip { padding: 3px 8px; border-radius: 6px; background: var(--bg-elev); color: var(--text-dim); white-space: nowrap; }
+.pt-chip b { color: var(--text); font-weight: 600; }
+.pt-list { overflow: auto; padding: 4px 0 6px; }
+.pt-row { display: grid; grid-template-columns: minmax(0, 1.3fr) 64px 60px 84px 56px minmax(0, 2fr); gap: 8px; align-items: center; padding: 3px 12px 3px 0; }
+.pt-head-row { color: var(--text-faint); padding-top: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.pt-head-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-path { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-name-cell { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.pt-caret { width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; background: none; border: 0; padding: 0; color: var(--text-dim); cursor: pointer; }
+.pt-caret:disabled { cursor: default; }
+.pt-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pt-tab { padding: 0 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
+.pt-num, .pt-pid { color: var(--text-dim); text-align: right; font-variant-numeric: tabular-nums; }
+.pt-pid { color: var(--text-faint); font-size: 11px; }
+.pt-cmd { padding: 0 12px 4px 0; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.pt-empty { padding: 16px; color: var(--text-dim); }

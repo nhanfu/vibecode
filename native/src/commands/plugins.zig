@@ -75,7 +75,7 @@ const McpSpec = struct {
     bearer: bool = false,
 };
 
-const Manifest = struct {
+pub const Manifest = struct {
     id: []const u8,
     name: []const u8,
     version: []const u8 = "",
@@ -93,7 +93,7 @@ const Manifest = struct {
 
 const Source = enum { bundled, user, dev };
 
-const Plugin = struct {
+pub const Plugin = struct {
     manifest: Manifest,
     dir: []const u8,
     source: Source,
@@ -128,6 +128,15 @@ fn fileExists(path: []const u8) bool {
 }
 
 /// The absolute path of an enabled plugin's native library, for the app to load; null when there is none.
+/// The discovered plugins that bring a native library, in discovery order (a host lists and opens them).
+pub fn nativePlugins(a: Allocator) ![]const Plugin {
+    var out: std.ArrayList(Plugin) = .empty;
+    for (try discover(a)) |p| {
+        if (p.manifest.native != null) try out.append(a, p);
+    }
+    return out.items;
+}
+
 pub fn nativeLibrary(a: Allocator, id: []const u8) !?[]const u8 {
     const p = (try find(a, id)) orelse return null;
     const native = p.manifest.native orelse return null;
@@ -419,6 +428,18 @@ fn removeRunning(id: []const u8) ?Running {
         if (std.mem.eql(u8, r.id, id)) return running.swapRemove(i);
     }
     return null;
+}
+
+/// A running sidecar: the plugin's id and its process (the root of that plugin's processes).
+pub const SidecarPid = struct { id: []const u8, pid: c_int };
+
+/// The running sidecars, for the process view. Allocated from `a`.
+pub fn sidecarPids(a: Allocator) ![]SidecarPid {
+    state_mutex.lockUncancelable(cmd.io);
+    defer state_mutex.unlock(cmd.io);
+    const out = try a.alloc(SidecarPid, running.items.len);
+    for (running.items, 0..) |r, i| out[i] = .{ .id = r.id, .pid = r.pid };
+    return out;
 }
 
 fn killGroup(pid: c_int) void {

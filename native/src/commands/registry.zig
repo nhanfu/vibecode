@@ -39,6 +39,7 @@ pub const handlers = [_]cmd.Handler{
     cmd.handler("app_open_external", appcmds.appOpenExternal),
     cmd.handler("app_relaunch", appcmds.appRelaunch),
     cmd.handler("app_stats", appcmds.appStats),
+    cmd.handler("app_tree", appcmds.appTree),
     cmd.handler("plugin_native_open", native_plugins.open),
     cmd.handler("plugin_native_frame", native_plugins.frame),
 };
@@ -73,6 +74,7 @@ pub const names = [_][]const u8{
     "app_open_external",
     "app_relaunch",
     "app_stats",
+    "app_tree",
     "plugin_native_open",
     "plugin_native_frame",
 };

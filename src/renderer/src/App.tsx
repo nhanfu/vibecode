@@ -4,6 +4,7 @@ import { applyTheme, loadPlugins } from './actions'
 import { loadKeybindings, onGlobalKey } from './shortcuts'
 import { TitleBar } from './components/Chrome'
 import { KeybindingsEditor } from './components/KeybindingsEditor'
+import { ProcessTree } from './components/ProcessTree'
 import { StackLayout } from './components/Stack'
 
 /** Starts the shell: settings, the plugin list, and the window state (kept up to date). */
@@ -46,6 +47,7 @@ export default function App(): React.JSX.Element {
       <TitleBar />
       <StackLayout />
       <KeybindingsEditor />
+      <ProcessTree />
     </div>
   )
 }

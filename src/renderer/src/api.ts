@@ -64,7 +64,9 @@ export const api = {
     openExternal: (url: string): Promise<void> => invoke('app_open_external', { url }),
     relaunch: (): Promise<boolean> => invoke('app_relaunch'),
     /** the app's CPU and memory (its processes and the ones it started) */
-    stats: (): Promise<AppStats> => invoke('app_stats')
+    stats: (): Promise<AppStats> => invoke('app_stats'),
+    /** every process of the app, for the process tree (Ctrl+Shift+Esc) */
+    tree: (): Promise<AppStats> => invoke('app_tree')
   }
 }
 

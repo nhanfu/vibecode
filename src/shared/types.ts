@@ -7,7 +7,15 @@ export type ThemePref = 'system' | 'light' | 'dark' | 'blue'
 /** One process of the app: its own CPU share of the whole machine, and its resident memory. */
 export interface AppProc {
   pid: number
+  /** the parent process (in the app's tree, the app itself is the root) */
+  ppid: number
   name: string
+  /** the program it runs (its path) */
+  exe: string
+  /** the command line, cut short */
+  cmd: string
+  /** the tab it belongs to: a plugin's id, or "app" for the app's own processes */
+  group: string
   cpu: number
   memBytes: number
 }

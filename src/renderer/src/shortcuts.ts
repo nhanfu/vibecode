@@ -32,6 +32,7 @@ export const COMMANDS: Command[] = [
   { id: 'viewPlugins', label: 'Show / hide Plugins', run: () => togglePanel('plugins') },
   { id: 'closeFloat', label: 'Close the floating drop-down', run: () => closeFloat() },
   { id: 'keyboardShortcuts', label: 'Keyboard shortcuts: edit…', run: () => window.dispatchEvent(new Event('open-keybindings')) },
+  { id: 'processTree', label: 'Processes: the app and what it started', run: () => window.dispatchEvent(new Event('open-process-tree')) },
   { id: 'fullscreen', label: 'Mini-app full screen', run: () => toggleFullscreen(currentMiniApp()) },
   { id: 'miniAppPrev', label: 'Previous mini-app', run: () => cycleMiniApp(-1) },
   { id: 'miniAppNext', label: 'Next mini-app', run: () => cycleMiniApp(1) },
@@ -86,6 +87,7 @@ export function cycleMiniApp(step: 1 | -1): void {
 /** The rules built in. Later rules win over earlier ones; keybindings.json comes after all of these. */
 export const DEFAULT_KEYS: KeyRule[] = [
   { key: 'ctrl+shift+r', command: 'reloadApp' },
+  { key: 'ctrl+shift+escape', command: 'processTree' },
   { key: 'f5', command: 'noop' },
   { key: 'ctrl+r', command: 'noop', when: '!terminalFocus' },
   { key: 'ctrl+k ctrl+t', command: 'theme' },

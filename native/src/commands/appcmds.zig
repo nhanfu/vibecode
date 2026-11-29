@@ -57,16 +57,24 @@ pub fn appRelaunch(_: cmd.Invocation, output: []u8) ![]const u8 {
 
 // ---------------- resource use ----------------
 
+const plugins = @import("plugins.zig");
+
 /// One process from /proc: its parent, its CPU ticks so far (user + system), and its resident pages.
 const Proc = struct { pid: i32, ppid: i32, ticks: u64, rss_pages: u64 };
 const max_procs = 4096;
-/// How many of the app's processes the detail list shows (the busiest first).
-const max_listed = 30;
+/// The process view lists at most this many processes (the busiest first); the meter's list is shorter.
+const max_listed = 200;
+const max_hover = 30;
 
-/// A process of the app as the page shows it.
-const Row = struct { pid: i32, name: []const u8, cpu: f64, memBytes: u64 };
+/// A process of the app as the pages show it: where it sits in the tree, which tab (plugin) it belongs to,
+/// its command line, and its own CPU share of the whole machine and resident memory.
+pub const Row = struct { pid: i32, ppid: i32, name: []const u8, exe: []const u8, cmd: []const u8, group: []const u8, cpu: f64, memBytes: u64 };
 
-// the previous reading: the machine total, and each process's ticks, so CPU is the share used since then
+/// One reading of the app's processes.
+pub const Sample = struct { cpu: f64, memBytes: u64, memTotal: u64, processes: usize, rows: []Row };
+
+// the previous reading: the machine total, and each process's ticks, so CPU is the share used since then. Both
+// commands take readings through sample(), so the time between two readings is always the time since the last one.
 var last_ticks: u64 = 0;
 var last_ms: u64 = 0;
 var have_last = false;
@@ -83,19 +91,33 @@ fn readProc(path: []const u8, buf: []u8) ?[]const u8 {
     return buf[0..n];
 }
 
-/// The app and the processes it started (its web view, its plugins), read from /proc. `cpu` is the share of the whole
-/// machine used since the last call (0–100); `memBytes` is the resident memory summed over those processes, out of
-/// `memTotal`. `procs` lists the busiest of them, each with its own cpu and memory. The first call has no earlier
-/// reading, so its cpu values are 0.
-pub fn appStats(_: cmd.Invocation, output: []u8) ![]const u8 {
-    var arena = std.heap.ArenaAllocator.init(cmd.gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
+/// The program a process runs (its /proc/<pid>/exe path), or "" when it cannot be read (another user's process).
+fn exePath(a: std.mem.Allocator, pid: i32) []const u8 {
+    var buf: [4096]u8 = undefined;
+    const path = std.fmt.allocPrint(a, "/proc/{d}/exe", .{pid}) catch return "";
+    const n = std.Io.Dir.cwd().readLink(cmd.io, path, &buf) catch return "";
+    return a.dupe(u8, buf[0..n]) catch "";
+}
 
+/// The command line as one line: its NUL separators become spaces, and it is cut to `max` bytes.
+fn commandLine(a: std.mem.Allocator, pid: i32, max: usize) []const u8 {
+    var buf: [4096]u8 = undefined;
+    const path = std.fmt.allocPrint(a, "/proc/{d}/cmdline", .{pid}) catch return "";
+    const raw = readProc(path, &buf) orelse return "";
+    const out = a.dupe(u8, raw[0..@min(raw.len, max)]) catch return "";
+    for (out) |*c| {
+        if (c.* == 0) c.* = ' ';
+    }
+    return std.mem.trimEnd(u8, out, " ");
+}
+
+/// The app's processes now: the app itself, and every process started from inside that set (its web view, its
+/// plugins), each with its share of the machine's CPU since the previous reading. Null when /proc cannot be read.
+pub fn sample(a: std.mem.Allocator) !?Sample {
     const self_pid: i32 = @intCast(std.os.linux.getpid());
     var procs: [max_procs]Proc = undefined;
     var count: usize = 0;
-    var dir = std.Io.Dir.cwd().openDir(cmd.io, "/proc", .{ .iterate = true }) catch return cmd.fail(output, "no /proc");
+    var dir = std.Io.Dir.cwd().openDir(cmd.io, "/proc", .{ .iterate = true }) catch return null;
     defer dir.close(cmd.io);
     var it = dir.iterate();
     while (it.next(cmd.io) catch null) |entry| {
@@ -150,6 +172,9 @@ pub fn appStats(_: cmd.Invocation, output: []u8) ![]const u8 {
         }
     }.of;
 
+    // which tab each process belongs to: a sidecar's own processes, else the app
+    const sidecars = plugins.sidecarPids(a) catch &.{};
+
     var ticks: u64 = 0;
     var rss_pages: u64 = 0;
     var rows: std.ArrayList(Row) = .empty;
@@ -160,7 +185,7 @@ pub fn appStats(_: cmd.Invocation, output: []u8) ![]const u8 {
         if (!inside[i]) continue;
         ticks += p.ticks;
         rss_pages += p.rss_pages;
-        // this process's CPU since the last reading: its ticks minus the ticks it had then (0 when it is new)
+        // this process's CPU since the previous reading: its ticks minus the ticks it had then (0 when it is new)
         var before: ?u64 = null;
         for (last_pids[0..last_pid_count], last_pid_ticks[0..last_pid_count]) |lp, lt| {
             if (lp == p.pid) before = lt;
@@ -171,10 +196,15 @@ pub fn appStats(_: cmd.Invocation, output: []u8) ![]const u8 {
         members += 1;
         var comm_buf: [64]u8 = undefined;
         const comm = readProc(std.fmt.allocPrint(a, "/proc/{d}/comm", .{p.pid}) catch "", &comm_buf) orelse "";
-        const name = std.mem.trimEnd(u8, comm, "\n");
+        // the name is copied out: `comm` points into a buffer of this iteration
+        const name = a.dupe(u8, std.mem.trimEnd(u8, comm, "\n")) catch "?";
         rows.append(a, .{
             .pid = p.pid,
+            .ppid = p.ppid,
             .name = if (name.len > 0) name else "?",
+            .exe = exePath(a, p.pid),
+            .cmd = commandLine(a, p.pid, 240),
+            .group = groupOf(p.pid, procs[0..count], sidecars, self_pid),
             .cpu = share(used, seconds, cores),
             .memBytes = p.rss_pages * std.heap.pageSize(),
         }) catch {};
@@ -189,23 +219,72 @@ pub fn appStats(_: cmd.Invocation, output: []u8) ![]const u8 {
     @memcpy(last_pids[0..last_pid_count], pid_list[0..last_pid_count]);
     @memcpy(last_pid_ticks[0..last_pid_count], pid_ticks[0..last_pid_count]);
 
-    // the busiest first (by CPU, then memory), the first few only
-    std.mem.sort(Row, rows.items, {}, struct {
-        fn busier(_: void, x: Row, y: Row) bool {
-            if (x.cpu != y.cpu) return x.cpu > y.cpu;
-            return x.memBytes > y.memBytes;
-        }
-    }.busier);
-    const listed = rows.items[0..@min(rows.items.len, max_listed)];
-
-    const page: u64 = std.heap.pageSize();
-    return cmd.json(output, .{
+    return .{
         .cpu = cpu,
-        .memBytes = rss_pages * page,
+        .memBytes = rss_pages * std.heap.pageSize(),
         .memTotal = memTotalBytes(),
         .processes = members,
+        .rows = rows.items,
+    };
+}
+
+/// The tab a process belongs to: the id of the sidecar it runs under, else "app". Climbs the parents until one of
+/// them is a sidecar or the app itself (a bounded number of steps, so a broken chain ends quietly).
+fn groupOf(pid: i32, procs: []const Proc, sidecars: []const plugins.SidecarPid, self_pid: i32) []const u8 {
+    var cur = pid;
+    var steps: usize = 0;
+    while (steps < 64) : (steps += 1) {
+        if (cur == self_pid) return "app";
+        for (sidecars) |sc| {
+            if (sc.pid == cur) return sc.id;
+        }
+        var parent: ?i32 = null;
+        for (procs) |p| {
+            if (p.pid == cur) parent = p.ppid;
+        }
+        cur = parent orelse return "app";
+    }
+    return "app";
+}
+
+/// The app's CPU and memory, and the busiest of its processes (for the hover on the title bar).
+pub fn appStats(_: cmd.Invocation, output: []u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(cmd.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = (try sample(a)) orelse return cmd.fail(output, "no /proc");
+    std.mem.sort(Row, s.rows, {}, busier);
+    const listed = s.rows[0..@min(s.rows.len, max_hover)];
+    return cmd.json(output, .{
+        .cpu = s.cpu,
+        .memBytes = s.memBytes,
+        .memTotal = s.memTotal,
+        .processes = s.processes,
         .procs = listed,
     });
+}
+
+/// Every process of the app, with its parent, its tab, its command line and numbers (the process view builds the
+/// tree from the parents).
+pub fn appTree(_: cmd.Invocation, output: []u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(cmd.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = (try sample(a)) orelse return cmd.fail(output, "no /proc");
+    std.mem.sort(Row, s.rows, {}, busier);
+    const listed = s.rows[0..@min(s.rows.len, max_listed)];
+    return cmd.json(output, .{
+        .cpu = s.cpu,
+        .memBytes = s.memBytes,
+        .memTotal = s.memTotal,
+        .processes = s.processes,
+        .procs = listed,
+    });
+}
+
+pub fn busier(_: void, x: Row, y: Row) bool {
+    if (x.cpu != y.cpu) return x.cpu > y.cpu;
+    return x.memBytes > y.memBytes;
 }
 
 /// MemTotal from /proc/meminfo, in bytes (0 when it cannot be read).

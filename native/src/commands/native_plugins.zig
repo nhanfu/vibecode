@@ -23,11 +23,20 @@ const InitFn = *const fn (*const Host) callconv(.c) c_int;
 const OpenFn = *const fn ([*c][*c]u8) callconv(.c) c_int;
 const FrameFn = *const fn (f64, f64, f64, f64, c_int) callconv(.c) void;
 
+/// The host functions a native shell provides (native/ui). The page-based app leaves them null and uses the
+/// zero-native window's overlay and page instead.
+pub const OverlayFn = *const fn () callconv(.c) ?*anyopaque;
+pub const EvalFn = *const fn ([*c]const u8) callconv(.c) void;
+pub var shell_overlay: ?OverlayFn = null;
+pub var shell_eval: ?EvalFn = null;
+
 fn overlayForPlugin() callconv(.c) ?*anyopaque {
+    if (shell_overlay) |f| return f();
     return zero_native_gtk_app_overlay();
 }
 
 fn evalForPlugin(script: [*c]const u8) callconv(.c) void {
+    if (shell_eval) |f| return f(script);
     zero_native_gtk_app_eval(script);
 }
 
@@ -92,4 +101,20 @@ pub fn frame(invocation: cmd.Invocation, output: []u8) ![]const u8 {
     const lib = loaded.getPtr(args.id) orelse return cmd.fail(output, "the panel is not open");
     lib.frame(args.x, args.y, args.width, args.height, @intFromBool(args.visible));
     return cmd.json(output, null);
+}
+
+/// Opens a plugin's panel from a host that is not the page: the library is loaded on first use, and the panel is
+/// created with `command` (empty: the user's shell). Errors are returned, not written to a page.
+pub fn openNative(a: std.mem.Allocator, id: []const u8, command: []const []const u8) !void {
+    const lib = try load(a, id);
+    const argv = try a.alloc([*c]u8, command.len + 1);
+    for (command, 0..) |part, i| argv[i] = (try a.dupeZ(u8, part)).ptr;
+    argv[command.len] = null;
+    if (lib.open(argv.ptr) != 0) return error.PanelFailed;
+}
+
+/// Places an opened plugin's panel over the window at (x, y) with the size, in CSS pixels.
+pub fn frameNative(id: []const u8, x: f64, y: f64, width: f64, height: f64, visible: bool) void {
+    const lib = loaded.getPtr(id) orelse return;
+    lib.frame(x, y, width, height, @intFromBool(visible));
 }

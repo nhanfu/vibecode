@@ -26,7 +26,7 @@ const PackageTarget = enum {
     linux,
 };
 
-const default_zero_native_path ="../node_modules/zero-native";
+const default_zero_native_path = "vendor/zero-native";
 const app_exe_name = "zn-probe";
 
 pub fn build(b: *std.Build) void {
@@ -94,6 +94,20 @@ pub fn build(b: *std.Build) void {
     });
     linkPlatform(b, target, app_mod, exe, selected_platform, web_engine, zero_native_path, cef_dir, cef_auto_install);
     b.installArtifact(exe);
+
+    // The native UI (GTK4, no webview): `zig build ui` builds it, `zig build run-ui` starts it.
+    const bridge_mod = localModule(b, target, optimize, "src/ui_bridge.zig");
+    bridge_mod.addImport("zero-native", zero_native_mod);
+    const ui_mod = localModule(b, target, optimize, "ui/src/main.zig");
+    ui_mod.addImport("ui_bridge", bridge_mod);
+    ui_mod.addCSourceFile(.{ .file = b.path("ui/src/ui_gtk.c"), .flags = &.{ "-std=c11", "-Wno-deprecated-declarations" } });
+    ui_mod.linkSystemLibrary("gtk4", .{});
+    ui_mod.link_libc = true;
+    const ui_exe = b.addExecutable(.{ .name = "vibe-ui", .root_module = ui_mod });
+    const ui_step = b.step("ui", "Build the native UI (GTK4)");
+    ui_step.dependOn(&b.addInstallArtifact(ui_exe, .{}).step);
+    const run_ui = b.addRunArtifact(ui_exe);
+    b.step("run-ui", "Run the native UI (GTK4)").dependOn(&run_ui.step);
 
     const frontend_install = b.addSystemCommand(&.{ "bun", "install", "--cwd", ".." });
     const frontend_install_step = b.step("frontend-install", "Install frontend dependencies");

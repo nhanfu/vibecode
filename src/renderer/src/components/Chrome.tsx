@@ -8,7 +8,7 @@ import type { AppStats } from '../../../shared/types'
 /* ================================ Title bar ================================ */
 
 /** Empty parts of the title bar move the window (the drop-down stays pinned to the top edge). */
-const NO_DRAG = 'button, input, a, kbd, .menu, .win-controls'
+const NO_DRAG = 'button, input, a, kbd, .menu, .win-controls, .res-meter'
 // A double-click is handled here (e.detail === 2), not in onDoubleClick: once the first click
 // has started a native drag, Windows maximizes on the second click by itself, and a separate
 // dblclick handler then toggled it straight back — the window flickered and the
@@ -38,7 +38,7 @@ export function TitleBar(): React.JSX.Element {
 /** Segments in the status bars, and the share one segment stands for. */
 const SEGMENTS = 10
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`
   return `${Math.round(bytes / 1024 ** 2)} MB`
 }
@@ -74,7 +74,7 @@ function ResourceMeter(): React.JSX.Element {
       <span className="res-text">
         {stats ? `${cpu.toFixed(0)}% · ${formatBytes(stats.memBytes)}` : '…'}
       </span>
-      {hovered && stats && <ProcessDetails stats={stats} />}
+      {hovered && (stats ? <ProcessDetails stats={stats} /> : <div className="menu res-pop">Measuring…</div>)}
     </div>
   )
 }
