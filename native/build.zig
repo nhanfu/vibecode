@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
     });
     ui_mod.addImport("ui_bridge", bridge_mod);
     const c_flags: []const []const u8 = &.{ "-std=c11", "-Wno-deprecated-declarations" };
-    ui_mod.addCSourceFiles(.{ .root = b.path("ui/src"), .files = &.{ "ui_gtk.c", "manager.c", "json.c" }, .flags = c_flags });
+    ui_mod.addCSourceFiles(.{ .root = b.path("ui/src"), .files = &.{ "ui_gtk.c", "manager.c", "json.c", "keys.c" }, .flags = c_flags });
     ui_mod.linkSystemLibrary("gtk4", .{});
     ui_mod.linkSystemLibrary("webkitgtk-6.0", .{});
 
