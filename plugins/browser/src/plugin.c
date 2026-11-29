@@ -55,6 +55,7 @@ typedef struct Tab {
   gboolean active, hovered, sep_right, pinned;
   double sel_mix;                   /* 0 = inactive look, 1 = active look; eased by a tick callback */
   guint sel_tick;                   /* the tick callback id while the fade runs, else 0 */
+  int drop_edge;                    /* a tab is being dragged over the strip: 1 = marker at this tab's left edge, 2 = right */
   gboolean was_loading;             /* the load state last seen: a progress tick does not change it */
   GtkWidget *menu_pop;              /* the open right-click menu of this tab, or NULL */
   char *tls_uri;                    /* the page that failed TLS, for "Continue anyway" */
@@ -1765,6 +1766,11 @@ static void draw_tab(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer d
     cairo_close_path(cr);
     cairo_fill(cr);
   }
+  if (t->drop_edge) { /* where the dragged tab would go */
+    set_hex(cr, tab_color("#1a73e8", "#8ab4f8"));
+    cairo_rectangle(cr, t->drop_edge == 1 ? 0 : w - 3, h * 0.18, 3, h * 0.64);
+    cairo_fill(cr);
+  }
   if (t->sep_right) {
     set_hex(cr, tab_color("#c4c7cc", "#5f6368"));
     cairo_rectangle(cr, w - 1, h * 0.28, 1, h * 0.44);
@@ -1881,23 +1887,55 @@ static void tab_move(Tab *t, guint to) {
   refresh_tab_flags();
 }
 
+/* The index a tab dropped at x (in the tab row's coordinates) would take. */
+static guint strip_target_at(double x, double y) {
+  graphene_point_t at = GRAPHENE_POINT_INIT((float)x, (float)y), at_strip;
+  if (gtk_widget_compute_point(tabrow_widget, strip, &at, &at_strip)) x = at_strip.x;
+  guint target = 0;
+  for (guint i = 0; i < tabs->len; i++) {
+    GtkWidget *w = tab_at(i)->tabw;
+    graphene_point_t p = GRAPHENE_POINT_INIT(0, 0), out;
+    if (gtk_widget_compute_point(w, strip, &p, &out) && x > out.x + gtk_widget_get_width(w) / 2.0) target = i + 1;
+  }
+  return target;
+}
+
+static void drop_marker_clear(void) {
+  for (guint i = 0; tabs && i < tabs->len; i++) {
+    Tab *t = tab_at(i);
+    if (t->drop_edge) { t->drop_edge = 0; if (t->shape) gtk_widget_queue_draw(t->shape); }
+  }
+}
+
+static GdkDragAction on_strip_motion(GtkDropTarget *dt, double x, double y, gpointer data) {
+  (void)dt; (void)data;
+  if (!tabs || tabs->len == 0) return 0;
+  guint target = strip_target_at(x, y);
+  drop_marker_clear();
+  Tab *m = target < tabs->len ? tab_at(target) : tab_at(tabs->len - 1);
+  m->drop_edge = target < tabs->len ? 1 : 2;
+  if (m->shape) gtk_widget_queue_draw(m->shape);
+  return GDK_ACTION_MOVE;
+}
+
+static void on_strip_leave(GtkDropTarget *dt, gpointer data) { (void)dt; (void)data; drop_marker_clear(); }
+
+static void tab_drag_begin(GtkDragSource *src, GdkDrag *drag, gpointer data) {
+  (void)drag;
+  Tab *t = data;
+  GdkPaintable *pt = gtk_widget_paintable_new(t->tabw); /* the tab itself follows the pointer */
+  gtk_drag_source_set_icon(src, pt, gtk_widget_get_width(t->tabw) / 2, gtk_widget_get_height(t->tabw) / 2);
+  g_object_unref(pt);
+}
+
 static gboolean on_strip_drop(GtkDropTarget *dt, const GValue *value, double x, double y, gpointer data) {
   (void)dt; (void)y; (void)data;
   if (!G_VALUE_HOLDS_STRING(value)) return FALSE;
   /* Any text can be dropped here (a selection from a page, a link): only the address of one of our tabs counts. */
   Tab *t = (Tab *)(gsize)g_ascii_strtoull(g_value_get_string(value), NULL, 16);
   if (!tab_valid(t)) return FALSE;
-  /* the drop target is the whole row: x is in its coordinates, the tabs are measured in the strip's */
-  graphene_point_t at = GRAPHENE_POINT_INIT((float)x, (float)y), at_strip;
-  if (gtk_widget_compute_point(tabrow_widget, strip, &at, &at_strip)) x = at_strip.x;
-  guint target = 0;
-  for (guint i = 0; i < tabs->len; i++) {
-    GtkWidget *w = tab_at(i)->tabw;
-    graphene_point_t p = GRAPHENE_POINT_INIT(0, 0);
-    graphene_point_t out;
-    if (gtk_widget_compute_point(w, strip, &p, &out) && x > out.x + gtk_widget_get_width(w) / 2.0) target = i + 1;
-  }
-  tab_move(t, target);
+  drop_marker_clear();
+  tab_move(t, strip_target_at(x, y));
   return TRUE;
 }
 
@@ -1985,6 +2023,7 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
   GtkDragSource *drag = gtk_drag_source_new();
   gtk_drag_source_set_actions(drag, GDK_ACTION_MOVE);
   g_signal_connect(drag, "prepare", G_CALLBACK(tab_drag_prepare), t);
+  g_signal_connect(drag, "drag-begin", G_CALLBACK(tab_drag_begin), t);
   gtk_widget_add_controller(t->tabw, GTK_EVENT_CONTROLLER(drag));
   gtk_box_append(GTK_BOX(strip), t->tabw);
   relayout_tabs();
@@ -3109,6 +3148,8 @@ static GtkWidget *build_ui(void) {
   GtkDropTarget *drop_target = NULL;
   GtkDropTarget *drop = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
   g_signal_connect(drop, "drop", G_CALLBACK(on_strip_drop), NULL);
+  g_signal_connect(drop, "motion", G_CALLBACK(on_strip_motion), NULL);
+  g_signal_connect(drop, "leave", G_CALLBACK(on_strip_leave), NULL);
   drop_target = drop;
   strip_scroll = gtk_scrolled_window_new();
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(strip_scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
