@@ -418,3 +418,13 @@ without scheme, "www." and closing slash); inline completion adds the rest of th
 while the text grows (Backspace removes it); suggestions start from the first character.
 Not checked with a real keyboard: Backspace over the selection, and Enter taking the completed address.
 Left: C1 ">>" menu and reorder, C3, C4, C5.
+
+### 10.12 New Tab page like Google's start page
+The empty tab (`vibe:newtab`) shows the Google word in its colours (the engine's name for the others), the search box with
+the engine named in it, and up to eight tiles: the sites visited most (last 4000 history entries, by host, front page),
+or the bookmarks when there is no history. Each tile carries a thumbnail: 1.8 s after a page has loaded in the current,
+non-private tab a screenshot is taken, scaled to 320 px wide and kept as `<data>/thumbs/<sha1 of host>.jpg` (once a
+day per site, about 5 KB each); tiles without one show the first letter. The thumbnails go into the page as data URIs.
+Checked with screenshots (4 sites). Not done: removing a tile, pinning a tile, a tile for "add shortcut".
+The address bar's entry is also centred vertically (a report of its placeholder being clipped at the top could not be
+reproduced here; it may depend on the desktop's fonts or scale).

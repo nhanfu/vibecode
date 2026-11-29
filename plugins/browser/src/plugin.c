@@ -11,6 +11,8 @@
 #include <dlfcn.h>
 #include <gtk/gtk.h>
 #include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <cairo.h>
 #include <math.h>
 #include <stdio.h>
@@ -385,7 +387,7 @@ static const char *PAGE_STYLE =
   "html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}\n"
   ".wrap{max-width:760px;margin:0 auto;padding:48px 24px 64px}\n"
   ".wide{max-width:980px}\n"
-  ".ntp{padding-top:14vh}\n"
+  ".ntp{padding-top:12vh;max-width:820px}\n"
   "h1{font-size:22px;font-weight:400;margin:0 0 20px}\n"
   "h2{font-size:13px;font-weight:500;color:var(--mut);margin:28px 0 10px}\n"
   "a{color:var(--fg);text-decoration:none}\n"
@@ -394,11 +396,16 @@ static const char *PAGE_STYLE =
   ".search input,.filter{flex:1;border:0;background:transparent;font-size:15px;color:var(--fg);outline:none;\n"
   "  font-family:inherit;padding:8px 4px}\n"
   ".filter{border-radius:18px;background:var(--hover);padding:9px 16px;max-width:360px}\n"
-  ".tiles{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;margin-top:36px}\n"
-  ".tile{width:112px;padding:14px 8px;border-radius:12px;background:var(--card);text-align:center}\n"
+  ".tiles{display:flex;flex-wrap:wrap;gap:16px;justify-content:center;margin:40px auto 0;max-width:760px}\n"
+  ".tile{width:168px;padding:8px;border-radius:12px;background:var(--card);text-align:center}\n"
+  ".logo{text-align:center;font:500 76px/1 'Product Sans',Arial,sans-serif;letter-spacing:-2px;margin:0 0 30px}\n"
+  ".logo i{font-style:normal}\n"
+  ".shot{display:flex;align-items:center;justify-content:center;width:100%;height:104px;border-radius:8px;overflow:hidden;\n"
+  "  background:var(--line);margin-bottom:8px}\n"
+  ".shot img{width:100%;height:100%;object-fit:cover;object-position:top}\n"
   ".tile:hover{background:var(--line)}\n"
-  ".ava{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:50%;\n"
-  "  background:var(--line);font-size:17px;font-weight:500;margin-bottom:8px}\n"
+  ".ava{display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;border-radius:50%;\n"
+  "  background:var(--hover);font-size:20px;font-weight:500}\n"
   ".tt{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}\n"
   ".list{list-style:none;padding:0;margin:0 0 8px;border-top:1px solid var(--line)}\n"
   ".list li{display:flex;align-items:center;gap:12px;padding:10px 8px;border-bottom:1px solid var(--line)}\n"
@@ -479,6 +486,120 @@ static void append_link_row(GString *o, Item *it, const char *extra) {
   g_string_append(o, "</li>");
 }
 
+static gboolean tab_valid(Tab *t);
+
+/* ---- thumbnails of the sites visited most, for the New Tab page ----
+ * After a page has loaded (not in a private tab) its picture is kept, small, in the data folder: one per site. */
+
+static char *thumb_path(const char *host) {
+  const char *dir = browser_data_dir();
+  if (!dir || !host) return NULL;
+  char *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA1, host, -1);
+  char *p = g_strdup_printf("%s/thumbs/%s.jpg", dir, sum);
+  g_free(sum);
+  return p;
+}
+
+typedef struct { Tab *tab; char *uri; char *host; char *png; } ThumbReq;
+
+static void thumb_free(ThumbReq *r) {
+  g_free(r->uri); g_free(r->host); g_free(r->png);
+  g_free(r);
+}
+
+static void thumb_done(void *user, gboolean ok) {
+  ThumbReq *r = user;
+  char *dst = ok ? thumb_path(r->host) : NULL;
+  if (dst) {
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(r->png, 320, -1, TRUE, NULL);
+    if (pb) {
+      char *dir = g_path_get_dirname(dst);
+      g_mkdir_with_parents(dir, 0700);
+      g_free(dir);
+      if (!gdk_pixbuf_save(pb, dst, "jpeg", NULL, "quality", "70", NULL)) g_remove(dst);
+      g_object_unref(pb);
+    }
+  }
+  g_free(dst);
+  g_remove(r->png);
+  thumb_free(r);
+}
+
+/* The page must still be there, and the same, a moment after it loaded (it is drawn by then). */
+static gboolean thumb_timeout(gpointer data) {
+  ThumbReq *r = data;
+  if (!tab_valid(r->tab) || r->tab != cur || r->tab->priv || g_strcmp0(view_uri(r->tab->view), r->uri) != 0 || !panel_shown) {
+    thumb_free(r);
+    return G_SOURCE_REMOVE;
+  }
+  const char *dir = browser_data_dir();
+  r->png = dir ? g_strdup_printf("%s/thumb-%u.png", dir, g_random_int()) : NULL;
+  if (!r->png) { thumb_free(r); return G_SOURCE_REMOVE; }
+  engine_view_screenshot(r->tab->view, r->png, thumb_done, r);
+  return G_SOURCE_REMOVE;
+}
+
+static void thumb_schedule(Tab *t, const char *uri) {
+  if (t->priv || !(g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) return;
+  char *host = host_of(uri);
+  char *path = thumb_path(host);
+  gboolean fresh = FALSE;
+  if (path) {
+    GStatBuf st;
+    fresh = g_stat(path, &st) == 0 && g_get_real_time() / G_USEC_PER_SEC - st.st_mtime < 24 * 3600; /* once a day is enough */
+    g_free(path);
+  }
+  if (!host || fresh) { g_free(host); return; }
+  ThumbReq *r = g_new0(ThumbReq, 1);
+  r->tab = t; r->uri = g_strdup(uri); r->host = host;
+  g_timeout_add(1800, thumb_timeout, r);
+}
+
+typedef struct { char *host, *url, *title; int n; } Site;
+static void site_free(gpointer p) { Site *s = p; g_free(s->host); g_free(s->url); g_free(s->title); g_free(s); }
+static gint site_cmp(gconstpointer a, gconstpointer b) { return (*(Site *const *)b)->n - (*(Site *const *)a)->n; }
+
+/* The sites visited most, over the last part of the history: at most max, the most visited first. */
+static GPtrArray *most_visited(guint max) {
+  GHashTable *by = g_hash_table_new(g_str_hash, g_str_equal);
+  GPtrArray *all = g_ptr_array_new_with_free_func(site_free);
+  GPtrArray *h = history_items();
+  guint from = h->len > 4000 ? h->len - 4000 : 0;
+  for (guint i = h->len; i-- > from;) {
+    Item *it = g_ptr_array_index(h, i);
+    if (!(g_str_has_prefix(it->url, "http://") || g_str_has_prefix(it->url, "https://"))) continue;
+    char *host = host_of(it->url);
+    if (!host) continue;
+    Site *s = g_hash_table_lookup(by, host);
+    if (s) { s->n++; g_free(host); continue; }
+    s = g_new0(Site, 1);
+    s->host = host; s->n = 1;
+    const char *sl = strstr(it->url, "://") + 3;
+    s->url = g_strndup(it->url, (gsize)(sl + strcspn(sl, "/?#") - it->url)); /* the site's front page */
+    s->title = g_strdup(it->title && it->title[0] ? it->title : host);
+    g_hash_table_insert(by, s->host, s);
+    g_ptr_array_add(all, s);
+  }
+  g_hash_table_destroy(by);
+  g_ptr_array_sort(all, site_cmp);
+  if (all->len > max) g_ptr_array_set_size(all, max);
+  return all;
+}
+
+static char *thumb_data_uri(const char *host) {
+  char *path = thumb_path(host), *data = NULL;
+  gsize len = 0;
+  char *uri = NULL;
+  if (path && g_file_get_contents(path, &data, &len, NULL) && len > 0) {
+    char *b64 = g_base64_encode((const guchar *)data, len);
+    uri = g_strconcat("data:image/jpeg;base64,", b64, NULL);
+    g_free(b64);
+  }
+  g_free(data);
+  g_free(path);
+  return uri;
+}
+
 static char *page_html(const char *name, const char *query) {
   GString *o = g_string_new(look_dark ? "<!doctype html><html data-theme='dark'><head><meta charset='utf-8'>"
                                         "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='color-scheme' content='light dark'>"
@@ -495,29 +616,55 @@ static char *page_html(const char *name, const char *query) {
   g_string_append_printf(o, "<title>%s</title><style>%s</style></head><body><div class='%s'>", title_text, PAGE_STYLE, wrap);
 
   if (g_strcmp0(name, "newtab") == 0) {
-    g_string_append(o, "<form class='search' action='vibe:search' method='get'>"
-                       "<input type='text' name='q' placeholder='Search Google or type a URL'></form>");
-    GPtrArray *bm = bookmark_items();
-    if (bm->len) {
-      g_string_append(o, "<div class='tiles'>");
-      for (guint i = bm->len; i-- > 0;) {
+    char *eng = setting_string("search-engine", "google");
+    const char *engname = g_strcmp0(eng, "duckduckgo") == 0 ? "DuckDuckGo" : g_strcmp0(eng, "bing") == 0 ? "Bing" : "Google";
+    g_free(eng);
+    if (strcmp(engname, "Google") == 0) { /* the word, in the four colours, as the start page of Google has it */
+      g_string_append(o, "<div class='logo'><i style='color:#4285f4'>G</i><i style='color:#ea4335'>o</i><i style='color:#fbbc05'>o</i>"
+                         "<i style='color:#4285f4'>g</i><i style='color:#34a853'>l</i><i style='color:#ea4335'>e</i></div>");
+    } else {
+      g_string_append_printf(o, "<div class='logo'><i>%s</i></div>", engname);
+    }
+    g_string_append_printf(o, "<form class='search' action='vibe:search' method='get'>"
+                       "<input type='text' name='q' placeholder='Search %s or type a URL'></form>", engname);
+    GPtrArray *sites = most_visited(8);
+    if (sites->len == 0) { /* nothing visited yet: the bookmarks */
+      GPtrArray *bm = bookmark_items();
+      for (guint i = bm->len; i-- > 0 && sites->len < 8;) {
         Item *it = g_ptr_array_index(bm, i);
-        const char *label = it->title[0] ? it->title : it->url;
-        char *first = g_utf8_substring(label, 0, 1);
+        Site *st = g_new0(Site, 1);
+        char *host = host_of(it->url);
+        st->host = host ? host : g_strdup(it->url);
+        st->url = g_strdup(it->url);
+        st->title = g_strdup(it->title[0] ? it->title : it->url);
+        g_ptr_array_add(sites, st);
+      }
+    }
+    if (sites->len) {
+      g_string_append(o, "<div class='tiles'>");
+      for (guint i = 0; i < sites->len; i++) {
+        Site *st = g_ptr_array_index(sites, i);
+        char *first = g_utf8_substring(st->title, 0, 1);
         char *up = g_utf8_strup(first, -1);
+        char *img = thumb_data_uri(st->host);
         g_string_append(o, "<a class='tile' href='");
-        append_escaped(o, it->url);
-        g_string_append(o, "'><span class='ava'>");
-        append_escaped(o, up);
+        append_escaped(o, st->url);
+        g_string_append(o, "'><span class='shot'>");
+        if (img) {
+          g_string_append_printf(o, "<img src='%s' alt=''>", img);
+        } else {
+          g_string_append(o, "<span class='ava'>");
+          append_escaped(o, up);
+          g_string_append(o, "</span>");
+        }
         g_string_append(o, "</span><span class='tt'>");
-        append_escaped(o, label);
+        append_escaped(o, st->title);
         g_string_append(o, "</span></a>");
-        g_free(first);
-        g_free(up);
-        if (bm->len - i >= 10) break;
+        g_free(img); g_free(first); g_free(up);
       }
       g_string_append(o, "</div>");
     }
+    g_ptr_array_free(sites, TRUE);
   } else if (g_strcmp0(name, "downloads") == 0) {
     g_string_append(o, "<h1>Downloads</h1>");
     if (!done_downloads || done_downloads->len == 0) {
@@ -1287,6 +1434,7 @@ static void on_load_changed(void *user, EngineView *v, gboolean loading, double 
   if (!loading) {
     const char *uri = view_uri(v);
     if (!t->priv && *uri && !uri_is_internal(uri) && strcmp(uri, "about:blank") != 0) history_add(uri, view_title(v));
+    if (!t->priv && *uri && t == cur) thumb_schedule(t, uri);
     if (t->pinned) save_pinned();
   }
   tab_refresh_strip(t);
@@ -2853,6 +3001,7 @@ static GtkWidget *build_ui(void) {
   gtk_widget_set_tooltip_text(lock_btn, "Site settings");
   entry = gtk_entry_new();
   gtk_widget_add_css_class(entry, "vb-omni-entry");
+  gtk_widget_set_valign(entry, GTK_ALIGN_CENTER);
   update_placeholder();
   gtk_widget_set_hexpand(entry, TRUE);
   g_signal_connect(entry, "activate", G_CALLBACK(on_entry_activate), NULL);
