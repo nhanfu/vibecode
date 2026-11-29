@@ -410,6 +410,8 @@ static const char *PAGE_STYLE =
   "  background:var(--line);margin-bottom:8px}\n"
   ".shot img{width:100%;height:100%;object-fit:cover;object-position:top}\n"
   ".tile:hover{background:var(--line)}\n"
+  ".addurl{width:100%;border:0;background:transparent;color:var(--fg);text-align:center;font:inherit;font-size:13px;outline:none}\n"
+  ".tile.add{margin:0}\n"
   ".ava{display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;border-radius:50%;\n"
   "  background:var(--hover);font-size:20px;font-weight:500}\n"
   ".tt{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}\n"
@@ -572,6 +574,20 @@ static gint site_cmp(gconstpointer a, gconstpointer b) { return (*(Site *const *
 static GPtrArray *most_visited(guint max) {
   GHashTable *by = g_hash_table_new(g_str_hash, g_str_equal);
   GPtrArray *all = g_ptr_array_new_with_free_func(site_free);
+  { /* the shortcuts the user added come first */
+    char **custom = host_list_get("ntp-custom");
+    for (int i = 0; custom && custom[i]; i++) {
+      char *host = host_of(custom[i]);
+      if (!host || g_hash_table_contains(by, host) || host_list_has("ntp-hidden", host)) { g_free(host); continue; }
+      Site *s = g_new0(Site, 1);
+      s->host = host; s->n = 1000000 - i;
+      s->url = g_strdup(custom[i]);
+      s->title = g_strdup(host);
+      g_hash_table_insert(by, s->host, s);
+      g_ptr_array_add(all, s);
+    }
+    g_strfreev(custom);
+  }
   GPtrArray *h = history_items();
   guint from = h->len > 4000 ? h->len - 4000 : 0;
   for (guint i = h->len; i-- > from;) {
@@ -741,7 +757,7 @@ static char *page_html(const char *name, const char *query) {
         g_ptr_array_add(sites, st);
       }
     }
-    if (sites->len) {
+    {
       g_string_append(o, "<div class='tiles'>");
       for (guint i = 0; i < sites->len; i++) {
         Site *st = g_ptr_array_index(sites, i);
@@ -765,6 +781,10 @@ static char *page_html(const char *name, const char *query) {
         g_free(eh);
         g_free(img); g_free(first); g_free(up);
       }
+      g_string_append(o, "<div class='tilew'><form class='tile add' action='vibe:action' method='get'>"
+                         "<input type='hidden' name='do' value='ntp-add'><input type='hidden' name='then' value='newtab'>"
+                         "<span class='shot'><span class='ava'>+</span></span>"
+                         "<input class='addurl' type='text' name='url' placeholder='Add shortcut' aria-label='Add shortcut: type an address'></form></div>");
       g_string_append(o, "</div>");
     }
     g_ptr_array_free(sites, TRUE);
@@ -1747,8 +1767,23 @@ static gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user
       update_placeholder();
     } else if (g_strcmp0(act, "ntp-reset") == 0) {
       host_list_clear("ntp-hidden");
+    } else if (g_strcmp0(act, "ntp-add") == 0 && url && *url) {
+      char *full = to_url(url);
+      char *h = full ? host_of(full) : NULL;
+      if (h && (g_str_has_prefix(full, "http://") || g_str_has_prefix(full, "https://"))) {
+        host_list_set("ntp-hidden", h, FALSE); /* bring it back if it was removed */
+        host_list_set("ntp-custom", full, TRUE);
+      }
+      g_free(h); g_free(full);
     } else if (g_strcmp0(act, "ntp-hide") == 0 && url) {
       host_list_set("ntp-hidden", url, TRUE);
+      char **custom = host_list_get("ntp-custom"); /* a shortcut of the user's goes for good */
+      for (int i = 0; custom && custom[i]; i++) {
+        char *h = host_of(custom[i]);
+        if (g_strcmp0(h, url) == 0) host_list_set("ntp-custom", custom[i], FALSE);
+        g_free(h);
+      }
+      g_strfreev(custom);
     } else if (g_strcmp0(act, "ntp-bg") == 0 && val) {
       setting_set_bool("ntp-bg", g_strcmp0(val, "1") == 0);
       if (g_strcmp0(val, "1") == 0) g_timeout_add(100, bg_refresh_timeout, NULL);

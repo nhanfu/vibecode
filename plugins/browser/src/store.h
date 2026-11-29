@@ -22,6 +22,7 @@ void setting_set_bool(const char *key, gboolean value);
 gboolean host_list_has(const char *list, const char *host);
 void host_list_set(const char *list, const char *host, gboolean on);
 void host_list_clear(const char *list);
+char **host_list_get(const char *list); /* a copy of the entries (NULL-terminated; g_strfreev), or NULL */
 
 /* History, newest last. The array is owned by the store. */
 void history_add(const char *url, const char *title);
