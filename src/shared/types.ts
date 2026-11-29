@@ -3,6 +3,24 @@
 export type WindowMode = 'window' | 'dropdown'
 export type ThemePref = 'system' | 'light' | 'dark' | 'blue'
 
+/** The app's own processes and the ones it started: CPU share of the whole machine (0–100), resident memory. */
+/** One process of the app: its own CPU share of the whole machine, and its resident memory. */
+export interface AppProc {
+  pid: number
+  name: string
+  cpu: number
+  memBytes: number
+}
+
+export interface AppStats {
+  cpu: number
+  memBytes: number
+  memTotal: number
+  processes: number
+  /** the busiest processes (up to 30), busiest first */
+  procs: AppProc[]
+}
+
 export interface AppSettings {
   mode: WindowMode
   hotkey: string

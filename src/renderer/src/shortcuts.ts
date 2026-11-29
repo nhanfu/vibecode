@@ -10,6 +10,12 @@ import { closeFloat, floating, focusPanel, PANEL_IDS, panelShown, showPanel, tog
 import { toggleTheme } from './actions'
 import { buildBindings, keysFor, parseJsonc, pressOf, resolve, type Binding, type Context, type KeyRule } from './keybindings'
 
+declare global {
+  interface Window {
+    __vibeFocusPanel?: (id: string) => void
+  }
+}
+
 export interface Command {
   id: string
   label: string
@@ -37,14 +43,31 @@ export const COMMANDS: Command[] = [
 
 const byId = new Map(COMMANDS.map((c) => [c.id, c]))
 
-/** The mini-app the cursor is in, else the one floating, else the last pinned one. */
+/**
+ * The native plugin (a terminal or the browser, drawn outside the page) that last took the keyboard.
+ * It tells the page itself: its focus handler calls window.__vibeFocusPanel; a click in the page clears it.
+ */
+let nativeFocus: PanelId | null = null
+window.__vibeFocusPanel = (id: string): void => {
+  nativeFocus = id as PanelId
+}
+window.addEventListener(
+  'focusin',
+  () => {
+    nativeFocus = null
+  },
+  true
+)
+
+/** The mini-app with the keyboard (in full screen, the one shown), else the one floating, else the last pinned one. */
 export function currentMiniApp(): PanelId {
   const s = st()
   if (s.fullscreen) return s.fullscreen
-  const floated = floating(s)
-  if (floated) return floated
+  if (nativeFocus && s.panelOrder.includes(nativeFocus)) return nativeFocus
   const here = (document.activeElement as HTMLElement | null)?.closest?.('.stack-panel')?.getAttribute('data-panel')
   if (here) return here as PanelId
+  const floated = floating(s)
+  if (floated) return floated
   return [...s.panelOrder].reverse().find((p) => s.pinned.includes(p)) ?? 'plugins'
 }
 

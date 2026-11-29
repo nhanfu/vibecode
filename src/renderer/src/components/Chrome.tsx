@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDownToLine, Check, Copy, Droplet, Minus, Square, Sun, Moon, X, ChevronDown, ChevronUp, Monitor } from 'lucide-react'
+import { ArrowDownToLine, Check, Copy, Cpu, Droplet, MemoryStick, Minus, Square, Sun, Moon, X, ChevronDown, ChevronUp, Monitor } from 'lucide-react'
 import { useStore } from '../store'
 import { StackBar } from './Stack'
 import { setTheme, toggleTheme, type ThemeChoice } from '../actions'
+import type { AppStats } from '../../../shared/types'
 
 /* ================================ Title bar ================================ */
 
@@ -26,9 +27,94 @@ export function TitleBar(): React.JSX.Element {
         <StackBar />
       </div>
       <div className="titlebar-right">
+        <ResourceMeter />
         <ThemeToggle />
         <WindowControls />
       </div>
+    </div>
+  )
+}
+
+/** Segments in the status bars, and the share one segment stands for. */
+const SEGMENTS = 10
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`
+  return `${Math.round(bytes / 1024 ** 2)} MB`
+}
+
+/** The app's CPU and memory: two segmented status bars with the numbers beside them. Hovering shows each process of
+ *  the app (its own and the ones it started) with its CPU and memory. Reads once a second, and only while the window
+ *  is shown, so it costs a small read of /proc and one re-render of this component. */
+function ResourceMeter(): React.JSX.Element {
+  const [stats, setStats] = useState<AppStats | null>(null)
+  const [hovered, setHovered] = useState(false)
+  useEffect(() => {
+    let alive = true
+    let timer = 0
+    const tick = async (): Promise<void> => {
+      if (document.visibilityState === 'visible') {
+        const next = await window.api.app.stats().catch(() => null)
+        if (alive && next) setStats(next)
+      }
+      if (alive) timer = window.setTimeout(() => void tick(), 1000)
+    }
+    void tick()
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
+    }
+  }, [])
+  const cpu = stats?.cpu ?? 0
+  const mem = stats && stats.memTotal > 0 ? (stats.memBytes / stats.memTotal) * 100 : 0
+  return (
+    <div className="res-meter" onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}>
+      <StatusBar icon={<Cpu size={13} />} value={cpu} />
+      <StatusBar icon={<MemoryStick size={13} />} value={mem} />
+      <span className="res-text">
+        {stats ? `${cpu.toFixed(0)}% · ${formatBytes(stats.memBytes)}` : '…'}
+      </span>
+      {hovered && stats && <ProcessDetails stats={stats} />}
+    </div>
+  )
+}
+
+/** The detail popover: each process of the app, busiest first, with its pid, CPU share and memory. */
+function ProcessDetails({ stats }: { stats: AppStats }): React.JSX.Element {
+  return (
+    <div className="menu res-pop">
+      <div className="res-head">
+        <span>Process</span>
+        <span>PID</span>
+        <span>CPU</span>
+        <span>Memory</span>
+      </div>
+      {stats.procs.map((p) => (
+        <div className="res-row" key={p.pid}>
+          <span className="res-name" title={p.name}>{p.name}</span>
+          <span>{p.pid}</span>
+          <span>{p.cpu.toFixed(1)}%</span>
+          <span>{formatBytes(p.memBytes)}</span>
+        </div>
+      ))}
+      <div className="res-foot">
+        {stats.processes} processes · CPU {stats.cpu.toFixed(1)}% of the machine · {formatBytes(stats.memBytes)} of {formatBytes(stats.memTotal)}
+      </div>
+    </div>
+  )
+}
+
+function StatusBar({ icon, value }: { icon: React.JSX.Element; value: number }): React.JSX.Element {
+  const lit = Math.round((Math.min(Math.max(value, 0), 100) / 100) * SEGMENTS)
+  const level = value >= 85 ? 'hot' : value >= 60 ? 'warm' : 'cool'
+  return (
+    <div className={`res-bar ${level}`}>
+      <span className="res-icon">{icon}</span>
+      <span className="res-segs">
+        {Array.from({ length: SEGMENTS }, (_, i) => (
+          <i key={i} className={i < lit ? 'on' : undefined} />
+        ))}
+      </span>
     </div>
   )
 }

@@ -2198,3 +2198,24 @@ kbd {
 .stack-exit-full:hover {
   background: var(--w-0f);
 }
+
+/* App CPU and memory in the title bar: two segmented status bars */
+.res-meter { position: relative; display: flex; align-items: center; gap: 12px; padding: 0 8px; cursor: default; }
+.res-text { font: 12px var(--mono); color: var(--text-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.res-bar { display: flex; align-items: center; gap: 5px; color: var(--text-dim); }
+.res-icon { display: inline-flex; }
+.res-segs { display: inline-flex; gap: 2px; }
+.res-segs i { width: 4px; height: 11px; border-radius: 1px; background: var(--border-strong); }
+.res-bar.cool .res-segs i.on { background: var(--green); }
+.res-bar.warm .res-segs i.on { background: var(--yellow); }
+.res-bar.hot .res-segs i.on { background: var(--red); }
+
+/* the detail popover under the app CPU / memory meter */
+.res-pop { top: calc(100% + 4px); right: 0; left: auto; width: 420px; max-width: 90vw; max-height: 60vh; overflow: auto; padding: 8px; font: 12px var(--mono); }
+.res-head, .res-row { display: grid; grid-template-columns: 1fr 64px 64px 84px; gap: 8px; align-items: center; padding: 3px 4px; }
+.res-head { color: var(--text-faint); border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+.res-row { color: var(--text); }
+.res-row span:not(.res-name) { text-align: right; font-variant-numeric: tabular-nums; }
+.res-head span:not(:first-child) { text-align: right; }
+.res-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.res-foot { margin-top: 6px; padding: 4px; border-top: 1px solid var(--border); color: var(--text-dim); }

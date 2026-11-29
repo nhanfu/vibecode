@@ -27,6 +27,7 @@
 
 static const vibe_host *host = NULL;
 static void *app_overlay(void) { return host ? host->app_overlay() : NULL; }
+static void app_eval(const char *script) { if (host) host->app_eval(script); }
 
 const char *browser_data_dir(void) { return host && host->abi >= 2 ? host->data_dir : NULL; }
 
@@ -43,12 +44,15 @@ typedef struct Tab {
   GtkWidget *strip_box;             /* the box in the tab strip: toggle + close */
   GtkWidget *toggle;                /* unused: the tab is strip_box */
   GtkWidget *toggle_label;
+  GtkWidget *priv_icon;             /* shield shown for private tabs */
   GtkWidget *icon;                  /* the favicon */
   GtkWidget *tabw;                  /* the tab: overlay of the drawn shape and the content */
   GtkWidget *shape;                 /* drawing area: the tab shape */
   GtkWidget *close_btn;
   GtkWidget *spinner;
-  gboolean active, hovered, sep_right;
+  gboolean active, hovered, sep_right, pinned;
+  double sel_mix;                   /* 0 = inactive look, 1 = active look; eased by a tick callback */
+  guint sel_tick;                   /* the tick callback id while the fade runs, else 0 */
   char *tls_uri;                    /* the page that failed TLS, for "Continue anyway" */
   char *tls_host;
 } Tab;
@@ -73,7 +77,7 @@ static GtkWidget *strip = NULL;
 static GtkWidget *entry = NULL;
 static GtkWidget *back_btn = NULL, *forward_btn = NULL, *reload_btn = NULL;
 static GtkWidget *lock_btn = NULL, *star_btn = NULL;
-static GtkWidget *shield_pop = NULL, *shield_ads = NULL, *shield_js = NULL, *shield_ignore = NULL;
+static GtkWidget *shield_pop = NULL, *shield_ads = NULL, *shield_js = NULL, *shield_ignore = NULL, *shield_conn = NULL;
 static GtkWidget *progress = NULL;
 static GtkWidget *find_bar = NULL, *find_entry = NULL, *find_status = NULL;
 static GtkWidget *suggest_pop = NULL, *suggest_box = NULL;
@@ -81,14 +85,22 @@ static GtkWidget *downloads_box = NULL;
 static GtkWidget *menu_pop = NULL;
 static GtkWidget *zoom_label = NULL;
 static gboolean bar_typing = FALSE;   /* the user is typing in the address bar (not the page) */
-static GtkWidget *tabrow_widget = NULL, *tabsearch_pop = NULL, *tabsearch_box = NULL;
-static const int tab_space = 72; /* the tab-search and new-tab buttons */
+static GtkWidget *tabrow_widget = NULL, *tabsearch_pop = NULL, *tabsearch_box = NULL, *strip_scroll = NULL;
+static const int tab_space = 88; /* the tab-search and new-tab buttons, and the strip padding */
 static gboolean look_dark = FALSE;
 static void refresh_tab_flags(void);
 static void relayout_tabs(void);
 static void tab_redraw_all(void);
 static void tab_update_loading(Tab *t);
 static GtkWidget *status = NULL;
+static GtkWidget *bm_bar = NULL;             /* the bookmarks bar under the toolbar */
+static void refresh_bookmarks_bar(void);
+static void save_pinned(void);
+static void on_tab_context(GtkGestureClick *g, int n, double x, double y, gpointer data);
+static const int pin_width = 36;             /* a pinned tab: its icon only */
+/* A download that finished this session, for the Downloads page (newest last). */
+typedef struct { char *name; char *path; gboolean ok; gint64 when; } DoneDl;
+static GPtrArray *done_downloads = NULL;
 
 /* ---- helpers ---- */
 
@@ -294,8 +306,8 @@ static void append_escaped(GString *out, const char *s) {
 
 static const char *PAGE_STYLE =
   ":root{--bg:#ffffff;--fg:#202124;--mut:#5f6368;--line:#dadce0;--acc:#1a73e8;--hover:#f1f3f4;--card:#f1f3f4}\n"
-  "@media (prefers-color-scheme:dark){:root{--bg:#202124;--fg:#e8eaed;--mut:#9aa0a6;--line:#3c4043;"
-  "--acc:#8ab4f8;--hover:#303134;--card:#303134}}\n"
+  ":root[data-theme=dark]{--bg:#202124;--fg:#e8eaed;--mut:#9aa0a6;--line:#3c4043;"
+  "--acc:#8ab4f8;--hover:#303134;--card:#303134}\n"
   "*{box-sizing:border-box}\n"
   "html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}\n"
   ".wrap{max-width:760px;margin:0 auto;padding:48px 24px 64px}\n"
@@ -382,20 +394,22 @@ static void append_link_row(GString *o, Item *it, const char *extra) {
 }
 
 static char *page_html(const char *name, const char *query) {
-  GString *o = g_string_new("<!doctype html><html><head><meta charset='utf-8'>"
+  GString *o = g_string_new(look_dark ? "<!doctype html><html data-theme='dark'><head><meta charset='utf-8'>"
+                            : "<!doctype html><html data-theme='light'><head><meta charset='utf-8'>"
                             "<meta name='viewport' content='width=device-width,initial-scale=1'>");
   const char *title_text = g_strcmp0(name, "newtab") == 0 ? "New Tab"
       : g_strcmp0(name, "history") == 0 ? "History"
       : g_strcmp0(name, "bookmarks") == 0 ? "Bookmarks"
       : g_strcmp0(name, "settings") == 0 ? "Settings"
+      : g_strcmp0(name, "downloads") == 0 ? "Downloads"
       : g_strcmp0(name, "tls") == 0 ? "Privacy error" : "Browser";
   const char *wrap = g_strcmp0(name, "newtab") == 0 ? "wrap ntp"
-      : g_strcmp0(name, "settings") == 0 || g_strcmp0(name, "history") == 0 ? "wrap wide" : "wrap";
+      : g_strcmp0(name, "settings") == 0 || g_strcmp0(name, "history") == 0 || g_strcmp0(name, "downloads") == 0 ? "wrap wide" : "wrap";
   g_string_append_printf(o, "<title>%s</title><style>%s</style></head><body><div class='%s'>", title_text, PAGE_STYLE, wrap);
 
   if (g_strcmp0(name, "newtab") == 0) {
     g_string_append(o, "<form class='search' action='vibe:search' method='get'>"
-                       "<input type='text' name='q' autofocus placeholder='Search Google or type a URL'></form>");
+                       "<input type='text' name='q' placeholder='Search Google or type a URL'></form>");
     GPtrArray *bm = bookmark_items();
     if (bm->len) {
       g_string_append(o, "<div class='tiles'>");
@@ -416,6 +430,20 @@ static char *page_html(const char *name, const char *query) {
         if (bm->len - i >= 10) break;
       }
       g_string_append(o, "</div>");
+    }
+  } else if (g_strcmp0(name, "downloads") == 0) {
+    g_string_append(o, "<h1>Downloads</h1>");
+    if (!done_downloads || done_downloads->len == 0) {
+      g_string_append(o, "<p style='color:var(--mut)'>No downloads finished in this session.</p>");
+    } else {
+      for (guint i = done_downloads->len; i-- > 0;) {
+        DoneDl *d = g_ptr_array_index(done_downloads, i);
+        g_string_append(o, "<div class='row'><div><span>");
+        append_escaped(o, d->name);
+        g_string_append(o, d->ok ? "</span><br><span style='color:var(--mut);font-size:12px'>" : "</span><br><span style='color:var(--mut);font-size:12px'>Failed · ");
+        append_escaped(o, d->path ? d->path : "");
+        g_string_append(o, "</span></div></div>");
+      }
     }
   } else if (g_strcmp0(name, "history") == 0) {
     g_string_append(o, "<h1>History</h1><div class='row' style='border:0;padding:0 0 12px'>"
@@ -581,8 +609,22 @@ static void on_download_progress(void *user, guint64 id, gint64 received, gint64
   g_free(name);
 }
 
+static void done_dl_free(gpointer p) {
+  DoneDl *d = p;
+  g_free(d->name);
+  g_free(d->path);
+  g_free(d);
+}
+
 static void on_download_done(void *user, guint64 id, gboolean ok, const char *path) {
   (void)user;
+  if (!done_downloads) done_downloads = g_ptr_array_new_with_free_func(done_dl_free);
+  DoneDl *d = g_new0(DoneDl, 1);
+  d->name = path ? g_path_get_basename(path) : g_strdup("download");
+  d->path = path ? g_strdup(path) : NULL;
+  d->ok = ok;
+  d->when = g_get_real_time() / G_USEC_PER_SEC;
+  g_ptr_array_add(done_downloads, d);
   DlRow *r = dl_row_for(id);
   if (!r) return;
   if (ok) {
@@ -644,10 +686,9 @@ static void on_permission(void *user, EngineView *v, EnginePermission kind, cons
 
 static void tab_refresh_strip(Tab *t) {
   char *text = title_or_url(t);
-  char *label = t->priv ? g_strdup_printf("Private · %s", text) : g_strdup(text);
-  gtk_label_set_text(GTK_LABEL(t->toggle_label), label);
-  gtk_widget_set_tooltip_text(t->strip_box, label);
-  g_free(label);
+  gtk_label_set_text(GTK_LABEL(t->toggle_label), text);
+  gtk_widget_set_visible(t->priv_icon, t->priv);
+  gtk_widget_set_tooltip_text(t->strip_box, t->priv ? "Private" : text);
   g_free(text);
 }
 
@@ -656,7 +697,22 @@ static void tab_select(Tab *t) {
   cur = t;
   gtk_stack_set_visible_child_name(GTK_STACK(stack), t->name);
   refresh_tab_flags();
-  engine_view_focus(t->view);
+  relayout_tabs(); /* the title shows only when a tab is wide enough; new tabs start with it shown */
+  /* Bring the selected tab into view when the strip scrolls (many tabs). */
+  if (strip_scroll && t->tabw) {
+    graphene_point_t p = GRAPHENE_POINT_INIT(0, 0), out;
+    if (gtk_widget_compute_point(t->tabw, strip, &p, &out)) {
+      GtkAdjustment *adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip_scroll));
+      double left = out.x, right = out.x + gtk_widget_get_width(t->tabw);
+      double value = gtk_adjustment_get_value(adj), page = gtk_adjustment_get_page_size(adj);
+      if (left < value) gtk_adjustment_set_value(adj, left);
+      else if (right > value + page) gtk_adjustment_set_value(adj, right - page);
+    }
+  }
+  /* A new tab starts in the address bar, as in Chrome; the page does not take the keyboard. */
+  const char *u = view_uri(t->view);
+  if (!u || !*u || strcmp(u, "about:blank") == 0 || strcmp(u, "vibe:newtab") == 0) gtk_widget_grab_focus(entry);
+  else engine_view_focus(t->view);
 }
 
 static void sync_toolbar(void);
@@ -685,6 +741,7 @@ static void on_load_changed(void *user, EngineView *v, gboolean loading, double 
   if (!loading) {
     const char *uri = view_uri(v);
     if (!t->priv && *uri && !uri_is_internal(uri) && strcmp(uri, "about:blank") != 0) history_add(uri, view_title(v));
+    if (t->pinned) save_pinned();
   }
   if (t == cur && progress) {
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress), loading ? fraction : 1.0);
@@ -770,6 +827,7 @@ static gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user
       apply_site_all();
     } else if (g_strcmp0(act, "unbookmark") == 0 && url) {
       bookmark_remove(url);
+      refresh_bookmarks_bar();
     } else if (g_strcmp0(act, "tls-allow") == 0 && t && t->tls_uri && t->tls_host) {
       engine_allow_certificate(t->tls_host);
       tab_load(t, t->tls_uri);
@@ -809,6 +867,11 @@ static gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user
 
 /* ---- tab shapes: drawn with cairo, so the active tab joins the toolbar with concave feet ---- */
 
+static void set_hex_a(cairo_t *cr, const char *hex, double a) {
+  unsigned r = 0, g = 0, b = 0;
+  if (sscanf(hex + 1, "%2x%2x%2x", &r, &g, &b) == 3) cairo_set_source_rgba(cr, r / 255.0, g / 255.0, b / 255.0, a);
+}
+
 static void set_hex(cairo_t *cr, const char *hex) {
   unsigned r = 0, g = 0, b = 0;
   if (sscanf(hex + 1, "%2x%2x%2x", &r, &g, &b) == 3) cairo_set_source_rgb(cr, r / 255.0, g / 255.0, b / 255.0);
@@ -816,12 +879,31 @@ static void set_hex(cairo_t *cr, const char *hex) {
 
 static const char *tab_color(const char *light, const char *dark) { return look_dark ? dark : light; }
 
+static gboolean tab_fade_step(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
+  (void)clock;
+  Tab *t = data;
+  double target = t->active ? 1.0 : 0.0;
+  double step = 16.0 / 120.0; /* about 120 ms at 60 frames per second */
+  if (t->sel_mix < target) t->sel_mix = MIN(target, t->sel_mix + step);
+  else if (t->sel_mix > target) t->sel_mix = MAX(target, t->sel_mix - step);
+  gtk_widget_queue_draw(widget);
+  if (t->sel_mix == target) {
+    t->sel_tick = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void tab_start_fade(Tab *t) {
+  if (t->sel_tick == 0) t->sel_tick = gtk_widget_add_tick_callback(t->shape, tab_fade_step, t, NULL);
+}
+
 static void draw_tab(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer data) {
   (void)area;
   Tab *t = data;
   const double r = 8.0, f = 8.0; /* top radius, width of each concave foot */
-  if (t->active) {
-    set_hex(cr, tab_color("#ffffff", "#35363a"));
+  if (t->sel_mix > 0.0) {
+    set_hex_a(cr, tab_color("#ffffff", "#35363a"), t->sel_mix);
     cairo_move_to(cr, 0, h);
     cairo_curve_to(cr, f * 0.5, h, f, h - f * 0.5, f, h - f);
     cairo_line_to(cr, f, r);
@@ -832,8 +914,9 @@ static void draw_tab(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer d
     cairo_curve_to(cr, w - f, h - f * 0.5, w - f * 0.5, h, w, h);
     cairo_close_path(cr);
     cairo_fill(cr);
-  } else if (t->hovered) {
-    set_hex(cr, tab_color("#d2d6dc", "#2d2e31"));
+  }
+  if (t->hovered && t->sel_mix < 1.0) {
+    set_hex_a(cr, tab_color("#d2d6dc", "#2d2e31"), 1.0 - t->sel_mix);
     cairo_new_sub_path(cr);
     cairo_arc(cr, r + 2, r + 2, r, M_PI, 1.5 * M_PI);
     cairo_arc(cr, w - r - 2, r + 2, r, 1.5 * M_PI, 2 * M_PI);
@@ -857,8 +940,10 @@ static void tab_redraw_all(void) {
 static void refresh_tab_flags(void) {
   for (guint i = 0; tabs && i < tabs->len; i++) {
     Tab *t = tab_at(i);
+    gboolean was = t->active;
     t->active = (t == cur);
-    gtk_widget_set_opacity(t->close_btn, (t->active || t->hovered) ? 1.0 : 0.0);
+    if (t->active != was) tab_start_fade(t);
+    gtk_widget_set_opacity(t->close_btn, !t->pinned && (t->active || t->hovered) ? 1.0 : 0.0);
     if (t->active) gtk_widget_add_css_class(t->tabw, "vb-tab-active");
     else gtk_widget_remove_css_class(t->tabw, "vb-tab-active");
   }
@@ -879,10 +964,17 @@ static void relayout_tabs(void) {
   if (!tabrow_widget || !tabs || tabs->len == 0) return;
   int avail = gtk_widget_get_width(tabrow_widget) - tab_space;
   if (avail <= 0) return;
-  int w = avail / (int)tabs->len;
+  int pinned = 0;
+  for (guint i = 0; i < tabs->len; i++) if (tab_at(i)->pinned) pinned++;
+  int rest = (int)tabs->len - pinned;
+  int w = rest > 0 ? (avail - pinned * pin_width) / rest : 0;
   if (w > 240) w = 240;
-  if (w < 80) w = 80;
-  for (guint i = 0; i < tabs->len; i++) gtk_widget_set_size_request(tab_at(i)->shape, w, 32);
+  if (w < 40) w = 40; /* icon-only tabs: the strip keeps every tab in view until about 40 px */
+  for (guint i = 0; i < tabs->len; i++) {
+    Tab *t = tab_at(i);
+    gtk_widget_set_size_request(t->shape, t->pinned ? pin_width : w, 32);
+    gtk_widget_set_visible(t->toggle_label, !t->pinned && w >= 110);
+  }
 }
 
 static void on_tab_enter(GtkEventControllerMotion *m, double x, double y, gpointer data) {
@@ -972,6 +1064,9 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
   gtk_widget_set_margin_end(t->strip_box, 4);
   t->icon = gtk_image_new_from_icon_name("text-x-generic-symbolic");
   gtk_image_set_pixel_size(GTK_IMAGE(t->icon), 16);
+  t->priv_icon = gtk_image_new_from_icon_name("security-high-symbolic");
+  gtk_image_set_pixel_size(GTK_IMAGE(t->priv_icon), 16);
+  gtk_widget_set_visible(t->priv_icon, FALSE);
   t->spinner = gtk_spinner_new();
   gtk_widget_set_size_request(t->spinner, 16, 16);
   gtk_widget_set_visible(t->spinner, FALSE);
@@ -985,6 +1080,7 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
   gtk_widget_set_opacity(t->close_btn, 0.0);
   g_signal_connect(t->close_btn, "clicked", G_CALLBACK(on_tab_close), t);
   gtk_box_append(GTK_BOX(t->strip_box), t->icon);
+  gtk_box_append(GTK_BOX(t->strip_box), t->priv_icon);
   gtk_box_append(GTK_BOX(t->strip_box), t->spinner);
   gtk_box_append(GTK_BOX(t->strip_box), t->toggle_label);
   gtk_box_append(GTK_BOX(t->strip_box), t->close_btn);
@@ -997,6 +1093,10 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
   GtkGesture *click = gtk_gesture_click_new();
   g_signal_connect(click, "pressed", G_CALLBACK(on_tab_pressed), t);
   gtk_widget_add_controller(t->tabw, GTK_EVENT_CONTROLLER(click));
+  GtkGesture *context = gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(context), GDK_BUTTON_SECONDARY);
+  g_signal_connect(context, "pressed", G_CALLBACK(on_tab_context), t);
+  gtk_widget_add_controller(t->tabw, GTK_EVENT_CONTROLLER(context));
   GtkDragSource *drag = gtk_drag_source_new();
   gtk_drag_source_set_actions(drag, GDK_ACTION_MOVE);
   g_signal_connect(drag, "prepare", G_CALLBACK(tab_drag_prepare), t);
@@ -1047,6 +1147,7 @@ static void tab_close(Tab *t) {
   gtk_box_remove(GTK_BOX(strip), t->tabw);
   gtk_stack_remove(GTK_STACK(stack), engine_view_widget(t->view));
   g_ptr_array_remove_index(tabs, index);
+  save_pinned();
   engine_view_destroy(t->view); /* a private tab's cookies and storage go with the last private view */
   g_free(t->tls_uri);
   g_free(t->tls_host);
@@ -1076,12 +1177,18 @@ static void sync_toolbar(void) {
     const char *shown = *uri && strcmp(uri, "about:blank") != 0 && !uri_is_internal(uri) ? uri : "";
     gtk_editable_set_text(GTK_EDITABLE(entry), shown);
   }
-  gtk_widget_set_sensitive(back_btn, engine_view_can_back(t->view));
-  gtk_widget_set_sensitive(forward_btn, engine_view_can_forward(t->view));
+  /* A button that turns insensitive while it has the keyboard loses focus to the window's first control;
+     hand the focus to Reload instead, so Tab goes on from the toolbar as in Chrome. */
+  gboolean can_back = engine_view_can_back(t->view), can_fwd = engine_view_can_forward(t->view);
+  if (!can_back && gtk_widget_has_focus(back_btn)) gtk_widget_grab_focus(reload_btn);
+  if (!can_fwd && gtk_widget_has_focus(forward_btn)) gtk_widget_grab_focus(reload_btn);
+  gtk_widget_set_sensitive(back_btn, can_back);
+  gtk_widget_set_sensitive(forward_btn, can_fwd);
   gtk_widget_set_sensitive(reload_btn, TRUE);
   gboolean secure = g_str_has_prefix(uri, "https:");
   gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(lock_btn), secure ? "channel-secure-symbolic" : "channel-insecure-symbolic");
-  gtk_widget_set_tooltip_text(lock_btn, secure ? "Secure connection" : "Not secure");
+  gtk_widget_set_tooltip_text(lock_btn, secure ? "Connection is secure" : "Connection is not secure");
+  gtk_label_set_text(GTK_LABEL(shield_conn), secure ? "Connection is secure" : "Connection is not secure");
   gboolean marked = bookmark_exists(uri);
   gtk_button_set_icon_name(GTK_BUTTON(star_btn), marked ? "starred-symbolic" : "non-starred-symbolic");
   /* Shield menu: this site's switches. */
@@ -1260,6 +1367,7 @@ static void on_star(GtkButton *b, gpointer d) {
   const char *uri = view_uri(cur->view);
   if (!*uri || uri_is_internal(uri) || strcmp(uri, "about:blank") == 0) return;
   bookmark_toggle(uri, view_title(cur->view));
+  refresh_bookmarks_bar();
   sync_toolbar();
 }
 
@@ -1338,6 +1446,14 @@ static void open_internal(const char *page) {
   g_free(u);
 }
 
+/* Ctrl+1..8 select that tab; Ctrl+9 selects the last one (Chrome). A missing tab selects nothing. */
+static void select_tab_at(guint i) {
+  if (!tabs || tabs->len == 0) return;
+  if (i >= tabs->len) i = tabs->len - 1;
+  tab_select(tab_at(i));
+  sync_toolbar();
+}
+
 static void next_tab(int step) {
   if (!tabs || tabs->len < 2 || !cur) return;
   guint i = 0;
@@ -1354,12 +1470,51 @@ static void reopen_closed(void) {
   g_free(u);
 }
 
+/* Keys the app uses (F11 full screen, Ctrl+Shift+arrows to move between mini-apps, Ctrl+Shift+R reload):
+   the page must not take them, so they are dispatched to the app's page as key events. */
+static void pass_to_app(guint keyval, GdkModifierType state) {
+  const char *key = NULL;
+  const char *code = NULL;
+  char letter[2] = {0, 0};
+  if (keyval == GDK_KEY_F11) { key = "F11"; code = "F11"; }
+  else if (keyval == GDK_KEY_Left) { key = "ArrowLeft"; code = "ArrowLeft"; }
+  else if (keyval == GDK_KEY_Right) { key = "ArrowRight"; code = "ArrowRight"; }
+  else {
+    letter[0] = (keyval == GDK_KEY_R) ? 'R' : 'r';
+    key = letter;
+    code = "KeyR";
+  }
+  char script[512];
+  snprintf(script, sizeof script,
+    "window.dispatchEvent(new KeyboardEvent('keydown',{key:'%s',code:'%s',ctrlKey:%s,shiftKey:%s,altKey:false,metaKey:false,bubbles:true,cancelable:true}));",
+    key, code, (state & GDK_CONTROL_MASK) ? "true" : "false", (state & GDK_SHIFT_MASK) ? "true" : "false");
+  app_eval(script);
+}
+
+static gboolean is_app_key(guint keyval, GdkModifierType state) {
+  if (keyval == GDK_KEY_F11) return TRUE;
+  const GdkModifierType need = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
+  if ((state & need) != need || (state & GDK_ALT_MASK)) return FALSE;
+  return keyval == GDK_KEY_Left || keyval == GDK_KEY_Right || keyval == GDK_KEY_r || keyval == GDK_KEY_R;
+}
+
+/* The app learns that the browser has the keyboard, so the mini-app commands act on it. */
+static void on_focus_enter(GtkEventControllerFocus *f, gpointer data) {
+  (void)f;
+  (void)data;
+  app_eval("window.__vibeFocusPanel&&window.__vibeFocusPanel('plugin:browser')");
+}
+
 static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d) {
   (void)c; (void)keycode; (void)d;
   gboolean ctrl = (state & GDK_CONTROL_MASK) != 0;
   gboolean shift = (state & GDK_SHIFT_MASK) != 0;
   gboolean alt = (state & GDK_ALT_MASK) != 0;
   guint k = gdk_keyval_to_lower(keyval);
+  if (is_app_key(keyval, state)) {
+    pass_to_app(keyval, state);
+    return TRUE;
+  }
   if (keyval == GDK_KEY_Escape) {
     bar_typing = FALSE;
     if (gtk_widget_get_visible(find_bar)) { find_show(FALSE); return TRUE; }
@@ -1374,6 +1529,13 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
   if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) { next_tab(shift || keyval == GDK_KEY_ISO_Left_Tab ? -1 : 1); return TRUE; }
   if (shift && k == 'n') { tab_new(NULL, TRUE, TRUE); return TRUE; }
   if (shift && k == 't') { reopen_closed(); return TRUE; }
+  if (shift && k == 'b' && bm_bar) { gtk_widget_set_visible(bm_bar, !gtk_widget_get_visible(bm_bar)); return TRUE; }
+  if (shift && k == 'o') { open_internal("bookmarks"); return TRUE; }
+  if (shift && keyval == GDK_KEY_Delete) { open_internal("history"); return TRUE; }
+  if (!shift && k >= '1' && k <= '9') {
+    select_tab_at(k == '9' ? (tabs && tabs->len ? tabs->len - 1 : 0) : (guint)(k - '1'));
+    return TRUE;
+  }
   if (shift) return FALSE;
   switch (k) {
     case 't': tab_new(NULL, FALSE, TRUE); return TRUE;
@@ -1382,6 +1544,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
     case 'f': find_show(TRUE); return TRUE;
     case 'd': on_star(NULL, NULL); return TRUE;
     case 'h': open_internal("history"); return TRUE;
+    case 'j': open_internal("downloads"); return TRUE;
     case 'r': on_reload(NULL, NULL); return TRUE;
     case '=': case '+': case GDK_KEY_KP_Add: zoom(0.1); return TRUE;
     case '-': case GDK_KEY_KP_Subtract: zoom(-0.1); return TRUE;
@@ -1423,9 +1586,10 @@ static const char *LOOK_RULES =
   ".vb-browser .vb-tab-active .vb-tab-content label { color: @vb_fg; }\n"
   ".vb-browser .vb-tab-close { min-width: 20px; min-height: 20px; padding: 0; border: none;\n"
   "  box-shadow: none; background: transparent; border-radius: 50%; }\n"
+  ".vb-browser .vb-tab-close { transition: background-color 100ms ease; }\n"
   ".vb-browser .vb-tab-close:hover { background-color: alpha(@vb_fg, 0.12); }\n"
   ".vb-browser .vb-icon { min-width: 32px; min-height: 32px; padding: 0; border: none; box-shadow: none;\n"
-  "  background: transparent; border-radius: 50%; color: @vb_fg; }\n"
+  "  background: transparent; border-radius: 50%; color: @vb_fg; transition: background-color 100ms ease; }\n"
   ".vb-browser .vb-icon:hover { background-color: @vb_hover; }\n"
   ".vb-browser .vb-icon:active { background-color: alpha(@vb_fg, 0.16); }\n"
   ".vb-browser .vb-icon:disabled { opacity: 0.38; }\n"
@@ -1436,6 +1600,9 @@ static const char *LOOK_RULES =
   ".vb-browser .vb-omnibox menubutton.vb-icon > button { min-width: 28px; min-height: 28px; }\n"
   ".vb-browser .vb-newtab { min-width: 28px; min-height: 28px; margin: 2px 4px; }\n"
   ".vb-browser .vb-toolbar { background-color: @vb_toolbar; padding: 6px 8px; min-height: 46px; }\n"
+  ".vb-browser .vb-bookmarks { background-color: @vb_toolbar; padding: 0 8px 4px 8px; min-height: 28px; }\n"
+  ".vb-browser .vb-bm { min-height: 24px; padding: 2px 8px; border-radius: 12px; background: none; border: none; box-shadow: none; color: @vb_fg; font-size: 12.5px; }\n"
+  ".vb-browser .vb-bm:hover { background-color: alpha(@vb_fg, 0.08); }\n"
   ".vb-browser .vb-omnibox { background-color: @vb_omni; border-radius: 17px; min-height: 34px;\n"
   "  margin: 0 8px; padding: 0 6px 0 4px; }\n"
   ".vb-browser .vb-omnibox:focus-within { background-color: @vb_toolbar; box-shadow: 0 1px 6px alpha(#000, 0.22); }\n"
@@ -1458,7 +1625,7 @@ static const char *LOOK_RULES =
   ".vb-browser popover > contents { background-color: @vb_toolbar; color: @vb_fg; border-radius: 12px;\n"
   "  padding: 6px; box-shadow: 0 4px 18px alpha(#000, 0.28); }\n"
   ".vb-browser .vb-menu-item { background: transparent; border: none; box-shadow: none; border-radius: 8px;\n"
-  "  padding: 8px 12px; min-width: 240px; color: @vb_fg; }\n"
+  "  padding: 8px 12px; min-width: 240px; color: @vb_fg; transition: background-color 100ms ease; }\n"
   ".vb-browser .vb-menu-item:hover { background-color: @vb_hover; }\n"
   ".vb-browser .vb-menu-item label { font-size: 13px; }\n"
   ".vb-browser .vb-sep { min-height: 1px; background-color: @vb_line; margin: 6px 4px; }\n"
@@ -1568,6 +1735,7 @@ static void menu_act(GtkButton *b, gpointer d) {
     case ACT_NEWTAB: tab_new(NULL, FALSE, TRUE); break;
     case ACT_PRIVATE: tab_new(NULL, TRUE, TRUE); break;
     case ACT_HISTORY: open_internal("history"); break;
+    case ACT_DOWNLOADS: open_internal("downloads"); break;
     case ACT_BOOKMARKS: open_internal("bookmarks"); break;
     case ACT_SETTINGS: open_internal("settings"); break;
     case ACT_FIND: find_show(TRUE); break;
@@ -1649,6 +1817,149 @@ static GtkWidget *dots_icon(void) {
   return box;
 }
 
+/* A pinned tab moves to the front of the strip, after the other pinned tabs; unpinned, it stays
+   right after them. Only the order and the flag change: the page is not reloaded. */
+static void tab_place(Tab *t, guint at) {
+  g_ptr_array_remove(tabs, t);
+  g_ptr_array_insert(tabs, (gint)at, t);
+  GtkWidget *before = at == 0 ? NULL : tab_at(at - 1)->tabw;
+  gtk_box_reorder_child_after(GTK_BOX(strip), t->tabw, before);
+}
+
+static void tab_set_pinned(Tab *t, gboolean on) {
+  if (t->pinned == on) return;
+  guint others = 0;
+  for (guint i = 0; i < tabs->len; i++) if (tab_at(i) != t && tab_at(i)->pinned) others++;
+  t->pinned = on;
+  gtk_widget_set_visible(t->toggle_label, !on);
+  gtk_widget_set_visible(t->close_btn, !on);
+  gtk_widget_set_halign(t->strip_box, on ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
+  gtk_widget_set_margin_start(t->strip_box, on ? 0 : 12);
+  gtk_widget_set_margin_end(t->strip_box, on ? 0 : 4);
+  tab_place(t, others);
+  relayout_tabs();
+  refresh_tab_flags();
+  save_pinned();
+}
+
+static void on_tab_menu_pin(GtkButton *b, gpointer data) {
+  Tab *t = data;
+  GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
+  if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+  tab_set_pinned(t, !t->pinned);
+}
+
+static void on_tab_menu_close(GtkButton *b, gpointer data) {
+  GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
+  if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+  on_tab_close(b, data);
+}
+
+static void on_tab_menu_closed(GtkPopover *p, gpointer data) {
+  (void)data;
+  gtk_widget_unparent(GTK_WIDGET(p));
+}
+
+/* Right-click on a tab: Chrome's tab menu (pin or unpin, close). */
+static void on_tab_context(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+  (void)g; (void)n; (void)x; (void)y;
+  Tab *t = data;
+  GtkWidget *pop = gtk_popover_new();
+  gtk_widget_set_parent(pop, t->tabw);
+  gtk_widget_add_css_class(pop, "vb-popover");
+  gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
+  g_signal_connect(pop, "closed", G_CALLBACK(on_tab_menu_closed), NULL);
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_popover_set_child(GTK_POPOVER(pop), box);
+  GtkWidget *pin = gtk_button_new_with_label(t->pinned ? "Unpin tab" : "Pin tab");
+  gtk_widget_add_css_class(pin, "flat");
+  g_signal_connect(pin, "clicked", G_CALLBACK(on_tab_menu_pin), t);
+  GtkWidget *close = gtk_button_new_with_label("Close tab");
+  gtk_widget_add_css_class(close, "flat");
+  g_signal_connect(close, "clicked", G_CALLBACK(on_tab_menu_close), t);
+  gtk_box_append(GTK_BOX(box), pin);
+  gtk_box_append(GTK_BOX(box), close);
+  gtk_popover_popup(GTK_POPOVER(pop));
+}
+
+/* A bookmark on the bar: opened in the current tab. */
+static void on_bm_open(GtkButton *b, gpointer data) {
+  (void)b;
+  const char *url = data;
+  if (cur) engine_view_load(cur->view, url);
+  else tab_new(url, FALSE, TRUE);
+}
+
+/* One button per bookmark, in the order they were saved. Called after each change to the bookmarks. */
+static void refresh_bookmarks_bar(void) {
+  if (!bm_bar) return;
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(bm_bar))) gtk_box_remove(GTK_BOX(bm_bar), child);
+  GPtrArray *items = bookmark_items();
+  for (guint i = 0; items && i < items->len; i++) {
+    Item *it = g_ptr_array_index(items, i);
+    GtkWidget *label = gtk_label_new(it->title && *it->title ? it->title : it->url);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 22);
+    GtkWidget *btn = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(btn), label);
+    gtk_widget_add_css_class(btn, "vb-bm");
+    gtk_widget_set_tooltip_text(btn, it->url);
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_bm_open), it->url);
+    gtk_box_append(GTK_BOX(bm_bar), btn);
+  }
+}
+
+/* Pinned tabs are kept across runs: their addresses, in strip order. Nothing is written while they are
+   being restored (a tab's address is known only after it loads). */
+static gboolean restoring = FALSE;
+
+static void save_pinned(void) {
+  if (restoring) return;
+  GString *out = g_string_new(NULL);
+  for (guint i = 0; tabs && i < tabs->len; i++) {
+    Tab *t = tab_at(i);
+    const char *uri = view_uri(t->view);
+    if (!t->pinned || t->priv || !*uri || uri_is_internal(uri) || strcmp(uri, "about:blank") == 0) continue;
+    g_string_append(out, uri);
+    g_string_append_c(out, '\n');
+  }
+  pinned_save(out->str);
+  g_string_free(out, TRUE);
+}
+
+/* The pinned tabs of the last run open first, pinned, and the first of them is shown; with none, a new tab. */
+static void restore_pinned(void) {
+  char *text = pinned_load();
+  gboolean any = FALSE;
+  restoring = TRUE;
+  if (text) {
+    char **lines = g_strsplit(text, "\n", -1);
+    for (char **p = lines; p && *p; p++) {
+      if (!**p) continue;
+      Tab *t = tab_new(*p, FALSE, FALSE);
+      tab_set_pinned(t, TRUE);
+      any = TRUE;
+    }
+    g_strfreev(lines);
+    g_free(text);
+  }
+  restoring = FALSE;
+  if (!any) {
+    tab_new(NULL, FALSE, TRUE);
+    return;
+  }
+  tab_select(tab_at(0));
+  sync_toolbar();
+}
+
+static void on_look_toggle(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  look_dark = !look_dark;
+  apply_look();
+}
+
 static GtkWidget *build_ui(void) {
   GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(root, "vb-browser");
@@ -1658,7 +1969,7 @@ static GtkWidget *build_ui(void) {
   GtkDropTarget *drop = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
   g_signal_connect(drop, "drop", G_CALLBACK(on_strip_drop), NULL);
   gtk_widget_add_controller(strip, GTK_EVENT_CONTROLLER(drop));
-  GtkWidget *strip_scroll = gtk_scrolled_window_new();
+  strip_scroll = gtk_scrolled_window_new();
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(strip_scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
   gtk_widget_set_hexpand(strip_scroll, TRUE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(strip_scroll), strip);
@@ -1723,8 +2034,14 @@ static GtkWidget *build_ui(void) {
   gtk_box_append(GTK_BOX(bar), forward_btn);
   gtk_box_append(GTK_BOX(bar), reload_btn);
   gtk_box_append(GTK_BOX(bar), omni);
+  GtkWidget *look_btn = icon_button("weather-clear-night-symbolic", "Dark or light look", G_CALLBACK(on_look_toggle), NULL);
+  gtk_box_append(GTK_BOX(bar), look_btn);
   gtk_box_append(GTK_BOX(bar), menu_btn);
   gtk_box_append(GTK_BOX(root), bar);
+  bm_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+  gtk_widget_add_css_class(bm_bar, "vb-bookmarks");
+  gtk_box_append(GTK_BOX(root), bm_bar);
+  refresh_bookmarks_bar();
 
   progress = gtk_progress_bar_new();
   gtk_widget_add_css_class(progress, "vb-loadbar");
@@ -1790,6 +2107,9 @@ static GtkWidget *build_ui(void) {
   gtk_widget_set_margin_end(shield_box, 8);
   gtk_widget_set_margin_top(shield_box, 6);
   gtk_widget_set_margin_bottom(shield_box, 6);
+  shield_conn = gtk_label_new("");
+  gtk_label_set_xalign(GTK_LABEL(shield_conn), 0);
+  gtk_widget_add_css_class(shield_conn, "vb-muted");
   shield_ignore = gtk_label_new("");
   gtk_label_set_xalign(GTK_LABEL(shield_ignore), 0);
   gtk_widget_add_css_class(shield_ignore, "vb-muted");
@@ -1799,6 +2119,7 @@ static GtkWidget *build_ui(void) {
   gtk_widget_add_css_class(shield_js, "vb-check");
   g_signal_connect(shield_ads, "toggled", G_CALLBACK(on_shield_ads), NULL);
   g_signal_connect(shield_js, "toggled", G_CALLBACK(on_shield_js), NULL);
+  gtk_box_append(GTK_BOX(shield_box), shield_conn);
   gtk_box_append(GTK_BOX(shield_box), shield_ignore);
   gtk_box_append(GTK_BOX(shield_box), shield_ads);
   gtk_box_append(GTK_BOX(shield_box), shield_js);
@@ -1815,7 +2136,8 @@ static GtkWidget *build_ui(void) {
   gtk_box_append(GTK_BOX(menu_box), menu_sep());
   gtk_box_append(GTK_BOX(menu_box), menu_item("Find in page", "Ctrl+F", "edit-find-symbolic", ACT_FIND));
   gtk_box_append(GTK_BOX(menu_box), menu_item("History", "Ctrl+H", "document-open-recent-symbolic", ACT_HISTORY));
-  gtk_box_append(GTK_BOX(menu_box), menu_item("Bookmarks", "", "user-bookmarks-symbolic", ACT_BOOKMARKS));
+  gtk_box_append(GTK_BOX(menu_box), menu_item("Downloads", "Ctrl+J", "folder-download-symbolic", ACT_DOWNLOADS));
+  gtk_box_append(GTK_BOX(menu_box), menu_item("Bookmarks", "Ctrl+Shift+O", "user-bookmarks-symbolic", ACT_BOOKMARKS));
   gtk_box_append(GTK_BOX(menu_box), menu_sep());
   gtk_box_append(GTK_BOX(menu_box), zoom_row());
   gtk_box_append(GTK_BOX(menu_box), menu_sep());
@@ -1831,6 +2153,9 @@ static GtkWidget *build_ui(void) {
   gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
   g_signal_connect(key, "key-pressed", G_CALLBACK(on_key), NULL);
   gtk_widget_add_controller(root, key);
+  GtkEventController *focus = gtk_event_controller_focus_new();
+  g_signal_connect(focus, "enter", G_CALLBACK(on_focus_enter), NULL);
+  gtk_widget_add_controller(root, focus);
   return root;
 }
 
@@ -2116,7 +2441,7 @@ int vibe_panel_open(char **argv) {
   ads_on = setting_bool("block-ads", TRUE);
   load_cosmetic();
   blocklist_start();
-  tab_new(NULL, FALSE, TRUE);
+  restore_pinned();
   start_control();
   return 0;
 }

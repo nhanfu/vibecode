@@ -170,3 +170,53 @@ Not verified visually:
 
 Known differences left: Chrome's tab-search list has favicons and tab groups (no groups here); Chrome's site info
 has more rows; the new tab page has no shortcut icons beyond the letter tiles.
+
+## 9. Status (second pass)
+
+Done and checked by screenshot (Xvfb):
+- Private tabs: a shield icon in the strip instead of the "Private ·" text prefix; the tooltip says "Private".
+- Site popover: first line "Connection is secure" / "Connection is not secure", as Chrome's site info shows.
+- Hover fades: 100 ms background transition on toolbar buttons, menu rows and the tab close button.
+- Narrow window: below 110 px a tab shows only its icon (the title stays in the tooltip); tabs keep at least
+  40 px, so ten tabs fit at 700 px and the active tab stays in view.
+- Internal pages follow the panel palette (`data-theme` on the page), so a forced or system-dark panel gets
+  matching pages. Checked: settings page in dark, new tab in light.
+
+Decisions (not done, on purpose):
+- Tab selection fade: the tab shape is drawn with cairo, so GTK CSS transitions do not apply. Not animated.
+- Audio icon: the engine contract has no audio signal. Not shown.
+- New tab shortcut icons: bookmarks store no favicon, so tiles keep the first letter.
+- Error page: no "Reload" button (it would show the same warning again); the disclosure is "Advanced", Chrome's wording,
+  not "Details".
+- History "Clear browsing data" and settings "Clear history" are both present.
+
+Checked after that (real pointer and key presses through XTEST, `xkeys drag@X1,Y1,X2,Y2` added):
+- Mouse drag of tabs: a drag to the middle of the strip moved the tab; a drag past the last tab moved it last.
+- Tab focus order (fixed in the third pass, see below).
+
+Still not verified or not done:
+- Tab focus order (above): fix the focus chain so the toolbar comes in Chrome's order.
+- Popover shadows (Xvfb has no compositor).
+- More than about 14 tabs at 700 px: the strip clips past the minimum width (no scroll arrows).
+- Tab selection fade (cairo-drawn tabs), audio icon, new-tab shortcut icons, error-page Reload: see decisions above.
+
+## 10. Status (third pass)
+
+Done and checked (XTEST keys and screenshots, Xvfb):
+- Tab focus: Reload, then the site button, then the address bar, as Tab order in Chrome. Causes fixed:
+  (a) the new-tab page had `autofocus` on its search box and took the keyboard after every load; it no longer
+  does, and a new tab starts with the focus in the address bar, as in Chrome;
+  (b) when Back became disabled while it had the keyboard, GTK moved focus to the window's first control;
+  focus now goes to Reload instead.
+- Tab selection: 120 ms colour fade (the active tab's white eases in, the hover tone eases out) by a frame tick.
+- Many tabs: the strip scrolls, and selecting a tab scrolls it into view (checked with 20 tabs at 700 px, first
+  and last tab). Tabs share the width down to 40 px; titles show only at 110 px and wider.
+- Dragging a tab with the mouse reorders it (checked earlier in this section).
+
+Decisions (not done):
+- No scroll arrow buttons: the strip scrolls by its scroll bar (touch, shift+wheel, or dragging); Chrome shows
+  arrows only in some builds.
+- Audio icon, new-tab shortcut icons, error-page Reload: as in section 9.
+
+Still open:
+- Popover shadows: Xvfb has no compositor; check on a real desktop.

@@ -173,6 +173,7 @@ static void on_focus_enter(GtkEventControllerFocus *f, gpointer data) {
   (void)f;
   (void)data;
   if (im) gtk_im_context_focus_in(im);
+  app_eval("window.__vibeFocusPanel&&window.__vibeFocusPanel('plugin:ghostty')");
 }
 
 static void on_focus_leave(GtkEventControllerFocus *f, gpointer data) {

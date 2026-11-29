@@ -3,7 +3,7 @@
  * every `on…` is an event from the backend.
  */
 import { invoke, listen } from './nativeBridge'
-import type { AppSettings, PluginInfo, PluginOffer, WindowMode, WindowState } from '../../shared/types'
+import type { AppSettings, AppStats, PluginInfo, PluginOffer, WindowMode, WindowState } from '../../shared/types'
 
 type Off = () => void
 
@@ -62,7 +62,9 @@ export const api = {
     settings: (): Promise<AppSettings> => invoke('app_settings'),
     setSettings: (patch: Partial<AppSettings>): Promise<AppSettings> => invoke('app_set_settings', { patch }),
     openExternal: (url: string): Promise<void> => invoke('app_open_external', { url }),
-    relaunch: (): Promise<boolean> => invoke('app_relaunch')
+    relaunch: (): Promise<boolean> => invoke('app_relaunch'),
+    /** the app's CPU and memory (its processes and the ones it started) */
+    stats: (): Promise<AppStats> => invoke('app_stats')
   }
 }
 
