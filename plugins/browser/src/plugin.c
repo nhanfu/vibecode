@@ -1358,6 +1358,7 @@ static void on_file_chosen(GObject *src, GAsyncResult *res, gpointer data) {
     case ENGINE_FILE_FOLDER: one = gtk_file_dialog_select_folder_finish(dlg, res, &err); break;
     case ENGINE_FILE_SAVE: one = gtk_file_dialog_save_finish(dlg, res, &err); break;
   }
+  if (err && g_getenv("VB_DEBUG")) g_printerr("file dialog: %s\n", err->message);
   g_clear_error(&err); /* cancelled: no files */
   GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
   if (one) {
@@ -1382,6 +1383,7 @@ static void on_file_chosen(GObject *src, GAsyncResult *res, gpointer data) {
 static void on_file_dialog(void *user, EngineView *v, EngineFileMode mode, const char *title, const char *def,
                            const char *const *exts, guint64 id) {
   (void)user; (void)v;
+  if (g_getenv("VB_DEBUG")) g_printerr("file dialog requested (mode %d)\n", (int)mode);
   GtkFileDialog *dlg = gtk_file_dialog_new();
   if (title && *title) gtk_file_dialog_set_title(dlg, title);
   if (exts && *exts && mode != ENGINE_FILE_FOLDER) {

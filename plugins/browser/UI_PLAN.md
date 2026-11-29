@@ -462,6 +462,12 @@ on, which is how the toolkit reports it); the address bar's placeholder at GDK_S
 a theme change with the whole app running (earlier, through the app's settings and the plugin's socket: the page followed
 light and dark).
 
-Still unverified, because it needs a real desktop session: the file chooser (GtkFileDialog closes at once under Xvfb,
-which has no window manager) and the user's report of the address bar placeholder clipped at the top, which does not
-show here at 100%, 140% text or 2x scale; if it persists, a screenshot of the whole window is needed.
+The file chooser was checked too (Xvfb with a tiny window manager written for the test, and GDK_DEBUG=no-portals so the
+toolkit's own dialog is used): clicking a page's file input opens "Pick a File", choosing a file and Open gives the page
+that file (`input.files[0].name`). Without a window manager, or with the desktop portal missing, the dialog never appears
+(the request stays pending without an error); on a normal desktop the portal's own dialog is used. `VB_DEBUG=1` prints
+"file dialog requested" and any error of the dialog.
+
+Still open, and it can only be settled on the user's own screen: the report of the address bar placeholder clipped at the
+top. It does not show here at 100%, 140% text or 2x scale; if it persists, a screenshot of the whole window (with the
+tab strip) and the screen's scale are needed.
