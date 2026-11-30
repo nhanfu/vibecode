@@ -4046,6 +4046,14 @@ static void start_control(void) {
 
 /* ---- the API the app calls ---- */
 
+/* A link from another panel (the terminal's links): a new tab for `url`, selected. Returns -1 while the panel is not
+ * up. Called on the UI thread, like the other calls the app makes. */
+int vibe_plugin_open_url(const char *url) {
+  if (!overlay || !stack || !url || !*url) return -1;
+  tab_new(url, FALSE, TRUE);
+  return 0;
+}
+
 int vibe_plugin_init(const vibe_host *h) {
   if (!h || h->abi != VIBE_NATIVE_ABI) return -1;
   host = h;

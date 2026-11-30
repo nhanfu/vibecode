@@ -37,6 +37,8 @@ static const struct { const char *key, *command, *when; } DEFAULTS[] = {
     {"escape", "fullscreen", "fullscreenOn"},
     {"ctrl+shift+left", "miniAppPrev", ""},
     {"ctrl+shift+right", "miniAppNext", ""},
+    {"ctrl+k ctrl+d", "agentPane:claude", ""},
+    {"ctrl+k ctrl+v", "agentPaneDown:claude", ""},
     {"ctrl+k ctrl+l", "movePanelLeft", ""},
     {"ctrl+k ctrl+r", "movePanelRight", ""},
 };

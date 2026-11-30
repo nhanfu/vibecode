@@ -860,6 +860,47 @@ static void send_mouse(int action, int button, GdkModifierType state, double x, 
   tc_mouse(action, button, gh_mods(state), button != 0, (float)x, (float)y, (uint32_t)gtk_widget_get_width(area), (uint32_t)gtk_widget_get_height(area));
 }
 
+/* ---- links: a click on a web address opens it in the app's browser panel ---- */
+
+static void app_open_url(const char *url) {
+  if (host && host->abi >= 3 && host->app_open_url) host->app_open_url(url);
+}
+
+// A character a web address can hold: printable ASCII, and none of the marks that end one in running text.
+static int url_char(uint32_t cp) {
+  return cp > 0x20 && cp < 0x7f && !strchr("\"'<>()[]{}`\\|^", (int)cp);
+}
+
+// The http(s) address under the cell (col, row) of the visible screen, copied into `out`. 0 when there is none.
+// An address that wraps to the next line is not found: only the cells of one row are read.
+static int url_at(int col, int row, char *out, size_t cap) {
+  TcFrame f;
+  tc_snapshot(&f);
+  if (col < 0 || row < 0 || col >= f.cols || row >= f.rows) return 0;
+  const TcCell *line = f.cells + (size_t)row * f.cols;
+  if (!url_char(line[col].cp)) return 0; // the click is on a space or a mark: no address there
+  int left = col, right = col;
+  while (left > 0 && url_char(line[left - 1].cp)) left--;
+  while (right + 1 < f.cols && url_char(line[right + 1].cp)) right++;
+  size_t len = (size_t)(right - left + 1);
+  char token[2048];
+  if (len >= sizeof token) return 0;
+  for (size_t i = 0; i < len; i++) token[i] = (char)line[left + i].cp;
+  token[len] = 0;
+  // the address starts at its scheme: "see:https://..." and "(https://...)" both give the address
+  char *start = strstr(token, "https://");
+  if (!start) start = strstr(token, "http://");
+  if (!start) return 0;
+  size_t n = strlen(start);
+  while (n > 0 && strchr(".,;:!?", start[n - 1])) n--;
+  size_t scheme_len = (size_t)(strstr(start, "://") - start) + 3;
+  if (n <= scheme_len) return 0; // nothing after the scheme
+  if (n + 1 > cap) return 0;
+  memcpy(out, start, n);
+  out[n] = 0;
+  return 1;
+}
+
 static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
   (void)n;
   (void)data;
@@ -868,6 +909,14 @@ static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d
   ptr_y = y;
   int button = gh_button(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)));
   if (!button) return;
+  // a plain left click on an address opens it, and the click does not go on to the program (it may be a mouse UI)
+  GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g));
+  char url[2048];
+  if (button == 1 && !(state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_ALT_MASK)) &&
+      url_at((int)(x / cell_w), (int)(y / cell_h), url, sizeof url)) {
+    app_open_url(url);
+    return;
+  }
   pressed_button = button;
   send_mouse(0, button, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g)), x, y);
 }
@@ -909,18 +958,59 @@ static void herdr_config_for_child(void) {
   if (access(cfg, R_OK) == 0) tc_set_herdr_config(strdup(cfg));
 }
 
+/* The herdr to run as the panel's default: the one bundled in bin/, else one on PATH. Returns 0 when there is none,
+ * so the panel falls back to the user's shell. `out` is "herdr" for the PATH case, which the child's execvp finds. */
+static int default_herdr(char *out, size_t cap) {
+  Dl_info info;
+  if (dladdr((void *)vibe_plugin_init, &info) && info.dli_fname) {
+    char lib[4096];
+    if (realpath(info.dli_fname, lib)) {
+      char *slash = strrchr(lib, '/');
+      if (slash) {
+        *slash = 0; // .../bin
+        char bundled[4096];
+        if (strlen(lib) + sizeof "/herdr" <= sizeof bundled) {
+          snprintf(bundled, sizeof bundled, "%s/herdr", lib);
+          if (access(bundled, X_OK) == 0 && strlen(bundled) < cap) {
+            snprintf(out, cap, "%s", bundled);
+            return 1;
+          }
+        }
+      }
+    }
+  }
+  const char *path = getenv("PATH");
+  if (!path) return 0;
+  char *copy = strdup(path);
+  if (!copy) return 0;
+  int found = 0;
+  for (char *dir = strtok(copy, ":"); dir && !found; dir = strtok(NULL, ":")) {
+    char candidate[4096];
+    if (snprintf(candidate, sizeof candidate, "%s/herdr", *dir ? dir : ".") >= (int)sizeof candidate) continue;
+    if (access(candidate, X_OK) == 0) found = 1;
+  }
+  free(copy);
+  if (found) snprintf(out, cap, "herdr");
+  return found;
+}
+
 /* ---- the API the app calls (termpane.zig) ---- */
 
 int vibe_panel_open(char **argv) {
   if (area) return 0;
   overlay = app_overlay();
   if (!overlay) return -1;
-  // no command (the plugin's default): the user's shell
-  char *shell_argv[2] = {NULL, NULL};
+  // no command (the plugin's default): herdr, the workspace manager, when it is found; else the user's shell
+  char *default_argv[2] = {NULL, NULL};
+  char herdr_cmd[4096];
   if (!argv || !argv[0]) {
-    const char *shell = getenv("SHELL");
-    shell_argv[0] = (char *)(shell && *shell ? shell : "/bin/sh");
-    argv = shell_argv;
+    if (default_herdr(herdr_cmd, sizeof herdr_cmd)) {
+      default_argv[0] = herdr_cmd;
+    } else {
+      const char *shell = getenv("SHELL");
+      default_argv[0] = (char *)(shell && *shell ? shell : "/bin/sh");
+    }
+    argv = default_argv;
   }
   int n = 0;
   while (argv[n]) n++;

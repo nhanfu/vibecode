@@ -159,6 +159,16 @@ export fn vibe_plugin_native_frame(id: [*:0]const u8, x: f64, y: f64, width: f64
     native_plugins.frameNative(std.mem.span(id), x, y, width, height, visible != 0);
 }
 
+/// Sets the shell's function that opens a link in the browser panel (a plugin's link, a terminal's click on a URL).
+export fn vibe_ui_set_url_opener(f: ?*const fn ([*c]const u8) callconv(.c) void) void {
+    native_plugins.shell_open_url = f;
+}
+
+/// Opens `url` in the panel of the native plugin `id` (its `vibe_plugin_open_url`). Returns 0 on success, -1 otherwise.
+export fn vibe_plugin_open_url(id: [*:0]const u8, url: [*:0]const u8) c_int {
+    return native_plugins.openUrlInPanel(std.mem.span(id), url);
+}
+
 /// 1 when the app's theme is dark (the setting "light" is the only light one; "system" is shown dark until the
 /// shell follows the desktop's theme).
 export fn vibe_app_prefers_dark() c_int {

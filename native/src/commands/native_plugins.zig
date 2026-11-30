@@ -15,6 +15,8 @@ const Host = extern struct {
     app_eval: *const fn ([*c]const u8) callconv(.c) void,
     // ABI 2 (appended): the plugin's private data folder, NUL-terminated and created before the plugin starts.
     data_dir: [*c]const u8,
+    // ABI 3 (appended): opens a link in the app's browser panel.
+    app_open_url: *const fn ([*c]const u8) callconv(.c) void,
 };
 
 const InitFn = *const fn (*const Host) callconv(.c) c_int;
@@ -38,6 +40,21 @@ fn overlayForPlugin() callconv(.c) ?*anyopaque {
 
 fn evalForPlugin(script: [*c]const u8) callconv(.c) void {
     if (shell_eval) |f| f(script);
+}
+
+/// The shell's opener for a link (native/ui shows the browser panel with it). Set by the shell before any plugin loads.
+pub var shell_open_url: ?*const fn ([*c]const u8) callconv(.c) void = null;
+
+fn openUrlForPlugin(url: [*c]const u8) callconv(.c) void {
+    if (shell_open_url) |f| f(url);
+}
+
+/// Calls the loaded plugin `id`'s `vibe_plugin_open_url(url)`: a new tab in the browser panel. Returns the plugin's
+/// answer (0 on success), or -1 when the plugin is not loaded or has no such entry point.
+pub fn openUrlInPanel(id: []const u8, url: [*:0]const u8) c_int {
+    const entry = loaded.getPtr(id) orelse return -1;
+    const f = entry.lib.lookup(*const fn ([*c]const u8) callconv(.c) c_int, "vibe_plugin_open_url") orelse return -1;
+    return f(url);
 }
 
 const Loaded = struct {
@@ -87,6 +104,7 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
         .app_overlay = &overlayForPlugin,
         .app_eval = &evalForPlugin,
         .data_dir = data_dir.ptr,
+        .app_open_url = &openUrlForPlugin,
     };
     if (init(host) != 0) return error.InitFailed;
     // The theme comes before the panel opens, so the panel starts in the app's colours.

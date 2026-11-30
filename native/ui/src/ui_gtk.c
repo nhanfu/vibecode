@@ -40,6 +40,8 @@ typedef struct {
 void vibe_ui_init(void);
 int vibe_app_snapshot(CProc *procs, size_t cap, CTotals *totals);
 void vibe_ui_set_host(void *(*overlay)(void), void (*eval)(const char *script));
+void vibe_ui_set_url_opener(void (*open_url)(const char *url));
+int vibe_plugin_open_url(const char *id, const char *url);
 long vibe_cmd(const char *name, const char *payload, char *out, size_t cap);
 int vibe_plugin_panel_count(void);
 int vibe_plugin_panel_info(size_t index, char *id, size_t id_cap, char *title, size_t title_cap, char *icon, size_t icon_cap, int *kind);
@@ -1307,9 +1309,76 @@ static void toggle_theme(void) { apply_theme(!vibe_app_prefers_dark()); }
 
 static void on_theme_clicked(GtkButton *b, gpointer d) { (void)b; (void)d; toggle_theme(); }
 
+// The child of an agent pane ends here: its exit status goes to the log, and the pane stays as herdr left it.
+static void on_agent_pane_exit(GPid pid, gint status, gpointer data) {
+    (void)data;
+    if (!g_spawn_check_wait_status(status, NULL)) fprintf(stderr, "agent pane: herdr failed (pid %d)\n", (int)pid);
+    g_spawn_close_pid(pid);
+}
+
+// "agentPane:<kind> [args...]" (a key rule's command): splits the focused herdr pane to the right, and
+// "agentPaneDown:<kind> [args...]" splits it down. The agent <kind> starts in the new pane, with the args after it
+// (e.g. "agentPane:claude --permission-mode acceptEdits"). herdr does the work; this runs in the background so the
+// window never waits on it (herdr waits for the agent to be ready).
+static void open_agent_pane(const char *spec, const char *direction) {
+    char **words = g_strsplit(spec, " ", -1);
+    if (!words || !words[0] || !words[0][0]) { g_strfreev(words); return; }
+    for (const char *p = words[0]; *p; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '-') { fprintf(stderr, "agent pane: '%s' is not an agent kind\n", words[0]); g_strfreev(words); return; }
+    }
+    GPtrArray *argv = g_ptr_array_new();
+    // The script takes the direction as $1, the kind as $2, and the agent's args as the rest. HERDR_PANE_ID is dropped
+    // so herdr splits the focused pane, not the pane this app was started from.
+    g_ptr_array_add(argv, (gpointer)"/bin/sh");
+    g_ptr_array_add(argv, (gpointer)"-c");
+    g_ptr_array_add(argv, (gpointer)
+        "dir=$1; kind=$2; shift 2\n"
+        "out=$(env -u HERDR_PANE_ID herdr pane split --direction \"$dir\" --focus) || exit 1\n"
+        "id=$(printf '%s' \"$out\" | sed -n 's/.*\"pane_id\":\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n"
+        "[ -n \"$id\" ] || exit 1\n"
+        "name=\"$kind-$$\"\n"
+        "if [ $# -gt 0 ]; then exec herdr agent start \"$name\" --kind \"$kind\" --pane \"$id\" -- \"$@\"; fi\n"
+        "exec herdr agent start \"$name\" --kind \"$kind\" --pane \"$id\"\n");
+    g_ptr_array_add(argv, (gpointer)"sh");   // $0 of the script
+    g_ptr_array_add(argv, (gpointer)direction); // $1: right or down
+    g_ptr_array_add(argv, words[0]);         // $2: the kind
+    for (char **w = words + 1; *w; w++) if ((*w)[0]) g_ptr_array_add(argv, *w);
+    g_ptr_array_add(argv, NULL);
+    GPid pid = 0;
+    GError *err = NULL;
+    if (!g_spawn_async(NULL, (gchar **)argv->pdata, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL, &pid, &err)) {
+        fprintf(stderr, "agent pane: could not start herdr: %s\n", err->message);
+        g_error_free(err);
+    } else {
+        g_child_watch_add(pid, on_agent_pane_exit, NULL);
+    }
+    g_ptr_array_free(argv, TRUE);
+    g_strfreev(words);
+}
+
+// A link to open in the app's browser panel (the panel's new tab, shown). Only http and https links are taken. There is
+// no fallback to the desktop's browser: this app is that browser now, so handing it the link again would loop.
+static void open_link(const char *url) {
+    if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) return;
+    for (int i = 0; i < g_panel_count; i++) {
+        if (strcmp(g_panels[i].id, "browser")) continue;
+        if (vibe_plugin_open_url("browser", url) == 0) {
+            show_panel(i);
+            return;
+        }
+        break;
+    }
+    fprintf(stderr, "link not opened (the browser panel is not up): %s\n", url);
+}
+
+// A link given on the command line (the desktop opens one when it is the default browser): opened once the panels are up.
+static char g_startup_url[4096];
+
 // Runs a command named by a key rule (keys.c). Returns 0 for a name the shell does not know.
 static void run_command(const char *name) {
-    if (!strcmp(name, "reloadApp")) load_keys();
+    if (!strncmp(name, "agentPane:", 10)) open_agent_pane(name + 10, "right");
+    else if (!strncmp(name, "agentPaneDown:", 14)) open_agent_pane(name + 14, "down");
+    else if (!strcmp(name, "reloadApp")) load_keys();
     else if (!strcmp(name, "theme")) toggle_theme();
     else if (!strcmp(name, "viewPlugins")) open_plugins();
     else if (!strcmp(name, "keyboardShortcuts")) open_keybindings_file();
@@ -1367,6 +1436,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     vibe_plugin_warm_up();
     vibe_ui_set_host(shell_overlay, shell_eval);
+    vibe_ui_set_url_opener(open_link);
     g_page_queue = g_async_queue_new();
     g_thread_unref(g_thread_new("vibe-worker", worker, NULL));
     install_css();
@@ -1434,6 +1504,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     g_timeout_add(METER_TICK_MS, on_tick, NULL);
 
     show_panel(g_panel_count > 0 ? 0 : -1);
+    if (g_startup_url[0]) open_link(g_startup_url);
 }
 
 static void on_shutdown(GApplication *app, gpointer data) {
@@ -1444,6 +1515,12 @@ static void on_shutdown(GApplication *app, gpointer data) {
 
 int vibe_ui_main(int argc, char **argv) {
     vibe_ui_init();
+    for (int i = 1; i < argc; i++) {
+        if (!strncmp(argv[i], "http://", 7) || !strncmp(argv[i], "https://", 8)) {
+            snprintf(g_startup_url, sizeof g_startup_url, "%s", argv[i]);
+            break;
+        }
+    }
     GtkApplication *app = gtk_application_new("vn.tinjs.vibecode.ui", G_APPLICATION_NON_UNIQUE); /* several windows of the app may run at once */
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     g_signal_connect(app, "shutdown", G_CALLBACK(on_shutdown), NULL);

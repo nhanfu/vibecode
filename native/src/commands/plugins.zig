@@ -58,7 +58,7 @@ const Sidecar = struct {
 const NativeSpec = struct {
     library: []const u8,
     command: []const []const u8 = &.{},
-    /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir). Older plugins keep working.
+    /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir), 3 (adds app_open_url). Older plugins keep working.
     abi: u32 = 1,
 };
 
@@ -208,7 +208,7 @@ fn problem(a: Allocator, p: Plugin) !?[]const u8 {
         if (try programPath(a, p.dir, side.command) == null) return "its program is missing (not built or installed)";
     }
     if (m.native) |native| {
-        if (native.abi < 1 or native.abi > 2) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1 or 2)", .{native.abi});
+        if (native.abi < 1 or native.abi > 3) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1, 2 or 3)", .{native.abi});
         if (native.library.len == 0) return "its native library is not named";
         if (!fileExists(try std.fs.path.join(a, &.{ p.dir, native.library }))) return "its native library is missing (not built)";
     }
