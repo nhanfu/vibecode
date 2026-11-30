@@ -1958,8 +1958,9 @@ static void tab_start_fade(Tab *t) {
 static void draw_tab(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer data) {
   (void)area;
   Tab *t = data;
-  /* A narrow tab (a pinned one, or many tabs) scales the shape down so the curves still fit. */
-  const double f = MIN((double)tab_foot, w * 0.2);
+  /* A narrow tab (a pinned one, or many tabs) scales the shape down so the curves still fit. The feet take a tenth of
+   * the width each (not a fifth): a pinned tab of 36 px keeps a body of about 30 px, not 22. */
+  const double f = MIN((double)tab_foot, w * 0.1);
   const double r = MIN((double)tab_radius, (w - 2 * f) / 2.0);
   if (t->sel_mix > 0.0) {
     set_hex_a(cr, tab_color("#ffffff", "#35363a"), t->sel_mix);
@@ -3067,7 +3068,7 @@ static const char *LOOK_RULES =
   ".vb-browser .vb-omnibox entry, .vb-browser .vb-omnibox entry:focus, .vb-browser .vb-omnibox entry:focus-within {\n"
   "  outline: none; box-shadow: none; border: none; background: transparent; }\n"
   ".vb-browser .vb-omnibox .vb-icon { min-width: 28px; min-height: 28px; }\n"
-  ".vb-browser .vb-omni-entry text, .vb-browser .vb-omni-entry placeholder { margin: 0; padding: 0; min-height: 0; }\n"
+  ".vb-browser .vb-omni-entry text, .vb-browser .vb-omni-entry placeholder { margin: 0; padding: 0; }\n"
   ".vb-browser .vb-loadbar trough { min-height: 2px; background: transparent; border: none; border-radius: 0; }\n"
   ".vb-browser .vb-loadbar progress { min-height: 2px; background-color: @vb_accent; border-radius: 0; }\n"
   ".vb-browser .vb-find { background-color: @vb_toolbar; border-radius: 10px; padding: 6px 8px;\n"
