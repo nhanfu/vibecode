@@ -239,6 +239,7 @@ struct EngineView {
   CefRefPtr<ViewClient> client;
   GtkWidget* widget = nullptr;
   GtkEventController* controllers[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+  GtkIMContext* im = nullptr;  // the input method (Telex, pinyin, ...): its composition goes to the page
   bool priv = false;
   bool created = false;
   CefRefPtr<CefRequestContext> ctx;
@@ -1466,12 +1467,64 @@ void on_focus_enter(GtkEventControllerFocus*, gpointer user) {
   EngineView* v = static_cast<EngineView*>(user);
   CefRefPtr<CefBrowserHost> host = view_host(v);
   if (host) host->SetFocus(true);
+  if (v->im) gtk_im_context_focus_in(v->im);
 }
 
 void on_focus_leave(GtkEventControllerFocus*, gpointer user) {
   EngineView* v = static_cast<EngineView*>(user);
   CefRefPtr<CefBrowserHost> host = view_host(v);
   if (host) host->SetFocus(false);
+  if (v->im) gtk_im_context_focus_out(v->im);
+}
+
+// Length of the UTF-8 text [s, end) in UTF-16 units, which is what CEF counts composition ranges in.
+uint32_t utf16_units(const char* s, const char* end) {
+  uint32_t n = 0;
+  for (; s < end; s = g_utf8_next_char(s)) n += g_utf8_get_char(s) > 0xFFFF ? 2 : 1;  // above the BMP: a surrogate pair
+  return n;
+}
+
+// The input method is composing: CEF shows the text as an underlined composition at the caret.
+void on_im_preedit_changed(GtkIMContext* im, gpointer user) {
+  EngineView* v = static_cast<EngineView*>(user);
+  CefRefPtr<CefBrowserHost> host = view_host(v);
+  char* text = nullptr;
+  PangoAttrList* attrs = nullptr;
+  int cursor = -1;  // in characters
+  gtk_im_context_get_preedit_string(im, &text, &attrs, &cursor);
+  if (attrs) pango_attr_list_unref(attrs);
+  if (host) {
+    if (text && *text) {
+      uint32_t len = utf16_units(text, text + strlen(text));
+      uint32_t caret = len;
+      if (cursor >= 0) {
+        const char* at = g_utf8_offset_to_pointer(text, cursor);
+        caret = utf16_units(text, at);
+      }
+      std::vector<CefCompositionUnderline> underlines(1);
+      underlines[0].range = CefRange(0, len);
+      underlines[0].color = 0xFF000000;
+      underlines[0].background_color = 0;
+      underlines[0].thick = 0;
+      underlines[0].style = CEF_CUS_SOLID;
+      host->ImeSetComposition(CefString(text), underlines, CefRange(UINT32_MAX, UINT32_MAX),
+                              CefRange(caret, caret));
+    } else {
+      host->ImeCancelComposition();
+    }
+  }
+  g_free(text);
+}
+
+void on_im_preedit_end(GtkIMContext*, gpointer user) {
+  CefRefPtr<CefBrowserHost> host = view_host(static_cast<EngineView*>(user));
+  if (host) host->ImeCancelComposition();
+}
+
+// The input method finished a character or word: it goes to the page as typed text.
+void on_im_commit(GtkIMContext*, const char* text, gpointer user) {
+  CefRefPtr<CefBrowserHost> host = view_host(static_cast<EngineView*>(user));
+  if (host && text && *text) host->ImeCommitText(CefString(text), CefRange(UINT32_MAX, UINT32_MAX), 0);
 }
 
 void draw_cb(GtkDrawingArea*, cairo_t* cr, int w, int h, gpointer user) {
@@ -1528,7 +1581,15 @@ GtkWidget* make_widget(EngineView* v) {
   gtk_widget_add_controller(area, scroll);
   v->controllers[2] = scroll;
 
+  // The input method sees the keys first: what it composes comes back as preedit and commit, the rest as key presses.
+  v->im = gtk_im_multicontext_new();
+  gtk_im_context_set_client_widget(v->im, area);
+  g_signal_connect(v->im, "commit", G_CALLBACK(on_im_commit), v);
+  g_signal_connect(v->im, "preedit-changed", G_CALLBACK(on_im_preedit_changed), v);
+  g_signal_connect(v->im, "preedit-end", G_CALLBACK(on_im_preedit_end), v);
+
   GtkEventController* key = gtk_event_controller_key_new();
+  gtk_event_controller_key_set_im_context(GTK_EVENT_CONTROLLER_KEY(key), v->im);
   g_signal_connect(key, "key-pressed", G_CALLBACK(on_key_pressed), v);
   g_signal_connect(key, "key-released", G_CALLBACK(on_key_released), v);
   gtk_widget_add_controller(area, key);
@@ -1757,6 +1818,10 @@ void engine_view_destroy(EngineView *v) {
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(w), nullptr, nullptr, nullptr);
     for (GtkEventController *ctl : v->controllers)
       if (ctl) gtk_widget_remove_controller(w, ctl);
+    if (v->im) {
+      g_object_unref(v->im);
+      v->im = nullptr;
+    }
     if (gtk_widget_get_parent(w)) gtk_widget_unparent(w);
     g_object_unref(w);
   }
