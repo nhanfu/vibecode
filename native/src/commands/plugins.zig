@@ -658,7 +658,7 @@ fn fill(a: Allocator, text: []const u8, port: u16, token: []const u8, dir: []con
 }
 
 fn cString(a: Allocator, text: []const u8) ![:0]const u8 {
-    return a.dupeZ(u8, text);
+    return a.dupeSentinel(u8, text, 0);
 }
 
 /// Starts the sidecar's program in its own process group, with its output on two pipes.
@@ -682,7 +682,7 @@ fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: 
                 if (std.mem.startsWith(u8, text, k) and text.len > k.len and text[k.len] == '=') skip = true;
             }
         }
-        if (!skip) try envp.append(a, (try a.dupeZ(u8, text)).ptr);
+        if (!skip) try envp.append(a, (try a.dupeSentinel(u8, text, 0)).ptr);
     }
     if (side.env == .object) {
         for (side.env.object.keys(), side.env.object.values()) |k, v| {

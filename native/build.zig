@@ -30,7 +30,6 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(ui_exe);
 
     const run_ui = b.addRunArtifact(ui_exe);
-    if (b.args) |args| run_ui.addArgs(args);
     b.step("run-ui", "Run VIBE CODE (GTK4)").dependOn(&run_ui.step);
 
     const tests = b.addTest(.{ .root_module = bridge_mod });

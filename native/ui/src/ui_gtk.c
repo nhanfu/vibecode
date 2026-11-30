@@ -64,6 +64,8 @@ static size_t g_count;
 
 static GtkWidget *g_window;
 static GtkWidget *g_cpu_bar, *g_mem_bar, *g_meter_text, *g_popover;
+static GtkWidget *g_menu_reveal; // the menu bar: slides out to the left of the logo (status, panels, theme, settings)
+static int g_menu_open;      // the menu card is shown: the figures are read for it
 static double g_cpu_pct, g_mem_pct;  // the two meter values, 0..100
 static GtkWidget *g_tree_view;
 static GtkTreeStore *g_tree_store;
@@ -418,6 +420,7 @@ static void build_settings(void) {
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT);
     g_settings_pop = gtk_popover_new();
+    gtk_widget_add_css_class(g_settings_pop, "settings-card"); /* the same see-through as the menu bar */
     gtk_widget_set_parent(g_settings_pop, g_gear);
     gtk_popover_set_has_arrow(GTK_POPOVER(g_settings_pop), FALSE);
 
@@ -601,6 +604,10 @@ static void install_css(void) {
         ".settings-tabs .stack-btn { min-height: 40px; min-width: 40px; padding: 0; }"
         ".stack-btn.on { background-color: alpha(@theme_fg_color, 0.12); color: @theme_fg_color; }"
         ".res-text { font-size: 12px; font-variant-numeric: tabular-nums; }"
+        ".float-btn { min-width: 40px; min-height: 40px; padding: 0; border: none; border-radius: 0; box-shadow: none; background: none; opacity: 0.75; outline: none; }"
+        ".float-btn:hover, .float-btn:checked { opacity: 1; background: none; }"
+        ".float-btn:focus, .float-btn:focus-visible, .float-btn:active { outline: none; box-shadow: none; background: none; }"
+        ".menu-card { padding: 8px 10px; color: @theme_fg_color; border-radius: 10px; box-shadow: 0 2px 10px alpha(#000, 0.25); }"
         "";
     GtkCssProvider *provider = gtk_css_provider_new();
     gtk_css_provider_load_from_string(provider, css);
@@ -611,8 +618,10 @@ static void install_css(void) {
 
 // ---- timer and window ----
 
+// The figures are read only while the menu card is open or the Processes page is: otherwise nobody sees them.
 static gboolean on_tick(gpointer data) {
     (void)data;
+    if (!g_menu_open && !settings_processes_shown()) return G_SOURCE_CONTINUE;
     if (refresh() != 0) return G_SOURCE_CONTINUE;
     update_meter();
     update_popover();
@@ -622,6 +631,16 @@ static gboolean on_tick(gpointer data) {
         update_proc_note();
     }
     return G_SOURCE_CONTINUE;
+}
+
+// The menu bar slid out or back in. When it opens, its figures are read right away instead of waiting for the next tick.
+static void on_menu_revealed(GObject *obj, GParamSpec *spec, gpointer data) {
+    (void)spec; (void)data;
+    g_menu_open = gtk_revealer_get_reveal_child(GTK_REVEALER(obj));
+    if (g_menu_open) {
+        refresh();
+        update_meter();
+    }
 }
 
 static void open_plugins(void);
@@ -657,8 +676,7 @@ static int g_fullscreen;
 static GtkWidget *g_overlay;   // the window's GtkOverlay: native panels are added here
 static GtkWidget *g_content;   // the content area: the panes, side by side (GtkPaned between them)
 static GtkWidget *g_empty;     // shown when no panel is shown
-static GtkWidget *g_tabs;      // the panel buttons (icons) in the title bar
-static GtkWidget *g_bar;       // the title bar (hidden in full screen)
+static GtkWidget *g_tabs;      // the panel buttons (icons), in the menu card, in a row
 static GtkWidget *g_chain[MAX_PANELS]; // the GtkPaned widgets of the current layout
 static int g_chain_count;
 
@@ -1174,7 +1192,6 @@ static void set_fullscreen(int on) {
 static void on_fullscreen_changed(GObject *obj, GParamSpec *spec, gpointer data) {
     (void)spec; (void)data;
     g_fullscreen = gtk_window_is_fullscreen(GTK_WINDOW(obj));
-    gtk_widget_set_visible(g_bar, !g_fullscreen);
 }
 
 // Ctrl+K Ctrl+L / Ctrl+K Ctrl+R: moves the selected panel one place left or right in the title bar.
@@ -1432,6 +1449,89 @@ static gboolean on_main_close(GtkWindow *win, gpointer data) {
     return FALSE; /* let GTK destroy the window */
 }
 
+// The logo and the menu bar beside it move together. The drag is measured in the top layer, which does not move, so the
+// logo stays under the pointer. A drag starts only when the press is on the logo.
+static GtkWidget *g_float_top;       // the window's top layer: the group's parent, and where the drag is measured
+static GtkWidget *g_float_group;     // the menu bar and the logo
+static GtkWidget *g_float_handle;    // the logo button: the only place a drag starts
+static double g_float_right, g_float_y; // the group's right edge and top when its drag began
+
+static int clamp_int(int value, int low, int high) {
+    if (high < low) high = low;
+    return value < low ? low : value > high ? high : value;
+}
+
+// The see-through of the menu bar and the Settings panel: the share of the theme's background that shows (1 = solid).
+// The slider changes it at once and saves it (barOpacity in the app settings) a moment after it stops.
+static GtkCssProvider *g_opacity_css;
+static double g_bar_opacity = 0.85;
+static guint g_opacity_save;
+
+static double clamp_opacity(double value) {
+    return value < 0.3 ? 0.3 : value > 1.0 ? 1.0 : value;
+}
+
+static void apply_bar_opacity(void) {
+    char css[512];
+    snprintf(css, sizeof css,
+             ".menu-card { background-color: alpha(@theme_bg_color, %.2f); }"
+             ".settings-card > contents { background-color: alpha(@theme_bg_color, %.2f); }",
+             g_bar_opacity, g_bar_opacity);
+    gtk_css_provider_load_from_string(g_opacity_css, css);
+}
+
+static gboolean save_bar_opacity(gpointer data) {
+    (void)data;
+    g_opacity_save = 0;
+    char payload[96], answer[256];
+    snprintf(payload, sizeof payload, "{\"patch\":{\"barOpacity\":%.2f}}", g_bar_opacity);
+    vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_bar_opacity_changed(GtkRange *range, gpointer data) {
+    (void)data;
+    g_bar_opacity = clamp_opacity(gtk_range_get_value(range) / 100.0);
+    apply_bar_opacity();
+    if (g_opacity_save) g_source_remove(g_opacity_save);
+    g_opacity_save = g_timeout_add(300, save_bar_opacity, NULL);
+}
+
+static void on_float_toggled(GtkToggleButton *b, gpointer data) {
+    (void)data;
+    gtk_revealer_set_reveal_child(GTK_REVEALER(g_menu_reveal), gtk_toggle_button_get_active(b));
+}
+
+static void on_float_drag_begin(GtkGestureDrag *g, double x, double y, gpointer data) {
+    (void)data;
+    graphene_rect_t handle;
+    graphene_point_t start = { (float)x, (float)y };
+    if (!gtk_widget_compute_bounds(g_float_handle, g_float_top, &handle) || !graphene_rect_contains_point(&handle, &start)) {
+        gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_DENIED);
+        return;
+    }
+    // the group keeps its right edge (the logo's side): the menu bar opens to the left and the logo does not move
+    graphene_rect_t group;
+    if (!gtk_widget_compute_bounds(g_float_group, g_float_top, &group)) return;
+    g_float_right = group.origin.x + group.size.width;
+    g_float_y = group.origin.y;
+    gtk_widget_set_halign(g_float_group, GTK_ALIGN_END);
+    gtk_widget_set_valign(g_float_group, GTK_ALIGN_START);
+    gtk_widget_set_margin_end(g_float_group, gtk_widget_get_width(g_float_top) - (int)g_float_right);
+    gtk_widget_set_margin_top(g_float_group, (int)g_float_y);
+}
+
+static void on_float_drag_update(GtkGestureDrag *g, double offset_x, double offset_y, gpointer data) {
+    (void)g; (void)data;
+    int top_w = gtk_widget_get_width(g_float_top);
+    int top_h = gtk_widget_get_height(g_float_top);
+    // the right edge stays inside the window, and the whole group (menu bar included) stays inside too
+    int right = clamp_int((int)(g_float_right + offset_x), gtk_widget_get_width(g_float_group), top_w);
+    int top = clamp_int((int)(g_float_y + offset_y), 0, top_h - gtk_widget_get_height(g_float_group));
+    gtk_widget_set_margin_end(g_float_group, top_w - right);
+    gtk_widget_set_margin_top(g_float_group, top);
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     vibe_plugin_warm_up();
@@ -1440,6 +1540,19 @@ static void on_activate(GtkApplication *app, gpointer data) {
     g_page_queue = g_async_queue_new();
     g_thread_unref(g_thread_new("vibe-worker", worker, NULL));
     install_css();
+    /* the see-through of the menu bar and the Settings panel: a provider the slider rewrites, and the saved value */
+    g_opacity_css = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(g_opacity_css),
+                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+    char saved[4096];
+    long saved_n = vibe_cmd("app_settings", "null", saved, sizeof saved - 1);
+    if (saved_n >= 0) {
+        saved[saved_n] = 0;
+        JVal *root = json_parse(saved);
+        if (root) g_bar_opacity = clamp_opacity(json_num(root, "barOpacity", g_bar_opacity));
+        json_free(root);
+    }
+    apply_bar_opacity();
     load_keys();
 
     g_window = gtk_application_window_new(app);
@@ -1449,13 +1562,12 @@ static void on_activate(GtkApplication *app, gpointer data) {
     g_signal_connect(g_window, "close-request", G_CALLBACK(on_main_close), app);
     g_signal_connect(g_window, "notify::fullscreened", G_CALLBACK(on_fullscreen_changed), NULL);
 
-    g_bar = gtk_header_bar_new();
-    g_tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2); /* the panel icons, in the title bar: icons only */
+    /* No title bar: the panel icons, the figures, and the theme and settings buttons sit in the menu card that the
+       floating button at the top right opens. */
+    g_tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2); /* the panel icons: icons only, in a row */
     GtkEventController *tab_wheel = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL | GTK_EVENT_CONTROLLER_SCROLL_HORIZONTAL);
     g_signal_connect(tab_wheel, "scroll", G_CALLBACK(on_tabs_scroll), NULL);
     gtk_widget_add_controller(g_tabs, tab_wheel);
-    gtk_header_bar_pack_start(GTK_HEADER_BAR(g_bar), g_tabs);
-    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(g_bar), build_meter()); /* the CPU and memory status, in the middle */
     g_gear = gtk_button_new();
     GtkWidget *gear_img = icon_image("settings", 16);
     gtk_button_set_child(GTK_BUTTON(g_gear), gear_img);
@@ -1463,33 +1575,82 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_widget_add_css_class(g_gear, "flat");
     gtk_widget_set_tooltip_text(g_gear, "Settings: plugins, keyboard shortcuts, processes");
     g_signal_connect(g_gear, "clicked", G_CALLBACK(on_gear_clicked), NULL);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(g_bar), g_gear);
     g_theme_btn = gtk_button_new();
     gtk_button_set_child(GTK_BUTTON(g_theme_btn), gtk_image_new());
     gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(g_theme_btn))), 14);
     gtk_widget_add_css_class(g_theme_btn, "stack-btn");
     gtk_widget_add_css_class(g_theme_btn, "flat");
     g_signal_connect(g_theme_btn, "clicked", G_CALLBACK(on_theme_clicked), NULL);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(g_bar), g_theme_btn); /* packed after the gear: it sits to its left */
     /* the shell's widgets start in the theme the app's setting says, as its pages and native panels do */
     read_base_theme();
     set_theme_variant(vibe_app_prefers_dark());
     update_theme_button();
     build_settings();
-    gtk_window_set_titlebar(GTK_WINDOW(g_window), g_bar);
+
+    GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_append(GTK_BOX(footer), g_theme_btn);
+    gtk_box_append(GTK_BOX(footer), g_gear);
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8); /* one row: status, panels, theme and settings */
+    gtk_widget_add_css_class(card, "menu-card");
+    gtk_box_append(GTK_BOX(card), build_meter()); /* the CPU and memory status */
+    GtkWidget *slider = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 30, 100, 5);
+    gtk_scale_set_draw_value(GTK_SCALE(slider), FALSE);
+    gtk_range_set_value(GTK_RANGE(slider), g_bar_opacity * 100.0);
+    gtk_widget_set_size_request(slider, 96, -1);
+    gtk_widget_set_tooltip_text(slider, "See-through of the menu bar and the Settings panel");
+    g_signal_connect(slider, "value-changed", G_CALLBACK(on_bar_opacity_changed), NULL);
+    gtk_box_append(GTK_BOX(card), slider);
+    gtk_box_append(GTK_BOX(card), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
+    gtk_box_append(GTK_BOX(card), g_tabs);
+    gtk_box_append(GTK_BOX(card), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
+    gtk_box_append(GTK_BOX(card), footer);
+
+    /* the window has no title bar: this hidden one keeps the window from drawing its own */
+    GtkWidget *no_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_visible(no_bar, FALSE);
+    gtk_window_set_titlebar(GTK_WINDOW(g_window), no_bar);
 
     g_overlay = gtk_overlay_new();
     g_content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_hexpand(g_content, TRUE);
     gtk_widget_set_vexpand(g_content, TRUE);
-    g_empty = gtk_label_new("Choose a panel in the title bar");
+    g_empty = gtk_label_new("Choose a panel from the button at the top right");
     g_object_ref_sink(g_empty); /* the layout takes it out and puts it back: we keep it alive */
     gtk_widget_add_css_class(g_empty, "dim-label");
     gtk_widget_set_hexpand(g_empty, TRUE);
     gtk_widget_set_vexpand(g_empty, TRUE);
     gtk_box_append(GTK_BOX(g_content), g_empty);
     gtk_overlay_set_child(GTK_OVERLAY(g_overlay), g_content);
-    gtk_window_set_child(GTK_WINDOW(g_window), g_overlay);
+    /* The top layer: the logo and the menu bar beside it float over every panel. The native panels (terminal, browser)
+       add their widgets to g_overlay later, so this layer must be above it. */
+    g_float_top = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(g_float_top), g_overlay);
+    g_float_group = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6); /* the menu bar, then the logo at its right end */
+    gtk_widget_set_halign(g_float_group, GTK_ALIGN_END);
+    gtk_widget_set_valign(g_float_group, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(g_float_group, 10);
+    gtk_widget_set_margin_end(g_float_group, 10);
+    g_menu_reveal = gtk_revealer_new();
+    gtk_revealer_set_transition_type(GTK_REVEALER(g_menu_reveal), GTK_REVEALER_TRANSITION_TYPE_SLIDE_LEFT);
+    gtk_revealer_set_transition_duration(GTK_REVEALER(g_menu_reveal), 150);
+    gtk_revealer_set_child(GTK_REVEALER(g_menu_reveal), card);
+    g_signal_connect(g_menu_reveal, "notify::reveal-child", G_CALLBACK(on_menu_revealed), NULL);
+    gtk_box_append(GTK_BOX(g_float_group), g_menu_reveal);
+    /* the app's logo, the same icon as the window's (the icon theme): see-through until the pointer is over it */
+    GtkWidget *logo = gtk_image_new_from_icon_name("vibe-code");
+    gtk_image_set_pixel_size(GTK_IMAGE(logo), 32);
+    g_float_handle = gtk_toggle_button_new();
+    gtk_button_set_child(GTK_BUTTON(g_float_handle), logo);
+    gtk_widget_add_css_class(g_float_handle, "float-btn");
+    gtk_widget_set_tooltip_text(g_float_handle, "Panels, status, theme and settings. Drag to move.");
+    g_signal_connect(g_float_handle, "toggled", G_CALLBACK(on_float_toggled), NULL);
+    gtk_box_append(GTK_BOX(g_float_group), g_float_handle);
+    gtk_overlay_add_overlay(GTK_OVERLAY(g_float_top), g_float_group);
+    GtkGesture *float_drag = gtk_gesture_drag_new();
+    g_signal_connect(float_drag, "drag-begin", G_CALLBACK(on_float_drag_begin), NULL);
+    g_signal_connect(float_drag, "drag-update", G_CALLBACK(on_float_drag_update), NULL);
+    gtk_widget_add_controller(g_float_top, GTK_EVENT_CONTROLLER(float_drag));
+    gtk_window_set_child(GTK_WINDOW(g_window), g_float_top);
     gtk_widget_add_tick_callback(g_content, on_layout_tick, NULL, NULL);
 
     load_panels();

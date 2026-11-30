@@ -65,7 +65,7 @@ const Loaded = struct {
 
 /// The theme entry points of the loaded plugins. Only ever appended (by the thread that loads a plugin), and read by
 /// whichever thread changes the theme, so the count is published with release/acquire and no lock is needed.
-var theme_fns: [32]?ThemeFn = [_]?ThemeFn{null} ** 32;
+var theme_fns: [32]?ThemeFn = @splat(null);
 var theme_count: usize = 0;
 
 /// 1 when the app's theme is dark: every setting but "light" ("system" is shown dark until the shell follows the desktop).
@@ -89,7 +89,7 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
     if (loaded.getPtr(id)) |entry| return entry;
     const path = (try plugins.nativeLibrary(a, id)) orelse return error.NotNative;
     const abi = (try plugins.nativeAbi(a, id)) orelse return error.NotNative;
-    const path_z = try a.dupeZ(u8, path);
+    const path_z = try a.dupeSentinel(u8, path, 0);
     var lib = try std.DynLib.open(path_z);
     errdefer lib.close();
     const init = lib.lookup(InitFn, "vibe_plugin_init") orelse return error.MissingSymbol;
@@ -97,7 +97,7 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
     const frame_fn = lib.lookup(FrameFn, "vibe_panel_frame") orelse return error.MissingSymbol;
 
     // The plugin keeps the pointer, so the table lives on the heap for as long as the app runs.
-    const data_dir = try cmd.gpa.dupeZ(u8, try plugins.pluginDataDir(a, id));
+    const data_dir = try cmd.gpa.dupeSentinel(u8, try plugins.pluginDataDir(a, id), 0);
     const host = try cmd.gpa.create(Host);
     host.* = .{
         .abi = @intCast(abi),
@@ -127,7 +127,7 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
 pub fn openNative(a: std.mem.Allocator, id: []const u8, command: []const []const u8) !void {
     const lib = try load(a, id);
     const argv = try a.alloc([*c]u8, command.len + 1);
-    for (command, 0..) |part, i| argv[i] = (try a.dupeZ(u8, part)).ptr;
+    for (command, 0..) |part, i| argv[i] = (try a.dupeSentinel(u8, part, 0)).ptr;
     argv[command.len] = null;
     if (lib.open(argv.ptr) != 0) return error.PanelFailed;
 }

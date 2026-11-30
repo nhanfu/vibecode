@@ -11,6 +11,8 @@ pub const AppSettings = struct {
     dropOpacity: f64 = 0.97,
     hideOnBlur: bool = false,
     seeThrough: bool = false,
+    /// How see-through the menu bar and the Settings panel are: the share of the theme's background that shows (1 = solid).
+    barOpacity: f64 = 0.85,
     openAtLogin: ?bool = null,
     /// The plugin ids in the order of the title bar's icons (the panels the user moved). Null: the plugins' order.
     panelOrder: ?[]const []const u8 = null,

@@ -11,7 +11,7 @@ pub fn appSettings(_: cmd.Invocation, output: []u8) ![]const u8 {
     return cmd.json(output, settings.get());
 }
 
-const allowed_settings = [_][]const u8{ "theme", "dropOpacity", "dropHeight", "hideOnBlur", "seeThrough", "panelOrder" };
+const allowed_settings = [_][]const u8{ "theme", "dropOpacity", "dropHeight", "hideOnBlur", "seeThrough", "barOpacity", "panelOrder" };
 
 /// `{ patch }`: only the page-level settings may change through here.
 pub fn appSetSettings(invocation: cmd.Invocation, output: []u8) ![]const u8 {
@@ -144,7 +144,7 @@ pub fn sample(a: std.mem.Allocator) !?Sample {
     }
 
     // the app's own process, and every process started from inside the set, until no more join
-    var inside = [_]bool{false} ** max_procs;
+    var inside: [max_procs]bool = @splat(false);
     for (procs[0..count], 0..) |p, i| {
         if (p.pid == self_pid) inside[i] = true;
     }
