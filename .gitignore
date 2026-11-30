@@ -9,3 +9,5 @@ plugins/*/source
 plugins/*/server
 native/.zig-cache
 native/zig-out
+.zig-cache/
+.claude/worktrees/
