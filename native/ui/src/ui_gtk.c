@@ -17,6 +17,7 @@
 #include "keys.h"
 #include "shortcuts.h"
 #include "manager.h"
+#include "tray.h"
 #include "icons.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -1534,6 +1535,7 @@ static void on_float_drag_update(GtkGestureDrag *g, double offset_x, double offs
 
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
+    tray_start(); /* the tray icon, with "New VIBE CODE" in its menu */
     vibe_plugin_warm_up();
     vibe_ui_set_host(shell_overlay, shell_eval);
     vibe_ui_set_url_opener(open_link);
