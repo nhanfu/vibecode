@@ -54,7 +54,7 @@ export fn vibe_app_snapshot(procs: [*]CProc, cap: usize, totals: *CTotals) c_int
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const s = (appcmds.sample(a) catch return -1) orelse return -1;
+    const s = (appcmds.sample(a, cap) catch return -1) orelse return -1;
     std.mem.sort(appcmds.Row, s.rows, {}, appcmds.busier);
     const n = @min(s.rows.len, cap);
     for (s.rows[0..n], 0..) |row, i| {

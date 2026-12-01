@@ -20,6 +20,7 @@ static int g_dirty;    /* edits not saved yet */
 static int g_adding;   /* a new rule is being typed in the last row */
 static int g_busy;     /* rows are being rebuilt: events from them are ignored */
 static int g_rebuild_pending;
+static int g_unreadable;  /* the file could not be read or is not a rules array: saving would overwrite it */
 
 static GtkWidget *g_root, *g_rows, *g_status, *g_save_button;
 
@@ -66,9 +67,13 @@ static void read_file(void) {
         json_free(root);
     }
     g_file_count = keys_parse_file(text ? text : "", g_file, MAX_FILE);
+    g_unreadable = n < 0;
     if (g_file_count < 0) {
         g_file_count = 0;
+        g_unreadable = 1;
         set_status("keybindings.json is not a JSON array: the defaults are in force");
+    } else if (g_unreadable) {
+        set_status("keybindings.json could not be read: the defaults are in force");
     }
     keys_load(text);
     g_free(text);
@@ -78,6 +83,10 @@ static void read_file(void) {
 }
 
 static void save_file(void) {
+    if (g_unreadable) {
+        set_status("keybindings.json is not valid, so it is not overwritten: fix it in a text editor first");
+        return;
+    }
     char *text = keys_format_file(g_file, g_file_count);
     GString *payload = g_string_new("{\"text\":");
     json_string(payload, text);
@@ -115,7 +124,7 @@ static void schedule_rebuild(void) {
 static int file_index_of(const char *command, const char *key, const char *when) {
     for (int i = 0; i < g_file_count; i++) {
         if (g_file[i].command[0] == '-') continue;
-        if (!strcmp(g_file[i].command, command) && !strcmp(g_file[i].key, key) && !strcmp(g_file[i].when, when)) return i;
+        if (!strcmp(g_file[i].command, command) && keys_same_key(g_file[i].key, key) && !strcmp(g_file[i].when, when)) return i;
     }
     return -1;
 }
@@ -389,7 +398,7 @@ static gboolean rebuild_idle(gpointer data) {
     }
     if (g_adding) gtk_box_append(GTK_BOX(g_rows), make_row("", "", "", 1, -1, 1));
     g_busy = 0;
-    if (!g_dirty) set_status(n ? "Click a field to change it. Enter or leaving the field applies it." : "No shortcuts.");
+    if (!g_dirty && !g_unreadable) set_status(n ? "Click a field to change it. Enter or leaving the field applies it." : "No shortcuts.");
     return G_SOURCE_REMOVE;
 }
 

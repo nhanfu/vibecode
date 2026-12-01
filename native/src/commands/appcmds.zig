@@ -115,7 +115,9 @@ fn commandLine(a: std.mem.Allocator, pid: i32, max: usize) []const u8 {
 
 /// The app's processes now: the app itself, and every process started from inside that set (its web view, its
 /// plugins), each with its share of the machine's CPU since the previous reading. Null when /proc cannot be read.
-pub fn sample(a: std.mem.Allocator) !?Sample {
+/// Only the `detail` busiest processes get their name, program, command line and group read (each is a few file
+/// reads); the others are left out of `rows`, but still count in `processes`.
+pub fn sample(a: std.mem.Allocator, detail: usize) !?Sample {
     const self_pid: i32 = @intCast(std.os.linux.getpid());
     var procs: [max_procs]Proc = undefined;
     var count: usize = 0;
@@ -143,25 +145,36 @@ pub fn sample(a: std.mem.Allocator) !?Sample {
         count += 1;
     }
 
-    // the app's own process, and every process started from inside the set, until no more join
-    var inside: [max_procs]bool = @splat(false);
-    for (procs[0..count], 0..) |p, i| {
-        if (p.pid == self_pid) inside[i] = true;
-    }
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (procs[0..count], 0..) |p, i| {
-            if (inside[i]) continue;
-            for (procs[0..count], 0..) |parent, j| {
-                if (inside[j] and parent.pid == p.ppid) {
-                    inside[i] = true;
-                    changed = true;
-                    break;
-                }
+    // where each process is in this reading: a pid finds its index in one lookup, not a scan of the list
+    var index = std.AutoHashMap(i32, usize).init(a);
+    defer index.deinit();
+    for (procs[0..count], 0..) |p, i| try index.put(p.pid, i);
+
+    // the app's own process, and every process started from inside the set. state: 0 not yet known, 1 inside, 2 outside.
+    // Each chain of parents is walked once: its processes take the answer of the first one already known.
+    var state: [max_procs]u8 = @splat(0);
+    var chain: [max_procs]usize = undefined;
+    for (0..count) |start| {
+        var n: usize = 0;
+        var cur = start;
+        const inside = while (true) {
+            if (state[cur] != 0) break state[cur] == 1;
+            if (procs[cur].pid == self_pid) {
+                state[cur] = 1;
+                break true;
             }
-        }
+            if (n == max_procs) break false; // a chain that never reaches the app: a loop in the parents
+            chain[n] = cur;
+            n += 1;
+            cur = index.get(procs[cur].ppid) orelse break false;
+        };
+        for (chain[0..n]) |c| state[c] = if (inside) 1 else 2;
     }
+
+    // each process's ticks at the previous reading
+    var previous = std.AutoHashMap(i32, u64).init(a);
+    defer previous.deinit();
+    for (last_pids[0..last_pid_count], last_pid_ticks[0..last_pid_count]) |pid, t| try previous.put(pid, t);
 
     const now = cmd.nowMs();
     const cores: f64 = @floatFromInt(std.Thread.getCpuCount() catch 1);
@@ -183,33 +196,41 @@ pub fn sample(a: std.mem.Allocator) !?Sample {
     var pid_ticks: [max_procs]u64 = undefined;
     var pid_list: [max_procs]i32 = undefined;
     var members: usize = 0;
-    for (procs[0..count], 0..) |p, i| {
-        if (!inside[i]) continue;
+    for (procs[0..count]) |p| {
+        if (state[index.get(p.pid).?] != 1) continue;
         ticks += p.ticks;
         rss_pages += p.rss_pages;
         // this process's CPU since the previous reading: its ticks minus the ticks it had then (0 when it is new)
-        var before: ?u64 = null;
-        for (last_pids[0..last_pid_count], last_pid_ticks[0..last_pid_count]) |lp, lt| {
-            if (lp == p.pid) before = lt;
-        }
-        const used: u64 = if (before) |b| (if (p.ticks >= b) p.ticks - b else 0) else 0;
+        const used: u64 = if (previous.get(p.pid)) |b| (if (p.ticks >= b) p.ticks - b else 0) else 0;
         pid_list[members] = p.pid;
         pid_ticks[members] = p.ticks;
         members += 1;
-        var comm_buf: [64]u8 = undefined;
-        const comm = readProc(std.fmt.allocPrint(a, "/proc/{d}/comm", .{p.pid}) catch "", &comm_buf) orelse "";
-        // the name is copied out: `comm` points into a buffer of this iteration
-        const name = a.dupe(u8, std.mem.trimEnd(u8, comm, "\n")) catch "?";
-        rows.append(a, .{
+        try rows.append(a, .{
             .pid = p.pid,
             .ppid = p.ppid,
-            .name = if (name.len > 0) name else "?",
-            .exe = exePath(a, p.pid),
-            .cmd = commandLine(a, p.pid, 240),
-            .group = groupOf(p.pid, procs[0..count], sidecars, self_pid),
+            .name = "",
+            .exe = "",
+            .cmd = "",
+            .group = "",
             .cpu = share(used, seconds, cores),
             .memBytes = p.rss_pages * std.heap.pageSize(),
-        }) catch {};
+        });
+    }
+
+    // the busiest come first; only they are kept, and only they are read in detail
+    std.mem.sort(Row, rows.items, {}, busier);
+    const kept = @min(rows.items.len, detail);
+    rows.shrinkRetainingCapacity(kept);
+    for (rows.items) |*row| {
+        var comm_buf: [64]u8 = undefined;
+        const comm_path = std.fmt.allocPrint(a, "/proc/{d}/comm", .{row.pid}) catch "";
+        const comm = readProc(comm_path, &comm_buf) orelse "";
+        // the name is copied out: `comm` points into a buffer of this iteration
+        const name = a.dupe(u8, std.mem.trimEnd(u8, comm, "\n")) catch "?";
+        row.name = if (name.len > 0) name else "?";
+        row.exe = exePath(a, row.pid);
+        row.cmd = commandLine(a, row.pid, 240);
+        row.group = groupOf(row.pid, &index, procs[0..count], sidecars, self_pid);
     }
 
     var cpu: f64 = 0;
@@ -232,7 +253,7 @@ pub fn sample(a: std.mem.Allocator) !?Sample {
 
 /// The tab a process belongs to: the id of the sidecar it runs under, else "app". Climbs the parents until one of
 /// them is a sidecar or the app itself (a bounded number of steps, so a broken chain ends quietly).
-fn groupOf(pid: i32, procs: []const Proc, sidecars: []const plugins.SidecarPid, self_pid: i32) []const u8 {
+fn groupOf(pid: i32, index: *const std.AutoHashMap(i32, usize), procs: []const Proc, sidecars: []const plugins.SidecarPid, self_pid: i32) []const u8 {
     var cur = pid;
     var steps: usize = 0;
     while (steps < 64) : (steps += 1) {
@@ -240,11 +261,8 @@ fn groupOf(pid: i32, procs: []const Proc, sidecars: []const plugins.SidecarPid, 
         for (sidecars) |sc| {
             if (sc.pid == cur) return sc.id;
         }
-        var parent: ?i32 = null;
-        for (procs) |p| {
-            if (p.pid == cur) parent = p.ppid;
-        }
-        cur = parent orelse return "app";
+        const at = index.get(cur) orelse return "app";
+        cur = procs[at].ppid;
     }
     return "app";
 }
@@ -254,7 +272,7 @@ pub fn appStats(_: cmd.Invocation, output: []u8) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const s = (try sample(a)) orelse return cmd.fail(output, "no /proc");
+    const s = (try sample(a, max_hover)) orelse return cmd.fail(output, "no /proc");
     std.mem.sort(Row, s.rows, {}, busier);
     const listed = s.rows[0..@min(s.rows.len, max_hover)];
     return cmd.json(output, .{
@@ -272,7 +290,7 @@ pub fn appTree(_: cmd.Invocation, output: []u8) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const s = (try sample(a)) orelse return cmd.fail(output, "no /proc");
+    const s = (try sample(a, max_listed)) orelse return cmd.fail(output, "no /proc");
     std.mem.sort(Row, s.rows, {}, busier);
     const listed = s.rows[0..@min(s.rows.len, max_listed)];
     return cmd.json(output, .{

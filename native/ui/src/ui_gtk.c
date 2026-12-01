@@ -668,6 +668,8 @@ typedef struct {
     int pinned;        // shown together with the selected panel
     int closed;        // closed by the user: not shown until it is chosen again
     int framed;        // native panels: their frame is on the window now
+    double fx, fy, fw, fh; // native panels: the frame last sent
+    unsigned gen;      // page panels: counts the closes, so a start made before a close is recognized
 } Panel;
 
 static Panel g_panels[MAX_PANELS];
@@ -754,9 +756,15 @@ static gboolean on_layout_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data
         }
         graphene_rect_t r;
         if (!gtk_widget_compute_bounds(p->pane, g_overlay, &r)) continue;
-        vibe_plugin_native_frame(p->id, graphene_rect_get_x(&r), graphene_rect_get_y(&r),
-                                 graphene_rect_get_width(&r), graphene_rect_get_height(&r), 1);
+        double x = graphene_rect_get_x(&r), y = graphene_rect_get_y(&r);
+        double w = graphene_rect_get_width(&r), h = graphene_rect_get_height(&r);
+        if (p->framed && x == p->fx && y == p->fy && w == p->fw && h == p->fh) continue;
+        vibe_plugin_native_frame(p->id, x, y, w, h, 1);
         p->framed = 1;
+        p->fx = x;
+        p->fy = y;
+        p->fw = w;
+        p->fh = h;
     }
     return G_SOURCE_CONTINUE;
 }
@@ -823,6 +831,7 @@ typedef struct Job {
     ManagerDone done;
     void *user;
     int ok;
+    unsigned gen;  /* JOB_PAGE: the panel's close count when the start was made */
 } Job;
 
 enum { JOB_PAGE, JOB_CMD };
@@ -889,6 +898,12 @@ static gboolean page_ready(Job *job) {
         return G_SOURCE_REMOVE;
     }
     Panel *p = &g_panels[index];
+    if (job->gen != p->gen) {
+        /* the panel was closed after this start: its sidecar was stopped after it started, so the URL is dead.
+         * The panel's starting flag belongs to a later start, so it is left alone. */
+        g_free(job);
+        return G_SOURCE_REMOVE;
+    }
     p->starting = 0;
     if (job->ok) {
         p->error[0] = 0;
@@ -915,6 +930,7 @@ static void start_page(int index) {
     job->kind = JOB_PAGE;
     snprintf(job->id, sizeof job->id, "%s", p->id);
     job->index = index;
+    job->gen = p->gen;
     job->dark = vibe_app_prefers_dark();
     g_async_queue_push(g_page_queue, job);
 }
@@ -970,6 +986,7 @@ static void close_panel(int index) {
     p->pinned = 0;
     if (g_active == index) g_active = -1;
     if (p->kind == PANEL_KIND_PAGE) {
+        p->gen++;
         if (p->web) {
             gtk_overlay_remove_overlay(GTK_OVERLAY(p->pane), p->web);
             p->web = NULL;
@@ -1190,7 +1207,18 @@ static void load_keys(void) {
 // first. It is started from here (not by the command layer) so that it keeps this process's display and session.
 static void relaunch_app(void) {
     char *exe = g_file_read_link("/proc/self/exe", NULL);
-    if (!exe) return; /* this copy stays open: quitting without a new copy would lose the app */
+    /* a binary rebuilt while running is linked as "<path> (deleted)": the new file is at <path> */
+    static const char deleted[] = " (deleted)";
+    if (exe) {
+        size_t len = strlen(exe), tail = sizeof deleted - 1;
+        if (len > tail && !strcmp(exe + len - tail, deleted)) exe[len - tail] = 0;
+    }
+    /* this copy stays open when there is no file to start: quitting without a new copy would lose the app */
+    if (!exe || access(exe, X_OK) != 0) {
+        fprintf(stderr, "reload window: cannot start %s\n", exe ? exe : "the app");
+        g_free(exe);
+        return;
+    }
     char *argv[] = {"/bin/sh", "-c", "sleep 1; exec \"$0\"", exe, NULL};
     GError *err = NULL;
     gboolean started = g_spawn_async(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, &err);

@@ -464,6 +464,13 @@ int keys_check_key(const char *text) {
     return canon_key(text, key, sizeof key);
 }
 
+/* 1 when two key texts name the same key or chord ("Ctrl+Shift+P" and "ctrl+shift+p"), else 0. */
+int keys_same_key(const char *a, const char *b) {
+    char ca[96], cb[96];
+    if (!canon_key(a, ca, sizeof ca) || !canon_key(b, cb, sizeof cb)) return 0;
+    return !strcmp(ca, cb);
+}
+
 /* 1 when a `when` clause reads (an empty one always does), else 0. */
 int keys_check_when(const char *text) {
     KeyContext ctx = {0, NULL};
