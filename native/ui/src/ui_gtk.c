@@ -16,6 +16,7 @@
 #include "json.h"
 #include "keys.h"
 #include "shortcuts.h"
+#include "palette.h"
 #include "manager.h"
 #include "tray.h"
 #include "icons.h"
@@ -1185,6 +1186,22 @@ static void load_keys(void) {
     if (keys_problem()[0]) fprintf(stderr, "keybindings.json: %s\n", keys_problem());
 }
 
+// Reload Window: a new copy of the app starts a second after this one has quit, so the windows and the plugins close
+// first. It is started from here (not by the command layer) so that it keeps this process's display and session.
+static void relaunch_app(void) {
+    char *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (!exe) return; /* this copy stays open: quitting without a new copy would lose the app */
+    char *argv[] = {"/bin/sh", "-c", "sleep 1; exec \"$0\"", exe, NULL};
+    GError *err = NULL;
+    gboolean started = g_spawn_async(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, &err);
+    if (!started) {
+        fprintf(stderr, "reload window: %s\n", err->message);
+        g_clear_error(&err);
+    }
+    g_free(exe);
+    if (started) g_application_quit(g_application_get_default());
+}
+
 static void set_fullscreen(int on) {
     if (on) gtk_window_fullscreen(GTK_WINDOW(g_window));
     else gtk_window_unfullscreen(GTK_WINDOW(g_window));
@@ -1397,6 +1414,8 @@ static void run_command(const char *name) {
     if (!strncmp(name, "agentPane:", 10)) open_agent_pane(name + 10, "right");
     else if (!strncmp(name, "agentPaneDown:", 14)) open_agent_pane(name + 14, "down");
     else if (!strcmp(name, "reloadApp")) load_keys();
+    else if (!strcmp(name, "reloadWindow")) relaunch_app();
+    else if (!strcmp(name, "commandPalette")) palette_toggle();
     else if (!strcmp(name, "theme")) toggle_theme();
     else if (!strcmp(name, "viewPlugins")) open_plugins();
     else if (!strcmp(name, "keyboardShortcuts")) open_keybindings_file();
@@ -1661,6 +1680,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_main_key), NULL);
     gtk_widget_add_controller(g_window, keys);
+    palette_init(GTK_WINDOW(g_window), run_command);
 
     gtk_window_present(GTK_WINDOW(g_window));
     on_tick(NULL);
