@@ -930,6 +930,7 @@ GtkWidget* make_widget(EngineView* v) {
   g_signal_connect(v->im, "preedit-changed", G_CALLBACK(on_im_preedit_changed), v);
   g_signal_connect(v->im, "preedit-end", G_CALLBACK(on_im_preedit_end), v);
 
+  track_keys(area);
   GtkEventController* key = gtk_event_controller_key_new();
   gtk_event_controller_key_set_im_context(GTK_EVENT_CONTROLLER_KEY(key), v->im);
   g_signal_connect(key, "key-pressed", G_CALLBACK(on_key_pressed), v);
@@ -1202,6 +1203,10 @@ void engine_view_forward(EngineView *v) {
 
 void engine_view_reload(EngineView *v) {
   if (v && v->client && v->client->browser) v->client->browser->Reload();
+}
+
+void engine_view_reload_ignore_cache(EngineView *v) {
+  if (v && v->client && v->client->browser) v->client->browser->ReloadIgnoreCache();
 }
 
 void engine_view_stop(EngineView *v) {

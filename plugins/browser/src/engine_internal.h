@@ -270,6 +270,7 @@ VB_HIDDEN uint32_t utf16_units(const char* s, const char* end);
 VB_HIDDEN void on_im_preedit_changed(GtkIMContext* im, gpointer user);
 VB_HIDDEN void on_im_preedit_end(GtkIMContext*, gpointer user);
 VB_HIDDEN void on_im_commit(GtkIMContext*, const char* text, gpointer user);
+VB_HIDDEN void track_keys(GtkWidget* area);
 VB_HIDDEN CefRefPtr<CefBrowserHost> engine_view_host(EngineView* v);
 
 }  // namespace vibe_engine

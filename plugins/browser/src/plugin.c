@@ -1123,20 +1123,13 @@ void reopen_closed(void) {
   g_free(u);
 }
 
-/* Keys the app uses (F11 full screen, Ctrl+Shift+arrows to move between mini-apps, Ctrl+Shift+R reload):
-   the page must not take them, so they are dispatched to the app's page as key events. */
+/* Keys the app uses (F11 full screen, Ctrl+Shift+arrows to move between mini-apps): the page must not take them,
+   * so they are dispatched to the app's page as key events. */
 void pass_to_app(guint keyval, GdkModifierType state) {
-  const char *key = NULL;
-  const char *code = NULL;
-  char letter[2] = {0, 0};
+  const char *key = "ArrowRight";
+  const char *code = "ArrowRight";
   if (keyval == GDK_KEY_F11) { key = "F11"; code = "F11"; }
   else if (keyval == GDK_KEY_Left) { key = "ArrowLeft"; code = "ArrowLeft"; }
-  else if (keyval == GDK_KEY_Right) { key = "ArrowRight"; code = "ArrowRight"; }
-  else {
-    letter[0] = (keyval == GDK_KEY_R) ? 'R' : 'r';
-    key = letter;
-    code = "KeyR";
-  }
   char script[512];
   snprintf(script, sizeof script,
     "window.dispatchEvent(new KeyboardEvent('keydown',{key:'%s',code:'%s',ctrlKey:%s,shiftKey:%s,altKey:false,metaKey:false,bubbles:true,cancelable:true}));",
@@ -1148,7 +1141,7 @@ gboolean is_app_key(guint keyval, GdkModifierType state) {
   if (keyval == GDK_KEY_F11) return TRUE;
   const GdkModifierType need = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
   if ((state & need) != need || (state & GDK_ALT_MASK)) return FALSE;
-  return keyval == GDK_KEY_Left || keyval == GDK_KEY_Right || keyval == GDK_KEY_r || keyval == GDK_KEY_R;
+  return keyval == GDK_KEY_Left || keyval == GDK_KEY_Right;
 }
 
 /* The app learns that the browser has the keyboard, so the mini-app commands act on it. */
@@ -1188,6 +1181,16 @@ static gboolean key_escape(void) {
   if (gtk_widget_get_visible(GTK_WIDGET(suggest_pop))) { gtk_popover_popdown(GTK_POPOVER(suggest_pop)); return TRUE; }
   if (cur && engine_view_loading(cur->view)) { engine_view_stop(cur->view); return TRUE; }
   return FALSE;
+}
+
+/* Ctrl+Shift+R: reloads the page without its cache, so a frontend under development shows its latest code. An error
+ * page tries its address again, as Reload does. */
+static void on_reload_hard(void) {
+  if (!cur) return;
+  char *failed = error_page_url(view_uri(cur->view));
+  if (failed) tab_load(cur, failed);
+  else engine_view_reload_ignore_cache(cur->view);
+  g_free(failed);
 }
 
 /* Back, forward, reload, the address bar, the new tab page, the page's developer tools. */
@@ -1262,6 +1265,7 @@ gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifi
   if (keyval == GDK_KEY_Escape) return key_escape();
   if (key_navigation(keyval, alt, k)) return TRUE;
   if (!ctrl) return FALSE;
+  if (shift && k == 'r') { on_reload_hard(); return TRUE; }
   if (key_ctrl_tabs(keyval, shift, k)) return TRUE;
   if (shift) return FALSE;
   return key_ctrl_letters(k);

@@ -85,31 +85,48 @@ void send_mouse_move(EngineView* v, double x, double y, guint state, bool leave)
   host->SendMouseMoveEvent(me, leave);
 }
 
-void send_key(EngineView* v, guint keyval, guint keycode, guint state, bool down) {
+// The key itself: a key-down or a key-up (the page sees the key, not the text it types).
+void send_raw_key(EngineView* v, guint keyval, guint keycode, guint state, bool down) {
   CefRefPtr<CefBrowserHost> host = engine_view_host(v);
   if (!host) return;
-  int vk = vk_for_keyval(keyval);
-  guint32 uc = gdk_keyval_to_unicode(keyval);
-  if (!vk && uc && uc < 0x7f) vk = static_cast<int>(uc);
   CefKeyEvent e;
   e.size = sizeof(e);
-  e.windows_key_code = vk;
+  e.windows_key_code = vk_for_keyval(keyval);
+  if (!e.windows_key_code) {
+    guint32 uc = gdk_keyval_to_unicode(keyval);
+    if (uc && uc < 0x7f) e.windows_key_code = static_cast<int>(uc);
+  }
   e.native_key_code = static_cast<int>(keycode);
   e.modifiers = cef_modifiers(state);
   e.is_system_key = false;
   e.focus_on_editable_field = false;
   e.type = down ? KEYEVENT_RAWKEYDOWN : KEYEVENT_KEYUP;
   host->SendKeyEvent(e);
-  if (!down) return;
-  // Text: a CHAR event, unless a Ctrl or Alt chord (those are shortcuts, not text).
+}
+
+// The text a key types: a CHAR event, unless a Ctrl or Alt chord (those are shortcuts, not text).
+void send_text(EngineView* v, guint keyval, guint keycode, guint state) {
+  CefRefPtr<CefBrowserHost> host = engine_view_host(v);
+  if (!host) return;
+  guint32 uc = gdk_keyval_to_unicode(keyval);
   bool chord = (state & (GDK_CONTROL_MASK | GDK_ALT_MASK)) != 0;
-  if (uc && !chord && (uc >= 0x20 || uc == 0x09 || uc == 0x0D || uc == 0x08) && uc != 0x7f && uc < 0xFFFF) {
-    e.type = KEYEVENT_CHAR;
-    e.windows_key_code = static_cast<int>(uc);
-    e.character = static_cast<char16_t>(uc);
-    e.unmodified_character = static_cast<char16_t>(uc);
-    host->SendKeyEvent(e);
-  }
+  if (!uc || chord || !((uc >= 0x20 || uc == 0x09 || uc == 0x0D || uc == 0x08) && uc != 0x7f && uc < 0xFFFF)) return;
+  CefKeyEvent e;
+  e.size = sizeof(e);
+  e.windows_key_code = static_cast<int>(uc);
+  e.native_key_code = static_cast<int>(keycode);
+  e.modifiers = cef_modifiers(state);
+  e.is_system_key = false;
+  e.focus_on_editable_field = false;
+  e.type = KEYEVENT_CHAR;
+  e.character = static_cast<char16_t>(uc);
+  e.unmodified_character = static_cast<char16_t>(uc);
+  host->SendKeyEvent(e);
+}
+
+void send_key(EngineView* v, guint keyval, guint keycode, guint state, bool down) {
+  send_raw_key(v, keyval, keycode, state, down);
+  if (down) send_text(v, keyval, keycode, state);
 }
 
 void on_press(GtkGestureClick* g, gint n, gdouble x, gdouble y, gpointer user) {
@@ -206,6 +223,61 @@ void on_copy_done(void* user, const char* result, const char* error) {
 
 void on_ignore_done(void*, const char*, const char*) {}
 
+// A space key waiting for the page's answer (see on_key_pressed).
+struct SpaceKey {
+  EngineView* view;
+  guint keycode;
+  guint state;
+};
+
+// The space key: when a field or a button has the focus the page takes the space as text (or a click); otherwise
+// the page scrolls by a screen. The scripts return "field" or "page".
+const char* kSpaceScript =
+    "(function(){var a=document.activeElement;"
+    "if(a&&(a.isContentEditable||/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(a.tagName)))return 'field';"
+    "window.scrollBy(0,window.innerHeight*0.875);return 'page';})()";
+const char* kSpaceBackScript =
+    "(function(){var a=document.activeElement;"
+    "if(a&&(a.isContentEditable||/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(a.tagName)))return 'field';"
+    "window.scrollBy(0,-window.innerHeight*0.875);return 'page';})()";
+
+// The space's answer: a field or a button takes the space as text, the page has scrolled already.
+void on_space_done(void* user, const char* result, const char* error) {
+  SpaceKey* sk = static_cast<SpaceKey*>(user);
+  if (!error && result && strcmp(result, "field") == 0 && g_live_views.count(sk->view)) {
+    send_text(sk->view, GDK_KEY_space, sk->keycode, sk->state);
+  }
+  delete sk;
+}
+
+// The last key press the view saw, when it was a space: the input method takes the key before the view's own
+// controller does, so the space is recorded by a controller that has no input method (see track_keys).
+static guint g_space_keycode = 0;
+static GdkModifierType g_space_state = (GdkModifierType)0;
+
+static gboolean on_key_seen(GtkEventControllerKey*, guint keyval, guint keycode, GdkModifierType state, gpointer) {
+  g_space_keycode = keyval == GDK_KEY_space ? keycode : 0;
+  g_space_state = state;
+  return FALSE;
+}
+
+// The view's key events, seen before its input method takes them. It only records: the events go on as before.
+void track_keys(GtkWidget* area) {
+  GtkEventController* seen = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(seen, GTK_PHASE_CAPTURE);
+  g_signal_connect(seen, "key-pressed", G_CALLBACK(on_key_seen), nullptr);
+  gtk_widget_add_controller(area, seen);
+}
+
+// A space key press: the key goes to the page, and the page decides (see on_space_done) what the space does.
+void space_key(EngineView* v, guint keycode, guint state) {
+  send_raw_key(v, GDK_KEY_space, keycode, state, true);
+  SpaceKey* sk = new SpaceKey{v, keycode, state};
+  engine_view_eval(v, (state & GDK_SHIFT_MASK) ? kSpaceBackScript : kSpaceScript, on_space_done, sk);
+}
+
+
+
 // Copies the selection of the view to GTK's clipboard, and removes it too when cut.
 void clipboard_copy(EngineView* v, bool cut) {
   if (!v || !v->widget) return;
@@ -254,6 +326,10 @@ gboolean on_key_pressed(GtkEventControllerKey*, guint keyval, guint keycode, Gdk
       case 'v': clipboard_paste(v); return TRUE;
       default: break;
     }
+  }
+  if (keyval == GDK_KEY_space && !(state & GDK_CONTROL_MASK) && !(state & GDK_ALT_MASK)) {
+    space_key(v, keycode, state);
+    return TRUE;
   }
   send_key(v, keyval, keycode, state, true);
   return TRUE;  // the page gets every other key while the view has focus
@@ -323,7 +399,17 @@ void on_im_preedit_end(GtkIMContext*, gpointer user) {
 
 // The input method finished a character or word: it goes to the page as typed text.
 void on_im_commit(GtkIMContext*, const char* text, gpointer user) {
-  CefRefPtr<CefBrowserHost> host = engine_view_host(static_cast<EngineView*>(user));
+  EngineView* v = static_cast<EngineView*>(user);
+  // An input method (IBus) takes the space key and passes it on as text: then the page never sees a key press, and
+  // does not scroll. A lone space is the space key, as the view last saw it (see on_key_seen).
+  if (text && strcmp(text, " ") == 0) {
+    // The space's keycode is 65 on X11 and Wayland alike, when the view did not see the press itself.
+    const guint keycode = g_space_keycode ? g_space_keycode : 65;
+    space_key(v, keycode, g_space_state);
+    g_space_keycode = 0;
+    return;
+  }
+  CefRefPtr<CefBrowserHost> host = engine_view_host(v);
   if (host && text && *text) host->ImeCommitText(CefString(text), CefRange(UINT32_MAX, UINT32_MAX), 0);
 }
 
