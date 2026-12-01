@@ -46,6 +46,7 @@ void tc_write(const uint8_t *data, size_t len);
 void tc_resize(uint16_t cols, uint16_t rows);
 void tc_scroll(int32_t delta);
 int tc_mouse_tracking(void);
+void tc_paste(char *text, size_t len);
 void tc_snapshot(TcFrame *out);
 
 // Kitty graphics (termcore.zig): the placements on screen, and the pixels of one stored image.
@@ -786,11 +787,34 @@ static gboolean terminal_key(GtkEventController *ctl, int action, guint keycode,
   return tc_key((uint32_t)(keycode - 8), action, gh_mods(state), consumed, utf8, n, unshifted) ? TRUE : FALSE;
 }
 
+// Ctrl+Shift+V: the clipboard's text goes to the program, as a terminal's paste does (the program gets it framed when it
+// asked for bracketed paste, as herdr and shells do).
+static void on_paste_read(GObject *source, GAsyncResult *res, gpointer data) {
+  (void)data;
+  GError *err = NULL;
+  char *text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, &err);
+  if (text) {
+    tc_paste(text, strlen(text));
+    g_free(text);
+  }
+  if (err) g_error_free(err);
+}
+
+static gboolean is_paste_key(guint keyval, GdkModifierType state) {
+  const GdkModifierType need = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
+  if ((state & need) != need || (state & GDK_ALT_MASK)) return FALSE;
+  return keyval == GDK_KEY_v || keyval == GDK_KEY_V;
+}
+
 static gboolean on_key(GtkEventControllerKey *k, guint keyval, guint keycode, GdkModifierType state, gpointer data) {
-  (void)k;
   (void)data;
   if (is_app_key(keyval, state)) {
     pass_to_app(keyval, state);
+    return TRUE;
+  }
+  if (is_paste_key(keyval, state)) {
+    GtkWidget *area = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(k));
+    gdk_clipboard_read_text_async(gtk_widget_get_clipboard(area), NULL, on_paste_read, NULL);
     return TRUE;
   }
   if (keycode < 8 || keycode >= 256) return FALSE;

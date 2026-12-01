@@ -195,6 +195,21 @@ pub export fn tc_write(data: [*c]const u8, len: usize) void {
     }
 }
 
+/// Pastes text into the program the way the terminal's paste does: framed in bracketed paste markers when the program
+/// asked for them (mode 2004), newlines turned into carriage returns otherwise, and the bytes that could inject
+/// commands removed. The text is changed in place (the caller owns it).
+pub export fn tc_paste(text: [*c]u8, len: usize) void {
+    if (master < 0 or len == 0) return;
+    var mode = c.GhosttyTerminalModeConfig{ .mode = c.ghostty_mode_new(2004, false), .value = false };
+    _ = c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_MODE, &mode);
+    const cap = len + 16; // the markers add 12 bytes; nothing else grows
+    const buf = std.heap.c_allocator.alloc(u8, cap) catch return;
+    defer std.heap.c_allocator.free(buf);
+    var written: usize = 0;
+    if (c.ghostty_paste_encode(text, len, mode.value, buf.ptr, cap, &written) != c.GHOSTTY_SUCCESS) return;
+    tc_write(buf.ptr, written);
+}
+
 /// The size of one cell in pixels. The panel sets it once, before the child starts.
 pub export fn tc_set_cell_px(w: u32, h: u32) void {
     cell_w_px = w;
