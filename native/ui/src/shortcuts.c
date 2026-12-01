@@ -13,27 +13,46 @@ long vibe_cmd(const char *name, const char *payload, char *out, size_t cap);
 #define MAX_FILE 256
 #define ANSWER_CAP (1024 * 1024)
 
+/* The widths of the fixed columns. The command and the when take the rest of the row, so a long text is cut with
+ * "…" (the full text is in its tooltip) instead of widening the panel. */
+#define KEY_W 104
+#define SRC_W 52
+#define ACT_W 60
+
 /* The user's rules, as the file has them: the model the editor changes. */
 static KeyEntry g_file[MAX_FILE];
 static int g_file_count;
-static int g_dirty;    /* edits not saved yet */
-static int g_adding;   /* a new rule is being typed in the last row */
+static int g_dirty;     /* edits not saved yet */
+static int g_adding;    /* a new rule is being typed in the last row */
 static int g_busy;     /* rows are being rebuilt: events from them are ignored */
 static int g_rebuild_pending;
-static int g_unreadable;  /* the file could not be read or is not a rules array: saving would overwrite it */
+static int g_unreadable; /* the file could not be read or is not a rules array: saving would overwrite it */
+static char g_query[64]; /* the search text: only the rules that contain it are shown */
 
-static GtkWidget *g_root, *g_rows, *g_status, *g_save_button;
+static GtkWidget *g_root, *g_rows, *g_status, *g_save_button, *g_search;
 
-/* What a row remembers: the rule as it was shown, and where it is in the file. */
+/* One rule: its cells on a line of the grid, or its editor across the same line while the rule is being changed. */
 typedef struct {
-    char command[64], key[96], when[192];
+    GtkWidget *view[5];  /* the cells of the rule: command, key, when, source, actions (the grid's columns) */
+    GtkWidget *editor;   /* the editor, across the same columns; shown instead of the cells while the rule changes */
+    GtkWidget *e_cmd, *e_key, *e_when;            /* the fields of the editor */
+    int shown;       /* the search text matches the rule */
+    char command[64], key[96], when[192];         /* the rule as it is in force */
     int user;        /* the rule came from the user's file */
     int user_index;  /* its place in g_file, or -1 */
     int adding;      /* the new-rule row */
-    int recording;   /* the key is being recorded */
+    int editing;     /* the editor is open */
+    int recording;   /* the key field takes the presses */
     int presses;
     char saved_key[96];
 } Row;
+
+static GSList *g_row_list; /* the rows on screen: freed when they are rebuilt */
+
+static void start_edit_row(Row *r);
+
+/* The grid's columns, the same for the header and every rule, so the rules line up. */
+enum { COL_CMD, COL_KEY, COL_WHEN, COL_SOURCE, COL_ACT, COL_COUNT };
 
 static void set_status(const char *text) {
     gtk_label_set_text(GTK_LABEL(g_status), text);
@@ -133,38 +152,63 @@ static void append_file_entry(const char *command, const char *key, const char *
     snprintf(e->when, sizeof e->when, "%s", when);
 }
 
-/* Reads the row's fields and changes the file. Called when a field is confirmed (Enter, or leaving it). */
-static void commit_row(GtkWidget *row) {
-    if (g_busy) return;
-    Row *r = g_object_get_data(G_OBJECT(row), "row");
-    if (!r) return;
-    GtkWidget *cmd_e = g_object_get_data(G_OBJECT(row), "cmd");
-    GtkWidget *key_e = g_object_get_data(G_OBJECT(row), "key");
-    GtkWidget *when_e = g_object_get_data(G_OBJECT(row), "when");
-    char command[64], key[96], when[192];
-    snprintf(command, sizeof command, "%s", gtk_editable_get_text(GTK_EDITABLE(cmd_e)));
-    snprintf(key, sizeof key, "%s", gtk_editable_get_text(GTK_EDITABLE(key_e)));
-    snprintf(when, sizeof when, "%s", gtk_editable_get_text(GTK_EDITABLE(when_e)));
+/* Shows the rule's cells, or its editor while it changes, and nothing when the search hides it. */
+static void row_show(Row *r) {
+    for (int i = 0; i < COL_COUNT; i++) gtk_widget_set_visible(r->view[i], r->shown && !r->editing);
+    gtk_widget_set_visible(r->editor, r->shown && r->editing);
+}
 
-    gtk_widget_remove_css_class(cmd_e, "error");
-    gtk_widget_remove_css_class(key_e, "error");
-    gtk_widget_remove_css_class(when_e, "error");
+/* Closes the editor of a row and shows the rule as it is in force. */
+static void exit_edit(Row *r) {
+    r->editing = 0;
+    r->recording = 0;
+    gtk_widget_remove_css_class(r->e_cmd, "error");
+    gtk_widget_remove_css_class(r->e_key, "error");
+    gtk_widget_remove_css_class(r->e_when, "error");
+    row_show(r);
+    if (!g_dirty && !g_unreadable) set_status("Click the pencil, or double-click a rule, to change it");
+}
+
+static void cancel_edit(Row *r) {
+    if (g_busy || !r->editing) return;
+    if (r->adding) {
+        g_adding = 0;
+        schedule_rebuild();
+        return;
+    }
+    exit_edit(r);
+}
+
+/* Reads the editor's fields and changes the file. Called when the editor is confirmed (Enter, or OK). */
+static void commit_row(Row *r) {
+    if (g_busy || !r->editing) return;
+    char command[64], key[96], when[192];
+    snprintf(command, sizeof command, "%s", r->adding ? gtk_editable_get_text(GTK_EDITABLE(r->e_cmd)) : r->command);
+    snprintf(key, sizeof key, "%s", gtk_editable_get_text(GTK_EDITABLE(r->e_key)));
+    snprintf(when, sizeof when, "%s", gtk_editable_get_text(GTK_EDITABLE(r->e_when)));
+
+    gtk_widget_remove_css_class(r->e_cmd, "error");
+    gtk_widget_remove_css_class(r->e_key, "error");
+    gtk_widget_remove_css_class(r->e_when, "error");
     if (!command[0] || command[0] == '-') {
-        gtk_widget_add_css_class(cmd_e, "error");
+        gtk_widget_add_css_class(r->e_cmd, "error");
         set_status("A rule needs a command (its name, as in the list)");
         return;
     }
     if (!keys_check_key(key)) {
-        gtk_widget_add_css_class(key_e, "error");
+        gtk_widget_add_css_class(r->e_key, "error");
         set_status("The key is not one the editor can read (e.g. ctrl+shift+p, or a chord: ctrl+k ctrl+t)");
         return;
     }
     if (!keys_check_when(when)) {
-        gtk_widget_add_css_class(when_e, "error");
+        gtk_widget_add_css_class(r->e_when, "error");
         set_status("The when condition does not read (use names, ! && || == != and brackets)");
         return;
     }
-    if (!strcmp(command, r->command) && !strcmp(key, r->key) && !strcmp(when, r->when) && !r->adding) return;
+    if (!r->adding && !strcmp(command, r->command) && !strcmp(key, r->key) && !strcmp(when, r->when)) {
+        exit_edit(r);
+        return;
+    }
 
     if (r->adding) {
         append_file_entry(command, key, when);
@@ -181,16 +225,16 @@ static void commit_row(GtkWidget *row) {
         append_file_entry(command, key, when);
         append_file_entry(removal, r->key, r->when);
     }
+    r->editing = 0;
     apply();
     mark_dirty();
     schedule_rebuild();
 }
 
-static void on_delete_row(GtkButton *b, gpointer data) {
-    (void)data;
-    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(b));
-    Row *r = g_object_get_data(G_OBJECT(row), "row");
-    if (!r || g_busy) return;
+static void on_delete_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    Row *r = data;
+    if (g_busy) return;
     if (r->adding) {
         g_adding = 0;
     } else if (r->user_index >= 0) {
@@ -205,17 +249,6 @@ static void on_delete_row(GtkButton *b, gpointer data) {
     schedule_rebuild();
 }
 
-static void on_field_activate(GtkEntry *e, gpointer data) {
-    (void)data;
-    commit_row(gtk_widget_get_parent(GTK_WIDGET(e)));
-}
-
-static void on_field_leave(GtkEventControllerFocus *c, gpointer data) {
-    (void)data;
-    GtkWidget *w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
-    commit_row(gtk_widget_get_parent(w));
-}
-
 static gboolean is_modifier(guint keyval) {
     switch (keyval) {
     case GDK_KEY_Control_L: case GDK_KEY_Control_R: case GDK_KEY_Shift_L: case GDK_KEY_Shift_R:
@@ -227,29 +260,29 @@ static gboolean is_modifier(guint keyval) {
     }
 }
 
-static void stop_recording(Row *r, GtkWidget *row) {
-    r->recording = 0;
-    GtkWidget *rec = g_object_get_data(G_OBJECT(row), "rec");
-    if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(rec))) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rec), FALSE);
+/* Enter (or OK) with no key pressed keeps the key the rule had. */
+static void confirm_edit(Row *r) {
+    if (r->recording) {
+        if (!r->presses) gtk_editable_set_text(GTK_EDITABLE(r->e_key), r->saved_key);
+        r->recording = 0;
+    }
+    commit_row(r);
 }
 
-/* While recording, the presses go into the key field: one key, or a chord of two. Enter ends it, Escape cancels. */
+/* While the key field records, the presses go into it: one key, or a chord of two. Enter confirms, Escape cancels. */
 static gboolean on_key_pressed(GtkEventControllerKey *c, guint keyval, guint code, GdkModifierType st, gpointer data) {
-    (void)code; (void)data;
-    GtkWidget *entry = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
-    GtkWidget *row = gtk_widget_get_parent(entry);
-    Row *r = g_object_get_data(G_OBJECT(row), "row");
-    if (!r || !r->recording) return FALSE;
+    (void)c; (void)code;
+    Row *r = data;
+    if (!r->recording) return FALSE;
     if (keyval == GDK_KEY_Escape) {
-        gtk_editable_set_text(GTK_EDITABLE(entry), r->saved_key);
-        stop_recording(r, row);
+        cancel_edit(r);
         return TRUE;
     }
     if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-        stop_recording(r, row);
-        commit_row(row);
+        confirm_edit(r);
         return TRUE;
     }
+    if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) return FALSE;
     if (is_modifier(keyval)) return TRUE;
     const char *name = gdk_keyval_name(keyval);
     if (!name) return TRUE;
@@ -261,35 +294,65 @@ static gboolean on_key_pressed(GtkEventControllerKey *c, guint keyval, guint cod
     snprintf(lower, sizeof lower, "%s", name);
     for (char *p = lower; *p; p++) *p = (char)g_ascii_tolower(*p);
     strncat(press, lower, sizeof press - strlen(press) - 1);
-    const char *now = gtk_editable_get_text(GTK_EDITABLE(entry));
+    const char *now = gtk_editable_get_text(GTK_EDITABLE(r->e_key));
     char text[200];
     snprintf(text, sizeof text, "%s%s%s", now, *now ? " " : "", press);
-    gtk_editable_set_text(GTK_EDITABLE(entry), text);
+    gtk_editable_set_text(GTK_EDITABLE(r->e_key), text);
     r->presses++;
-    if (r->presses >= 2) {
-        stop_recording(r, row);
-        commit_row(row);
-    }
+    if (r->presses >= 2) confirm_edit(r);
     return TRUE;
 }
 
-static void on_record_toggled(GtkToggleButton *b, gpointer data) {
-    (void)data;
-    GtkWidget *row = gtk_widget_get_parent(GTK_WIDGET(b));
-    Row *r = g_object_get_data(G_OBJECT(row), "row");
-    GtkWidget *key_e = g_object_get_data(G_OBJECT(row), "key");
-    if (!r || g_busy) return;
-    if (gtk_toggle_button_get_active(b)) {
-        snprintf(r->saved_key, sizeof r->saved_key, "%s", gtk_editable_get_text(GTK_EDITABLE(key_e)));
-        gtk_editable_set_text(GTK_EDITABLE(key_e), "");
-        r->recording = 1;
-        r->presses = 0;
-        set_status("Press the key (or two keys for a chord). Enter ends, Escape cancels.");
-        gtk_widget_grab_focus(key_e);
-    } else if (r->recording) {
-        gtk_editable_set_text(GTK_EDITABLE(key_e), r->saved_key);
-        r->recording = 0;
-    }
+/* The record button: the key field is cleared and takes the next presses. */
+static void on_record_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    Row *r = data;
+    if (g_busy || !r->editing) return;
+    gtk_editable_set_text(GTK_EDITABLE(r->e_key), "");
+    r->recording = 1;
+    r->presses = 0;
+    set_status("Press the key (or two keys for a chord). Enter confirms, Escape cancels.");
+    gtk_widget_grab_focus(r->e_key);
+}
+
+static void on_ok_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    confirm_edit(data);
+}
+
+static void on_cancel_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    cancel_edit(data);
+}
+
+static void on_field_activate(GtkEntry *e, gpointer data) {
+    (void)e;
+    confirm_edit(data);
+}
+
+/* Escape in the command or when field cancels (the key field takes its own Escape first). */
+static gboolean on_editor_key(GtkEventControllerKey *c, guint keyval, guint code, GdkModifierType st, gpointer data) {
+    (void)c; (void)code; (void)st;
+    if (keyval != GDK_KEY_Escape) return FALSE;
+    cancel_edit(data);
+    return TRUE;
+}
+
+/* Leaving the editor (a click elsewhere) cancels it, as VS Code's keybinding dialog does. */
+static void on_editor_leave(GtkEventControllerFocus *c, gpointer data) {
+    (void)c;
+    cancel_edit(data);
+}
+
+/* A double-click on a rule opens its editor. */
+static void on_view_pressed(GtkGestureClick *g, gint n_press, gdouble x, gdouble y, gpointer data) {
+    (void)g; (void)x; (void)y;
+    if (n_press == 2) start_edit_row(data);
+}
+
+static void on_edit_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    start_edit_row(data);
 }
 
 static GtkWidget *icon_image(const char *const *names, int count) {
@@ -308,26 +371,101 @@ static GtkWidget *icon_button(const char *const *names, int count, const char *t
     return b;
 }
 
-static GtkWidget *entry(int width, const char *text, const char *placeholder) {
+/* A text field of the editor: it takes the space it is given, and a short natural width. */
+static GtkWidget *field(const char *placeholder) {
     GtkWidget *e = gtk_entry_new();
-    gtk_editable_set_text(GTK_EDITABLE(e), text);
     gtk_entry_set_placeholder_text(GTK_ENTRY(e), placeholder);
-    gtk_widget_set_size_request(e, width, -1);
-    /* the natural width is a few characters, not the whole text: a long rule must not widen the settings panel */
-    gtk_editable_set_width_chars(GTK_EDITABLE(e), 12);
+    gtk_editable_set_width_chars(GTK_EDITABLE(e), 8);
     g_object_set(e, "max-width-chars", 20, NULL);
-    g_signal_connect(e, "activate", G_CALLBACK(on_field_activate), NULL);
-    GtkEventController *leave = gtk_event_controller_focus_new();
-    g_signal_connect(leave, "leave", G_CALLBACK(on_field_leave), NULL);
-    gtk_widget_add_controller(e, leave);
+    gtk_widget_set_hexpand(e, TRUE);
     return e;
 }
 
-/* One rule: command, key, when, source, and delete. */
-static GtkWidget *make_row(const char *command, const char *key, const char *when, int user, int user_index, int adding) {
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_widget_set_margin_top(row, 3);
-    gtk_widget_set_margin_bottom(row, 3);
+/* A text cell of a row: a box of a fixed width (or the rest of the row), with its text cut with "…" when it is longer.
+ * The box, not the label, takes the width: a label's natural width would otherwise set the column's. */
+static GtkWidget *cell(const char *text, int width, gboolean monospace, gboolean dim) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    GtkWidget *l = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+    gtk_label_set_single_line_mode(GTK_LABEL(l), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
+    /* a monospace character is about 8 px: the fixed columns hold as many characters as their width */
+    gtk_label_set_max_width_chars(GTK_LABEL(l), width > 0 ? width / 8 : 20);
+    gtk_widget_set_hexpand(l, TRUE);
+    gtk_widget_set_halign(l, GTK_ALIGN_START);
+    if (monospace) gtk_widget_add_css_class(l, "monospace");
+    if (dim) gtk_widget_add_css_class(l, "dim-label");
+    gtk_box_append(GTK_BOX(box), l);
+    if (width > 0) gtk_widget_set_size_request(box, width, -1);
+    else gtk_widget_set_hexpand(box, TRUE);
+    gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+    return box;
+}
+
+/* The editor: the command (a new rule only) and the key on the first line, the when and OK / Cancel on the second. */
+static GtkWidget *build_editor(Row *r) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+
+    GtkWidget *first = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    r->e_cmd = field("command");
+    r->e_key = field("press a key, then Enter");
+    gtk_widget_add_css_class(r->e_key, "monospace");
+    static const char *const rec_icons[] = {"media-record-symbolic", "media-record"};
+    GtkWidget *rec = icon_button(rec_icons, 2, "Record the key again");
+    g_signal_connect(rec, "clicked", G_CALLBACK(on_record_clicked), r);
+    gtk_box_append(GTK_BOX(first), r->e_cmd);
+    gtk_box_append(GTK_BOX(first), r->e_key);
+    gtk_box_append(GTK_BOX(first), rec);
+
+    GtkWidget *second = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    r->e_when = field("when (optional), e.g. !terminalFocus");
+    GtkWidget *ok = gtk_button_new_with_label("OK");
+    gtk_widget_add_css_class(ok, "flat");
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    gtk_widget_add_css_class(cancel, "flat");
+    g_signal_connect(ok, "clicked", G_CALLBACK(on_ok_clicked), r);
+    g_signal_connect(cancel, "clicked", G_CALLBACK(on_cancel_clicked), r);
+    gtk_box_append(GTK_BOX(second), r->e_when);
+    gtk_box_append(GTK_BOX(second), ok);
+    gtk_box_append(GTK_BOX(second), cancel);
+
+    gtk_box_append(GTK_BOX(box), first);
+    gtk_box_append(GTK_BOX(box), second);
+
+    g_signal_connect(r->e_cmd, "activate", G_CALLBACK(on_field_activate), r);
+    g_signal_connect(r->e_when, "activate", G_CALLBACK(on_field_activate), r);
+    GtkEventController *keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), r);
+    gtk_widget_add_controller(r->e_key, keys);
+    GtkEventController *esc = gtk_event_controller_key_new();
+    g_signal_connect(esc, "key-pressed", G_CALLBACK(on_editor_key), r);
+    gtk_widget_add_controller(box, esc);
+    GtkEventController *leave = gtk_event_controller_focus_new();
+    g_signal_connect(leave, "leave", G_CALLBACK(on_editor_leave), r);
+    gtk_widget_add_controller(box, leave);
+    return box;
+}
+
+/* Opens the editor of a rule: the key is recorded from the next press (Enter keeps the old one). */
+static void start_edit_row(Row *r) {
+    if (g_busy || r->editing) return;
+    r->editing = 1;
+    snprintf(r->saved_key, sizeof r->saved_key, "%s", r->key);
+    gtk_editable_set_text(GTK_EDITABLE(r->e_cmd), r->adding ? "" : r->command);
+    gtk_editable_set_editable(GTK_EDITABLE(r->e_cmd), r->adding);
+    gtk_editable_set_text(GTK_EDITABLE(r->e_key), "");
+    gtk_editable_set_text(GTK_EDITABLE(r->e_when), r->when);
+    r->recording = 1;
+    r->presses = 0;
+    row_show(r);
+    set_status("Press the key (or two keys for a chord). Enter confirms, Escape cancels.");
+    gtk_widget_grab_focus(r->adding ? r->e_cmd : r->e_key);
+}
+
+/* One rule, on the grid's line `top`: its cells (the command, key, when, source and the edit and delete buttons) and
+ * its editor, which takes the cells' place while the rule changes. */
+static Row *make_row(GtkWidget *grid, int top, const char *command, const char *key, const char *when, int user, int user_index, int adding) {
     Row *r = g_new0(Row, 1);
     snprintf(r->command, sizeof r->command, "%s", command);
     snprintf(r->key, sizeof r->key, "%s", key);
@@ -335,41 +473,82 @@ static GtkWidget *make_row(const char *command, const char *key, const char *whe
     r->user = user;
     r->user_index = user_index;
     r->adding = adding;
-    g_object_set_data_full(G_OBJECT(row), "row", r, g_free);
+    r->shown = 1;
 
-    GtkWidget *cmd = entry(170, command, "command");
-    GtkWidget *key_e = entry(130, key, "key, e.g. ctrl+k ctrl+t");
-    gtk_widget_add_css_class(key_e, "monospace");
-    GtkEventController *keys = gtk_event_controller_key_new();
-    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
-    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), NULL);
-    gtk_widget_add_controller(key_e, keys);
-    static const char *const rec_icons[] = {"media-record-symbolic", "media-record"};
-    GtkWidget *rec = gtk_toggle_button_new(); /* a toggle: pressed while recording */
-    gtk_button_set_child(GTK_BUTTON(rec), icon_image(rec_icons, 2));
-    gtk_widget_add_css_class(rec, "flat");
-    gtk_widget_set_tooltip_text(rec, "Record the key");
-    g_signal_connect(rec, "toggled", G_CALLBACK(on_record_toggled), NULL);
-    GtkWidget *when_e = entry(160, when, "when, e.g. !terminalFocus");
-    gtk_widget_set_hexpand(when_e, TRUE);
-
-    GtkWidget *source = gtk_label_new(adding ? "new" : (user ? "user" : "default"));
-    gtk_widget_add_css_class(source, "dim-label");
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_size_request(actions, ACT_W, -1);
+    static const char *const edit_icons[] = {"document-edit-symbolic", "text-editor-symbolic"};
+    GtkWidget *edit = icon_button(edit_icons, 2, "Change this shortcut (or double-click it)");
+    g_signal_connect(edit, "clicked", G_CALLBACK(on_edit_clicked), r);
     static const char *const trash_icons[] = {"user-trash-symbolic", "edit-delete-symbolic", "window-close-symbolic"};
-    GtkWidget *del = icon_button(trash_icons, 3, adding ? "Cancel the new rule" : (user ? "Delete this rule" : "Remove this built-in key (adds a removal rule)"));
-    g_signal_connect(del, "clicked", G_CALLBACK(on_delete_row), NULL);
+    GtkWidget *del = icon_button(trash_icons, 3, adding ? "Cancel the new shortcut" : (user ? "Delete this shortcut" : "Remove this built-in key (adds a removal rule)"));
+    g_signal_connect(del, "clicked", G_CALLBACK(on_delete_clicked), r);
+    gtk_box_append(GTK_BOX(actions), edit);
+    gtk_box_append(GTK_BOX(actions), del);
 
-    gtk_box_append(GTK_BOX(row), cmd);
-    gtk_box_append(GTK_BOX(row), key_e);
-    gtk_box_append(GTK_BOX(row), rec);
-    gtk_box_append(GTK_BOX(row), when_e);
-    gtk_box_append(GTK_BOX(row), source);
-    gtk_box_append(GTK_BOX(row), del);
-    g_object_set_data(G_OBJECT(row), "cmd", cmd);
-    g_object_set_data(G_OBJECT(row), "key", key_e);
-    g_object_set_data(G_OBJECT(row), "when", when_e);
-    g_object_set_data(G_OBJECT(row), "rec", rec);
-    return row;
+    r->view[COL_CMD] = cell(command, 0, FALSE, FALSE);
+    r->view[COL_KEY] = cell(key, KEY_W, TRUE, FALSE);
+    r->view[COL_WHEN] = cell(when, 0, FALSE, TRUE);
+    r->view[COL_SOURCE] = cell(adding ? "new" : (user ? "user" : "default"), SRC_W, FALSE, TRUE);
+    r->view[COL_ACT] = actions;
+    gtk_widget_set_tooltip_text(r->view[COL_CMD], command);
+    gtk_widget_set_tooltip_text(r->view[COL_KEY], key);
+    gtk_widget_set_tooltip_text(r->view[COL_WHEN], when);
+    for (int i = 0; i < COL_COUNT; i++) gtk_grid_attach(GTK_GRID(grid), r->view[i], i, top, 1, 1);
+
+    /* a double-click on the cells (not the buttons) opens the editor */
+    for (int i = COL_CMD; i <= COL_SOURCE; i++) {
+        GtkGesture *click = gtk_gesture_click_new();
+        g_signal_connect(click, "pressed", G_CALLBACK(on_view_pressed), r);
+        gtk_widget_add_controller(r->view[i], GTK_EVENT_CONTROLLER(click));
+    }
+
+    r->editor = build_editor(r);
+    gtk_grid_attach(GTK_GRID(grid), r->editor, 0, top, COL_COUNT, 1);
+    /* the caller opens the editor of a new rule (start_edit_row): until then the row shows nothing */
+    row_show(r);
+    return r;
+}
+
+/* The column titles, on the grid's first line. */
+static void header_row(GtkWidget *grid) {
+    gtk_grid_attach(GTK_GRID(grid), cell("Command", 0, FALSE, TRUE), COL_CMD, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), cell("Keybinding", KEY_W, FALSE, TRUE), COL_KEY, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), cell("When", 0, FALSE, TRUE), COL_WHEN, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), cell("Source", SRC_W, FALSE, TRUE), COL_SOURCE, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new(""), COL_ACT, 0, 1, 1);
+}
+
+/* Case-insensitive: does `text` contain `needle`? An empty needle matches. */
+static gboolean contains_ci(const char *text, const char *needle) {
+    if (!*needle) return TRUE;
+    size_t n = strlen(needle);
+    for (const char *p = text; *p; p++) {
+        size_t i = 0;
+        while (i < n && p[i] && g_ascii_tolower(p[i]) == g_ascii_tolower(needle[i])) i++;
+        if (i == n) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Shows the rules that match the search text. The new rule is always shown. */
+static void apply_filter(void) {
+    for (GSList *l = g_row_list; l; l = l->next) {
+        Row *r = l->data;
+        if (r->adding) continue;
+        r->shown = contains_ci(r->command, g_query) || contains_ci(r->key, g_query) || contains_ci(r->when, g_query);
+        row_show(r);
+    }
+}
+
+static void on_query_changed(GtkSearchEntry *e, gpointer data) {
+    (void)data;
+    snprintf(g_query, sizeof g_query, "%s", gtk_editable_get_text(GTK_EDITABLE(e)));
+    apply_filter();
+}
+
+static void row_free(gpointer p) {
+    g_free(p);
 }
 
 static gboolean rebuild_idle(gpointer data) {
@@ -377,18 +556,31 @@ static gboolean rebuild_idle(gpointer data) {
     g_rebuild_pending = 0;
     g_busy = 1;
     GtkWidget *child;
-    while ((child = gtk_widget_get_first_child(g_rows))) gtk_box_remove(GTK_BOX(g_rows), child);
+    while ((child = gtk_widget_get_first_child(g_rows))) gtk_grid_remove(GTK_GRID(g_rows), child);
+    g_slist_free_full(g_row_list, row_free);
+    g_row_list = NULL;
+    header_row(g_rows);
+    int top = 1;
+
     int n = keys_rule_count();
     for (int i = 0; i < n; i++) {
         char command[64], key[96], when[192];
         int user = 0;
         if (keys_rule_at(i, command, sizeof command, key, sizeof key, when, sizeof when, &user) != 0) continue;
         int file_index = user ? file_index_of(command, key, when) : -1;
-        gtk_box_append(GTK_BOX(g_rows), make_row(command, key, when, user, file_index, 0));
+        Row *r = make_row(g_rows, top++, command, key, when, user, file_index, 0);
+        g_row_list = g_slist_append(g_row_list, r);
     }
-    if (g_adding) gtk_box_append(GTK_BOX(g_rows), make_row("", "", "", 1, -1, 1));
+    Row *fresh = NULL;
+    if (g_adding) {
+        fresh = make_row(g_rows, top++, "", "", "", 1, -1, 1);
+        g_row_list = g_slist_append(g_row_list, fresh);
+    }
     g_busy = 0;
-    if (!g_dirty && !g_unreadable) set_status(n ? "Click a field to change it. Enter or leaving the field applies it." : "No shortcuts.");
+    apply_filter();
+    /* the new rule is typed at once, as VS Code's "+" opens its editor */
+    if (fresh) start_edit_row(fresh);
+    if (!g_dirty && !g_unreadable) set_status(n ? "Click the pencil, or double-click a rule, to change it" : "No shortcuts.");
     return G_SOURCE_REMOVE;
 }
 
@@ -418,25 +610,35 @@ static void on_save(GtkButton *b, gpointer data) {
 
 GtkWidget *shortcuts_widget(void) {
     if (g_root) return g_root;
-    g_root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    g_root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+
+    g_search = gtk_search_entry_new();
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(g_search), "Search shortcuts");
+    gtk_widget_set_hexpand(g_search, TRUE);
+    g_signal_connect(g_search, "search-changed", G_CALLBACK(on_query_changed), NULL);
+    gtk_box_append(GTK_BOX(g_root), g_search);
+
     GtkWidget *help = gtk_label_new(
-        "when: a condition for the key. Names: terminalFocus, textInputFocus, fullscreenOn, floating, "
-        "<panel>Shown, <panel>Pinned (e.g. dbxShown). Operators: ! && || == != and brackets.");
+        "when: a condition for the key, e.g. terminalFocus or !textInputFocus. Names: terminalFocus, textInputFocus, "
+        "fullscreenOn, floating, <panel>Shown, <panel>Pinned. Operators: ! && || == != and brackets.");
     gtk_label_set_wrap(GTK_LABEL(help), TRUE);
-    gtk_label_set_max_width_chars(GTK_LABEL(help), 90);
+    gtk_label_set_max_width_chars(GTK_LABEL(help), 44);
     gtk_label_set_xalign(GTK_LABEL(help), 0.0f);
     gtk_widget_add_css_class(help, "dim-label");
     gtk_box_append(GTK_BOX(g_root), help);
 
-    /* the rules are not scrolled on their own: the settings page scrolls as a whole */
-    g_rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    /* the rules (and their column titles) are one grid, so every column lines up; the settings page scrolls as a whole */
+    g_rows = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(g_rows), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(g_rows), 4);
     gtk_box_append(GTK_BOX(g_root), g_rows);
 
     GtkWidget *foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     g_status = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(g_status), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(g_status), PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(GTK_LABEL(g_status), 60);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_status), 30);
+    gtk_label_set_single_line_mode(GTK_LABEL(g_status), TRUE);
     gtk_widget_set_hexpand(g_status, TRUE);
     gtk_widget_add_css_class(g_status, "dim-label");
     static const char *const add_icons[] = {"list-add-symbolic", "add"};

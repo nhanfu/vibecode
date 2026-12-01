@@ -67,6 +67,7 @@ static size_t g_count;
 static GtkWidget *g_window;
 static GtkWidget *g_cpu_bar, *g_mem_bar, *g_meter_text, *g_popover;
 static GtkWidget *g_menu_reveal; // the menu bar: slides out to the left of the logo (status, panels, theme, settings)
+static GtkWidget *g_float_handle; // the logo button: the only place a drag starts, and the menu bar's toggle
 static int g_menu_open;      // the menu card is shown: the figures are read for it
 static double g_cpu_pct, g_mem_pct;  // the two meter values, 0..100
 static GtkWidget *g_tree_view;
@@ -251,9 +252,11 @@ static void on_row_collapsed(GtkTreeView *view, GtkTreeIter *iter, GtkTreePath *
 static GtkTreeViewColumn *text_column(const char *title, int col, gboolean right, gboolean expander) {
     GtkCellRenderer *r = gtk_cell_renderer_text_new();
     if (right) g_object_set(r, "xalign", 1.0, NULL);
-    if (col == COL_PATH) g_object_set(r, "ellipsize", PANGO_ELLIPSIZE_MIDDLE, NULL);
+    /* a long text is cut ("…") at the column's width, and the column never grows past its maximum: the panel stays narrow */
+    g_object_set(r, "ellipsize", col == COL_PATH ? PANGO_ELLIPSIZE_MIDDLE : PANGO_ELLIPSIZE_END, NULL);
     GtkTreeViewColumn *c = gtk_tree_view_column_new_with_attributes(title, r, "text", col, NULL);
     gtk_tree_view_column_set_resizable(c, TRUE);
+    if (!right) gtk_tree_view_column_set_max_width(c, col == COL_PATH ? 150 : 110);
     if (expander) gtk_tree_view_column_set_expand(c, FALSE);
     return c;
 }
@@ -333,7 +336,9 @@ static GtkWidget *build_processes_page(void) {
     GtkWidget *foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     g_proc_note = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(g_proc_note), 0.0f);
-    gtk_label_set_max_width_chars(GTK_LABEL(g_proc_note), 80);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_proc_note), 36);
+    gtk_label_set_ellipsize(GTK_LABEL(g_proc_note), PANGO_ELLIPSIZE_END);
+    gtk_label_set_single_line_mode(GTK_LABEL(g_proc_note), TRUE);
     gtk_widget_set_hexpand(g_proc_note, TRUE);
     gtk_widget_add_css_class(g_proc_note, "dim-label");
     g_end_button = gtk_button_new_with_label("End process");
@@ -437,7 +442,9 @@ static GtkWidget *build_settings_scroll(void) {
 
     g_settings_scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(g_settings_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(g_settings_scroll), TRUE);
+    /* the panel's width is set by place_settings (the scroller's minimum content width), not by its sections' natural
+     * width: a popover takes the natural width of its child, so a long text would otherwise widen the whole panel */
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(g_settings_scroll), FALSE);
     gtk_widget_set_vexpand(g_settings_scroll, TRUE);
     gtk_widget_set_hexpand(g_settings_scroll, TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(g_settings_scroll), g_sections);
@@ -468,8 +475,9 @@ static void build_settings(void) {
     gtk_popover_set_child(GTK_POPOVER(g_settings_pop), root);
 }
 
-// The dropdown hangs under the gear, its right edge on the gear's right edge. It is as wide as its sections need
-// (at least 560 px, at most the window), and as tall as the window below the gear.
+// The dropdown hangs under the gear, its right edge on the gear's right edge. It is SETTINGS_WIDTH wide (or the window
+// when it is narrower), and as tall as the window below the gear.
+#define SETTINGS_WIDTH 640
 static void place_settings(void) {
     graphene_point_t zero = GRAPHENE_POINT_INIT(0, 0);
     graphene_point_t gear_at = GRAPHENE_POINT_INIT(0, 0);
@@ -478,11 +486,11 @@ static void place_settings(void) {
     int gear_w = gtk_widget_get_width(g_gear);
     int gear_bottom = (int)gear_at.y + gtk_widget_get_height(g_gear);
 
-    gtk_widget_set_size_request(g_settings_root, -1, -1);
-    int min = 0, natural = 0;
-    gtk_widget_measure(g_settings_root, GTK_ORIENTATION_HORIZONTAL, -1, &min, &natural, NULL, NULL);
-    int width = natural < 560 ? 560 : natural;
+    /* a fixed width: the sections cut their long texts, so their natural width never sets the panel's */
+    int width = SETTINGS_WIDTH;
     if (width > win_w - 16) width = win_w - 16;
+    /* the strip, the gaps and the margins are about 70 px: the sections get the rest */
+    gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(g_settings_scroll), width - 70);
     /* the popover's frame (its shadow and padding, about 40 px) must fit too: GTK hides a popover that runs off the screen */
     int height = win_h - gear_bottom - 52;
     if (height < 320) height = 320;
@@ -613,10 +621,17 @@ static void install_css(void) {
         ".settings-tabs .stack-btn { min-height: 40px; min-width: 40px; padding: 0; }"
         ".stack-btn.on { background-color: alpha(@theme_fg_color, 0.12); color: @theme_fg_color; }"
         ".res-text { font-size: 12px; font-variant-numeric: tabular-nums; }"
-        ".float-btn { min-width: 40px; min-height: 40px; padding: 0; border: none; border-radius: 0; box-shadow: none; background: none; opacity: 0.75; outline: none; }"
+        ".float-btn { min-width: 16px; min-height: 16px; padding: 0; border: none; border-radius: 0; box-shadow: none; background: none; opacity: 0.75; outline: none; }"
         ".float-btn:hover, .float-btn:checked { opacity: 1; background: none; }"
         ".float-btn:focus, .float-btn:focus-visible, .float-btn:active { outline: none; box-shadow: none; background: none; }"
-        ".menu-card { padding: 8px 10px; color: @theme_fg_color; border-radius: 10px; box-shadow: 0 2px 10px alpha(#000, 0.25); }"
+        ".menu-card { padding: 0 8px; color: @theme_fg_color; border-radius: 10px; box-shadow: 0 2px 10px alpha(#000, 0.25); }"
+        /* the menu bar is slim: its buttons are the logo's size (16 px icons), its slider a thin line */
+        ".menu-card .stack-btn { min-height: 16px; min-width: 20px; padding: 0 2px; }"
+        ".menu-card scale trough { min-height: 4px; }"
+        ".menu-card scale slider { min-width: 10px; min-height: 10px; margin: -3px 0; }"
+        ".menu-card scale { min-height: 0; margin: 0; padding: 0; }"
+        ".menu-card button { min-height: 16px; margin: 0; padding-top: 0; padding-bottom: 0; }"
+        ".menu-card label { margin: 0; padding: 0; }"
         "";
     GtkCssProvider *provider = gtk_css_provider_new();
     gtk_css_provider_load_from_string(provider, css);
@@ -1522,6 +1537,10 @@ static void cmd_processes(void) {
     open_settings(PAGE_PROCESSES);
 }
 static void cmd_claude_right(void) { open_agent_pane("claude", "right"); }
+/* The floating logo's button: opens and closes the menu bar (the sliding card), as a click on the logo does. */
+static void cmd_toggle_menu(void) {
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_float_handle), !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_float_handle)));
+}
 static void cmd_claude_down(void) { open_agent_pane("claude", "down"); }
 
 /* Every command with a fixed name. A title makes it a palette row; a NULL title keeps it off the palette. */
@@ -1535,6 +1554,7 @@ static const struct { const char *name, *title; CommandFn run; } COMMANDS[] = {
     {"miniAppPrev", "Show Previous Panel", cmd_panel_prev},
     {"movePanelLeft", "Move Panel Left", cmd_move_left},
     {"movePanelRight", "Move Panel Right", cmd_move_right},
+    {"toggleMenu", "Toggle the Menu Bar", cmd_toggle_menu},
     {"viewPlugins", "Open Plugins", cmd_plugins},
     {"keyboardShortcuts", "Open Keyboard Shortcuts", cmd_shortcuts},
     {"processTree", "Show Processes", cmd_processes},
@@ -1581,8 +1601,10 @@ static gboolean on_main_key(GtkEventControllerKey *c, guint key, guint code, Gdk
                              keyname ? keyname : "", &ctx, command, sizeof command);
     if (r == KEY_PENDING) return TRUE;
     if (r == KEY_NONE) return FALSE;
-    if (!strcmp(command, "passToTerminal")) return FALSE; /* the key goes on to the focused panel */
-    if (strcmp(command, "noop")) run_command(command);
+    /* the key goes on to the focused panel: passToTerminal, and noop (a key the app leaves to the panel, as Ctrl+R
+     * reloads the page of the browser) */
+    if (!strcmp(command, "passToTerminal") || !strcmp(command, "noop")) return FALSE;
+    run_command(command);
     return TRUE;
 }
 
@@ -1600,7 +1622,6 @@ static gboolean on_main_close(GtkWindow *win, gpointer data) {
 // logo stays under the pointer. A drag starts only when the press is on the logo.
 static GtkWidget *g_float_top;       // the window's top layer: the group's parent, and where the drag is measured
 static GtkWidget *g_float_group;     // the menu bar and the logo
-static GtkWidget *g_float_handle;    // the logo button: the only place a drag starts
 static double g_float_right, g_float_y; // the group's right edge and top when its drag began
 
 static int clamp_int(int value, int low, int high) {
@@ -1718,6 +1739,26 @@ static void build_window(GtkApplication *app) {
     gtk_window_set_titlebar(GTK_WINDOW(g_window), no_bar);
 }
 
+// The clock in the menu card: the date and the time, to the minute, in the local time zone.
+static GtkWidget *g_clock;
+
+static void update_clock(void) {
+    GDateTime *now = g_date_time_new_now_local();
+    char *text = g_date_time_format(now, "%a %d/%m  %H:%M");
+    char *full = g_date_time_format(now, "%A, %d %B %Y, %H:%M:%S");
+    gtk_label_set_text(GTK_LABEL(g_clock), text);
+    gtk_widget_set_tooltip_text(g_clock, full);
+    g_free(text);
+    g_free(full);
+    g_date_time_unref(now);
+}
+
+static gboolean on_clock_tick(gpointer data) {
+    (void)data;
+    update_clock();
+    return G_SOURCE_CONTINUE;
+}
+
 // The menu card the floating button opens: the meter, the see-through slider, the panel icons, theme and settings.
 static GtkWidget *build_menu_card(void) {
     /* No title bar: the panel icons, the figures, and the theme and settings buttons sit in the menu card that the
@@ -1735,7 +1776,7 @@ static GtkWidget *build_menu_card(void) {
     g_signal_connect(g_gear, "clicked", G_CALLBACK(on_gear_clicked), NULL);
     g_theme_btn = gtk_button_new();
     gtk_button_set_child(GTK_BUTTON(g_theme_btn), gtk_image_new());
-    gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(g_theme_btn))), 14);
+    gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(g_theme_btn))), 16);
     gtk_widget_add_css_class(g_theme_btn, "stack-btn");
     gtk_widget_add_css_class(g_theme_btn, "flat");
     g_signal_connect(g_theme_btn, "clicked", G_CALLBACK(on_theme_clicked), NULL);
@@ -1750,11 +1791,19 @@ static GtkWidget *build_menu_card(void) {
     gtk_box_append(GTK_BOX(footer), g_gear);
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8); /* one row: status, panels, theme and settings */
     gtk_widget_add_css_class(card, "menu-card");
+    /* the date and time at the far left, a group of their own */
+    g_clock = gtk_label_new("");
+    gtk_widget_add_css_class(g_clock, "res-text");
+    update_clock();
+    g_timeout_add_seconds(1, on_clock_tick, NULL);
+    gtk_box_append(GTK_BOX(card), g_clock);
+    gtk_box_append(GTK_BOX(card), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
     gtk_box_append(GTK_BOX(card), build_meter()); /* the CPU and memory status */
+    gtk_box_append(GTK_BOX(card), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
     GtkWidget *slider = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 30, 100, 5);
     gtk_scale_set_draw_value(GTK_SCALE(slider), FALSE);
     gtk_range_set_value(GTK_RANGE(slider), g_bar_opacity * 100.0);
-    gtk_widget_set_size_request(slider, 96, -1);
+    gtk_widget_set_size_request(slider, 140, -1);
     gtk_widget_set_tooltip_text(slider, "See-through of the menu bar and the Settings panel");
     g_signal_connect(slider, "value-changed", G_CALLBACK(on_bar_opacity_changed), NULL);
     gtk_box_append(GTK_BOX(card), slider);
@@ -1795,7 +1844,7 @@ static void build_float_bar(GtkWidget *card) {
     gtk_box_append(GTK_BOX(g_float_group), g_menu_reveal);
     /* the app's logo, the same icon as the window's (the icon theme): see-through until the pointer is over it */
     GtkWidget *logo = gtk_image_new_from_icon_name("vibe-code");
-    gtk_image_set_pixel_size(GTK_IMAGE(logo), 32);
+    gtk_image_set_pixel_size(GTK_IMAGE(logo), 16); /* the size of a browser tab's favicon */
     g_float_handle = gtk_toggle_button_new();
     gtk_button_set_child(GTK_BUTTON(g_float_handle), logo);
     gtk_widget_add_css_class(g_float_handle, "float-btn");

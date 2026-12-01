@@ -27,16 +27,17 @@ static char g_pending[96]; /* the first press of a chord, canonical, or "" */
 /* The built-in rules. Later rules win over earlier ones, and the user's file comes after all of these. */
 static const struct { const char *key, *command, *when; } DEFAULTS[] = {
     {"ctrl+shift+p", "commandPalette", ""},
-    {"ctrl+shift+r", "reloadApp", ""},
+    {"ctrl+shift+r", "noop", ""}, /* the focused panel takes it (the browser: reload without cache); reloadApp is in the palette */
     {"ctrl+shift+escape", "processTree", ""},
     {"f5", "noop", ""},
     {"ctrl+r", "noop", "!terminalFocus"},
     {"ctrl+k ctrl+t", "theme", ""},
+    {"ctrl+k ctrl+p", "toggleMenu", ""},
     {"ctrl+k ctrl+s", "keyboardShortcuts", ""},
     {"ctrl+shift+x", "viewPlugins", ""},
     {"f11", "fullscreen", ""},
-    {"ctrl+shift+left", "miniAppPrev", ""},
-    {"ctrl+shift+right", "miniAppNext", ""},
+    {"alt+shift+left", "miniAppPrev", ""},
+    {"alt+shift+right", "miniAppNext", ""},
     {"ctrl+k ctrl+d", "agentPane:claude", ""},
     {"ctrl+k ctrl+v", "agentPaneDown:claude", ""},
     {"ctrl+k ctrl+l", "movePanelLeft", ""},
@@ -336,6 +337,12 @@ KeyResult keys_press(int ctrl, int shift, int alt, const char *keyname, const Ke
     snprintf(name, sizeof name, "%s", keyname ? keyname : "");
     for (char *c = name; *c; c++) *c = (char)tolower((unsigned char)*c);
     if (!*name) return KEY_NONE;
+    /* a modifier on its own is not a key press: it must not end a chord that waits for its second key */
+    static const char *const MODIFIERS[] = {"control_l", "control_r", "shift_l", "shift_r", "alt_l", "alt_r",
+                                            "super_l", "super_r", "meta_l", "meta_r", "iso_level3_shift"};
+    for (size_t i = 0; i < sizeof MODIFIERS / sizeof MODIFIERS[0]; i++) {
+        if (!strcmp(name, MODIFIERS[i])) return KEY_NONE;
+    }
     char press[80];
     snprintf(press, sizeof press, "%s%s%s%s", ctrl ? "ctrl+" : "", shift ? "shift+" : "", alt ? "alt+" : "", alias(name));
 

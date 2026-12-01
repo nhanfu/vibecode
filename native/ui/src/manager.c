@@ -171,7 +171,7 @@ static GtkWidget *label_wrapped(const char *text, const char *css) {
     GtkWidget *l = gtk_label_new(text);
     gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(l), TRUE);
-    gtk_label_set_max_width_chars(GTK_LABEL(l), 70); /* a long text wraps; it must not widen the panel */
+    gtk_label_set_max_width_chars(GTK_LABEL(l), 44); /* a long text wraps; it must not widen the panel */
     if (css) gtk_widget_add_css_class(l, css);
     return l;
 }
@@ -182,6 +182,9 @@ static GtkWidget *name_label(const char *name, const char *version) {
     GtkWidget *label = gtk_label_new(NULL);
     gtk_label_set_markup(GTK_LABEL(label), title);
     gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 18);
     g_free(title);
     return label;
 }
@@ -189,7 +192,8 @@ static GtkWidget *name_label(const char *name, const char *version) {
 /* The installed plugins are one grid: a heading row, then a row per plugin, with the same columns in every row, so each
  * control sits under its heading. Every column has a fixed width (the name takes the rest); an empty cell keeps its place. */
 enum { COL_NAME, COL_STATE, COL_ON, COL_RUN, COL_RESTART, COL_AUTOSTART, COL_LOGS, COL_REMOVE, COL_COUNT };
-static const int col_width[COL_COUNT] = { 0, 96, 64, 80, 90, 150, 72, 84 };
+/* the fixed columns are narrow: the panel is narrower than the name column's text, which is cut instead */
+static const int col_width[COL_COUNT] = { 0, 64, 48, 56, 60, 40, 48, 62 };
 
 static void grid_put(GtkWidget *grid, int col, int row, GtkWidget *child) {
     GtkWidget *c = cell(child, col_width[col]);
@@ -198,11 +202,13 @@ static void grid_put(GtkWidget *grid, int col, int row, GtkWidget *child) {
 }
 
 static void grid_heading(GtkWidget *grid) {
-    static const char *const titles[COL_COUNT] = { "Plugin", "State", "On", "", "", "Start with the app", "Logs", "" };
+    static const char *const titles[COL_COUNT] = { "Plugin", "State", "On", "", "", "Auto", "Logs", "" };
+    static const char *const tips[COL_COUNT] = { NULL, NULL, NULL, NULL, NULL, "Start with the app", NULL, NULL };
     for (int c = 0; c < COL_COUNT; c++) {
         GtkWidget *h = gtk_label_new(titles[c]);
-        gtk_label_set_xalign(GTK_LABEL(h), c == COL_NAME || c == COL_AUTOSTART ? 0.0f : 0.5f);
+        gtk_label_set_xalign(GTK_LABEL(h), c == COL_NAME ? 0.0f : 0.5f);
         gtk_widget_add_css_class(h, "dim-label");
+        if (tips[c]) gtk_widget_set_tooltip_text(h, tips[c]);
         grid_put(grid, c, 0, h);
     }
 }
@@ -281,7 +287,7 @@ static void show_installed(const char *json_text) {
         gtk_box_append(GTK_BOX(g_installed_box), none);
     } else {
         GtkWidget *grid = gtk_grid_new();
-        gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
+        gtk_grid_set_column_spacing(GTK_GRID(grid), 6);
         gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
         grid_heading(grid);
         int row = 1;
@@ -536,7 +542,7 @@ static void build_window(void) {
     g_registry_label = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(g_registry_label), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(g_registry_label), PANGO_ELLIPSIZE_MIDDLE);
-    gtk_label_set_max_width_chars(GTK_LABEL(g_registry_label), 50);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_registry_label), 32);
     gtk_widget_set_hexpand(g_registry_label, TRUE);
     gtk_widget_add_css_class(g_registry_label, "dim-label");
     GtkWidget *refresh = gtk_button_new_with_label("Refresh");
@@ -557,7 +563,8 @@ static void build_window(void) {
     g_status = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(g_status), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(g_status), PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(GTK_LABEL(g_status), 60);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_status), 32);
+    gtk_label_set_single_line_mode(GTK_LABEL(g_status), TRUE);
     gtk_widget_add_css_class(g_status, "dim-label");
     gtk_box_append(GTK_BOX(root), g_status);
     g_root = root;
