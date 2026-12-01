@@ -111,6 +111,18 @@ std::string js_string(const std::string& s) {
   return out;
 }
 
+// The same answer protocol as eval_wrapper, but the expression is put in the page as it is, not handed to eval: a page
+// whose Content-Security-Policy forbids eval would refuse that. For the engine's own scripts (copy, cut, paste, Space).
+std::string eval_inline_wrapper(int64_t id, const std::string& expr) {
+  return "(function(){var id=" + std::to_string(id) + ";var p;"
+         "try{p=Promise.resolve(" + expr + ");}catch(e){p=Promise.reject(e);}"
+         "function send(tag,s){window.cefQuery({request:'vibe-eval '+tag+' '+id+' '+s,persistent:false,"
+         "onSuccess:function(){},onFailure:function(){}});}"
+         "p.then(function(v){var s;try{s=v===undefined?'':(typeof v==='string'?v:"
+         "(typeof v==='object'&&v!==null?JSON.stringify(v):String(v)));}catch(e){s=String(v);}send('ok',s);},"
+         "function(e){send('err',String(e));});})();";
+}
+
 std::string eval_wrapper(int64_t id, const std::string& src) {
   std::string js =
       "(function(){var id=" + std::to_string(id) + ";var p;"

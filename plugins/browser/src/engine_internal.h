@@ -258,7 +258,6 @@ VB_HIDDEN void on_enter(GtkEventControllerMotion* c, gdouble x, gdouble y, gpoin
 VB_HIDDEN void on_leave(GtkEventControllerMotion* c, gpointer user);
 VB_HIDDEN gboolean on_scroll(GtkEventControllerScroll*, gdouble dx, gdouble dy, gpointer user);
 VB_HIDDEN std::string js_literal(const char* s);
-VB_HIDDEN void on_copy_done(void* user, const char* result, const char* error);
 VB_HIDDEN void clipboard_copy(EngineView* v, bool cut);
 VB_HIDDEN void on_paste_read(GObject* source, GAsyncResult* res, gpointer user);
 VB_HIDDEN void clipboard_paste(EngineView* v);

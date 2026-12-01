@@ -206,22 +206,65 @@ std::string js_literal(const char* s) {
 }
 
 // The text selected: in a focused field its selected part (never a password), else the page's selection.
-const char* kCopyScript =
-    "(function(){var a=document.activeElement;"
+// One frame's share of a copy: its selected text (or the value of its focused field), marked "F" when the frame has
+// the focus. A frame with no text returns "".
+const char* kCopyFrameScript =
+    "(function(){var f=document.hasFocus()?'F':'N';var a=document.activeElement,t;"
     "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')){if(a.type==='password')return '';"
-    "return a.value.substring(a.selectionStart,a.selectionEnd);}return String(window.getSelection());})()";
+    "t=a.value.substring(a.selectionStart,a.selectionEnd);}else t=String(window.getSelection());"
+    "return t?f+t:'';})()";
 const char* kCutScript =
     "(function(){var a=document.activeElement;"
     "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')){a.setRangeText('',a.selectionStart,a.selectionEnd,'end');"
     "a.dispatchEvent(new Event('input',{bubbles:true}));return 1;}document.execCommand('delete');return 1;})()";
 
-void on_copy_done(void* user, const char* result, const char* error) {
-  GdkClipboard* cb = static_cast<GdkClipboard*>(user);
-  if (!error && result && *result) gdk_clipboard_set_text(cb, result);
-  g_object_unref(cb);
+// A copy asks every frame of the page: a selection can sit in an iframe, which the main frame's script cannot see.
+// The frame that has the focus (where the user selected) gives its text; a frame without the focus only when none
+// has. Each answer starts with "F" (has the focus) or "N"; a frame with no text answers nothing.
+struct CopyJob {
+  GdkClipboard* clipboard;
+  int waiting;
+  bool done;
+  char* fallback;
+};
+
+void on_copy_frame(void* user, const char* result, const char* error) {
+  CopyJob* job = static_cast<CopyJob*>(user);
+  if (!job->done && !error && result && *result) {
+    if (result[0] == 'F') {
+      gdk_clipboard_set_text(job->clipboard, result + 1);
+      job->done = true;
+    } else if (!job->fallback) {
+      job->fallback = g_strdup(result + 1);
+    }
+  }
+  if (--job->waiting == 0) {
+    if (!job->done && job->fallback) gdk_clipboard_set_text(job->clipboard, job->fallback);
+    g_free(job->fallback);
+    g_object_unref(job->clipboard);
+    delete job;
+  }
 }
 
 void on_ignore_done(void*, const char*, const char*) {}
+
+// Runs an expression of the engine's own scripts in a frame. It is not handed to eval: a page whose Content-Security-
+// Policy forbids eval would refuse it, and then copy, cut, paste and Space would do nothing on that page.
+void run_in_frame(EngineView* v, CefRefPtr<CefFrame> frame, const std::string& expr,
+                  void (*done)(void*, const char*, const char*), void* user) {
+  ViewClient* c = v->client.get();
+  int64_t id = c->next_eval++;
+  c->evals[id] = PendingEval{done, user};
+  frame->ExecuteJavaScript(CefString(eval_inline_wrapper(id, expr)), CefString("vibe://eval"), 0);
+}
+
+void run_in_main(EngineView* v, const std::string& expr, void (*done)(void*, const char*, const char*), void* user) {
+  if (!v->client || !v->client->browser || !v->client->browser->GetMainFrame()) {
+    if (done) done(user, nullptr, "the page is not ready");
+    return;
+  }
+  run_in_frame(v, v->client->browser->GetMainFrame(), expr, done, user);
+}
 
 // A space key waiting for the page's answer (see on_key_pressed).
 struct SpaceKey {
@@ -273,18 +316,30 @@ void track_keys(GtkWidget* area) {
 void space_key(EngineView* v, guint keycode, guint state) {
   send_raw_key(v, GDK_KEY_space, keycode, state, true);
   SpaceKey* sk = new SpaceKey{v, keycode, state};
-  engine_view_eval(v, (state & GDK_SHIFT_MASK) ? kSpaceBackScript : kSpaceScript, on_space_done, sk);
+  run_in_main(v, (state & GDK_SHIFT_MASK) ? kSpaceBackScript : kSpaceScript, on_space_done, sk);
 }
 
 
 
 // Copies the selection of the view to GTK's clipboard, and removes it too when cut.
 void clipboard_copy(EngineView* v, bool cut) {
-  if (!v || !v->widget) return;
-  GdkClipboard* cb = gtk_widget_get_clipboard(v->widget);
-  g_object_ref(cb);
-  engine_view_eval(v, kCopyScript, on_copy_done, cb);
-  if (cut) engine_view_eval(v, kCutScript, on_ignore_done, nullptr); // runs after the copy: the page keeps the order
+  if (!v || !v->widget || !v->client || !v->client->browser) return;
+  CefRefPtr<CefBrowser> browser = v->client->browser;
+  std::vector<CefString> ids;
+  browser->GetFrameIdentifiers(ids);
+  std::vector<CefRefPtr<CefFrame>> frames;
+  for (const CefString& id : ids) {
+    CefRefPtr<CefFrame> frame = browser->GetFrameByIdentifier(id);
+    if (frame && frame->IsValid()) frames.push_back(frame);
+  }
+  if (!frames.empty()) {
+    CopyJob* job = new CopyJob{gtk_widget_get_clipboard(v->widget), static_cast<int>(frames.size()), false, nullptr};
+    g_object_ref(job->clipboard);
+    for (CefRefPtr<CefFrame> frame : frames) {
+      run_in_frame(v, frame, kCopyFrameScript, on_copy_frame, job);
+    }
+  }
+  if (cut) run_in_main(v, kCutScript, on_ignore_done, nullptr); // runs after the copy: the page keeps the order
 }
 
 // The views that exist now. A paste read is answered later, and its view may have been closed by then.
@@ -309,7 +364,7 @@ void on_paste_read(GObject* source, GAsyncResult* res, gpointer user) {
       "if(a&&a.isContentEditable){document.execCommand('insertText',false,t);return 1;}return 0;})(" +
       js_literal(text) + ")";
   g_free(text);
-  engine_view_eval(v, script.c_str(), on_ignore_done, nullptr);
+  run_in_main(v, script, on_ignore_done, nullptr);
 }
 
 // The clipboard holds an image and no text: the page gets it as a paste event whose clipboardData carries the image as
@@ -340,7 +395,7 @@ void on_image_read(GObject* source, GAsyncResult* res, gpointer user) {
       "a.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));return 1;})('" +
       std::string(b64) + "')";
   g_free(b64);
-  engine_view_eval(v, script.c_str(), on_ignore_done, nullptr);
+  run_in_main(v, script, on_ignore_done, nullptr);
 }
 
 void clipboard_paste(EngineView* v) {
