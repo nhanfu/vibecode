@@ -1554,9 +1554,96 @@ gboolean on_scroll(GtkEventControllerScroll*, gdouble dx, gdouble dy, gpointer u
   return TRUE;
 }
 
+// ---- the clipboard: Ctrl+C, Ctrl+X, Ctrl+V and the menu's Copy, Cut and Paste use GTK's clipboard. On Wayland Chromium
+// cannot write the clipboard for a key press that came through this view ("No serial found for selection"), so the
+// selection is read with a script and put on GTK's clipboard, and a paste reads GTK's clipboard into the focused field.
+
+// A JavaScript string literal for text (JSON escapes, which JavaScript reads the same way).
+std::string js_literal(const char* s) {
+  std::string out = "\"";
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; p++) {
+    switch (*p) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (*p < 0x20) {
+          char esc[8];
+          snprintf(esc, sizeof esc, "\\u%04x", *p);
+          out += esc;
+        } else {
+          out += static_cast<char>(*p);
+        }
+    }
+  }
+  return out + "\"";
+}
+
+// The text selected: in a focused field its selected part (never a password), else the page's selection.
+const char* kCopyScript =
+    "(function(){var a=document.activeElement;"
+    "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')){if(a.type==='password')return '';"
+    "return a.value.substring(a.selectionStart,a.selectionEnd);}return String(window.getSelection());})()";
+const char* kCutScript =
+    "(function(){var a=document.activeElement;"
+    "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')){a.setRangeText('',a.selectionStart,a.selectionEnd,'end');"
+    "a.dispatchEvent(new Event('input',{bubbles:true}));return 1;}document.execCommand('delete');return 1;})()";
+
+void on_copy_done(void* user, const char* result, const char* error) {
+  GdkClipboard* cb = static_cast<GdkClipboard*>(user);
+  if (!error && result && *result) gdk_clipboard_set_text(cb, result);
+  g_object_unref(cb);
+}
+
+void on_ignore_done(void*, const char*, const char*) {}
+
+// Copies the selection of the view to GTK's clipboard, and removes it too when cut.
+void clipboard_copy(EngineView* v, bool cut) {
+  if (!v || !v->widget) return;
+  GdkClipboard* cb = gtk_widget_get_clipboard(v->widget);
+  g_object_ref(cb);
+  engine_view_eval(v, kCopyScript, on_copy_done, cb);
+  if (cut) engine_view_eval(v, kCutScript, on_ignore_done, nullptr); // runs after the copy: the page keeps the order
+}
+
+void on_paste_read(GObject* source, GAsyncResult* res, gpointer user) {
+  EngineView* v = static_cast<EngineView*>(user);
+  GError* err = nullptr;
+  char* text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, &err);
+  if (err) {
+    g_error_free(err);
+    return;
+  }
+  if (!text) return;
+  std::string script =
+      "(function(t){var a=document.activeElement;"
+      "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')){var s=a.selectionStart,e=a.selectionEnd;"
+      "a.setRangeText(t,s,e,'end');a.dispatchEvent(new Event('input',{bubbles:true}));return 1;}"
+      "if(a&&a.isContentEditable){document.execCommand('insertText',false,t);return 1;}return 0;})(" +
+      js_literal(text) + ")";
+  g_free(text);
+  engine_view_eval(v, script.c_str(), on_ignore_done, nullptr);
+}
+
+void clipboard_paste(EngineView* v) {
+  if (!v || !v->widget) return;
+  gdk_clipboard_read_text_async(gtk_widget_get_clipboard(v->widget), nullptr, on_paste_read, v);
+}
+
 gboolean on_key_pressed(GtkEventControllerKey*, guint keyval, guint keycode, GdkModifierType state, gpointer user) {
-  send_key(static_cast<EngineView*>(user), keyval, keycode, state, true);
-  return TRUE;  // the page gets every key while the view has focus
+  EngineView* v = static_cast<EngineView*>(user);
+  if ((state & GDK_CONTROL_MASK) && !(state & (GDK_SHIFT_MASK | GDK_ALT_MASK))) {
+    switch (gdk_keyval_to_lower(keyval)) {
+      case 'c': clipboard_copy(v, false); return TRUE;
+      case 'x': clipboard_copy(v, true); return TRUE;
+      case 'v': clipboard_paste(v); return TRUE;
+      default: break;
+    }
+  }
+  send_key(v, keyval, keycode, state, true);
+  return TRUE;  // the page gets every other key while the view has focus
 }
 
 void on_key_released(GtkEventControllerKey*, guint keyval, guint keycode, GdkModifierType state, gpointer user) {
@@ -2088,16 +2175,12 @@ void engine_file_answer(guint64 request_id, const char *const *paths) {
 }
 
 void engine_view_edit(EngineView *v, EngineEdit cmd) {
+  if (cmd == ENGINE_EDIT_CUT || cmd == ENGINE_EDIT_COPY) return clipboard_copy(v, cmd == ENGINE_EDIT_CUT);
+  if (cmd == ENGINE_EDIT_PASTE) return clipboard_paste(v);
   if (!v || !v->client || !v->client->browser) return;
   CefRefPtr<CefFrame> f = v->client->browser->GetFocusedFrame();
   if (!f) f = v->client->browser->GetMainFrame();
-  if (!f) return;
-  switch (cmd) {
-    case ENGINE_EDIT_CUT: f->Cut(); break;
-    case ENGINE_EDIT_COPY: f->Copy(); break;
-    case ENGINE_EDIT_PASTE: f->Paste(); break;
-    case ENGINE_EDIT_SELECT_ALL: f->SelectAll(); break;
-  }
+  if (f && cmd == ENGINE_EDIT_SELECT_ALL) f->SelectAll();
 }
 
 namespace {

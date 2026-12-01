@@ -3215,9 +3215,17 @@ static void on_scheme_changed(GSettings *s, const char *key, gpointer data) {
 
 /* ---- the panel's widgets ---- */
 
-static void on_tabrow_resize(GObject *o, GParamSpec *p, gpointer d) {
-  (void)o; (void)p; (void)d;
-  relayout_tabs();
+/* GTK 4 widgets have no "width" property to watch, so the strip checks its width each frame and lays the tabs out
+ * again when it changed: at the start, when the tabs were made before the window had a width, and on every resize. */
+static int strip_width = -1;
+static gboolean on_tabrow_tick(GtkWidget *row, GdkFrameClock *clock, gpointer d) {
+  (void)clock; (void)d;
+  int width = gtk_widget_get_width(row);
+  if (width != strip_width) {
+    strip_width = width;
+    relayout_tabs();
+  }
+  return G_SOURCE_CONTINUE;
 }
 
 static GtkWidget *icon_button(const char *icon, const char *tip, GCallback cb, gpointer data) {
@@ -3671,7 +3679,7 @@ static GtkWidget *build_ui(void) {
   g_signal_connect(strip_click, "pressed", G_CALLBACK(on_strip_click), NULL);
   gtk_widget_add_controller(tabrow, GTK_EVENT_CONTROLLER(strip_click));
   gtk_box_append(GTK_BOX(tabrow), strip_scroll);
-  g_signal_connect(tabrow, "notify::width", G_CALLBACK(on_tabrow_resize), NULL);
+  gtk_widget_add_tick_callback(tabrow, on_tabrow_tick, NULL, NULL);
   GtkWidget *newtab = icon_button("vb-add-symbolic", "New tab (Ctrl+T)", G_CALLBACK(on_plus), NULL);
   gtk_widget_add_css_class(newtab, "vb-newtab");
   gtk_box_append(GTK_BOX(tabrow), newtab);
