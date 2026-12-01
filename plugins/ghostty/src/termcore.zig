@@ -269,6 +269,142 @@ pub export fn tc_mouse(action: c_int, button: c_int, mods: u16, any_held: c_int,
     }
 }
 
+/// The physical key of a Linux keycode (evdev: the X or Wayland hardware keycode minus 8). Physical, not the letter:
+/// libghostty then picks the bytes from the key's position and the terminal's modes, as Ghostty does.
+fn keyFromEvdev(code: u32) ?c.GhosttyKey {
+    return switch (code) {
+        1 => c.GHOSTTY_KEY_ESCAPE,
+        2 => c.GHOSTTY_KEY_DIGIT_1,
+        3 => c.GHOSTTY_KEY_DIGIT_2,
+        4 => c.GHOSTTY_KEY_DIGIT_3,
+        5 => c.GHOSTTY_KEY_DIGIT_4,
+        6 => c.GHOSTTY_KEY_DIGIT_5,
+        7 => c.GHOSTTY_KEY_DIGIT_6,
+        8 => c.GHOSTTY_KEY_DIGIT_7,
+        9 => c.GHOSTTY_KEY_DIGIT_8,
+        10 => c.GHOSTTY_KEY_DIGIT_9,
+        11 => c.GHOSTTY_KEY_DIGIT_0,
+        12 => c.GHOSTTY_KEY_MINUS,
+        13 => c.GHOSTTY_KEY_EQUAL,
+        14 => c.GHOSTTY_KEY_BACKSPACE,
+        15 => c.GHOSTTY_KEY_TAB,
+        16 => c.GHOSTTY_KEY_Q,
+        17 => c.GHOSTTY_KEY_W,
+        18 => c.GHOSTTY_KEY_E,
+        19 => c.GHOSTTY_KEY_R,
+        20 => c.GHOSTTY_KEY_T,
+        21 => c.GHOSTTY_KEY_Y,
+        22 => c.GHOSTTY_KEY_U,
+        23 => c.GHOSTTY_KEY_I,
+        24 => c.GHOSTTY_KEY_O,
+        25 => c.GHOSTTY_KEY_P,
+        26 => c.GHOSTTY_KEY_BRACKET_LEFT,
+        27 => c.GHOSTTY_KEY_BRACKET_RIGHT,
+        28 => c.GHOSTTY_KEY_ENTER,
+        29 => c.GHOSTTY_KEY_CONTROL_LEFT,
+        30 => c.GHOSTTY_KEY_A,
+        31 => c.GHOSTTY_KEY_S,
+        32 => c.GHOSTTY_KEY_D,
+        33 => c.GHOSTTY_KEY_F,
+        34 => c.GHOSTTY_KEY_G,
+        35 => c.GHOSTTY_KEY_H,
+        36 => c.GHOSTTY_KEY_J,
+        37 => c.GHOSTTY_KEY_K,
+        38 => c.GHOSTTY_KEY_L,
+        39 => c.GHOSTTY_KEY_SEMICOLON,
+        40 => c.GHOSTTY_KEY_QUOTE,
+        41 => c.GHOSTTY_KEY_BACKQUOTE,
+        42 => c.GHOSTTY_KEY_SHIFT_LEFT,
+        43 => c.GHOSTTY_KEY_BACKSLASH,
+        44 => c.GHOSTTY_KEY_Z,
+        45 => c.GHOSTTY_KEY_X,
+        46 => c.GHOSTTY_KEY_C,
+        47 => c.GHOSTTY_KEY_V,
+        48 => c.GHOSTTY_KEY_B,
+        49 => c.GHOSTTY_KEY_N,
+        50 => c.GHOSTTY_KEY_M,
+        51 => c.GHOSTTY_KEY_COMMA,
+        52 => c.GHOSTTY_KEY_PERIOD,
+        53 => c.GHOSTTY_KEY_SLASH,
+        54 => c.GHOSTTY_KEY_SHIFT_RIGHT,
+        55 => c.GHOSTTY_KEY_NUMPAD_MULTIPLY,
+        56 => c.GHOSTTY_KEY_ALT_LEFT,
+        57 => c.GHOSTTY_KEY_SPACE,
+        58 => c.GHOSTTY_KEY_CAPS_LOCK,
+        59...68 => @intCast(c.GHOSTTY_KEY_F1 + @as(c_int, @intCast(code - 59))),
+        69 => c.GHOSTTY_KEY_NUM_LOCK,
+        70 => c.GHOSTTY_KEY_SCROLL_LOCK,
+        71 => c.GHOSTTY_KEY_NUMPAD_7,
+        72 => c.GHOSTTY_KEY_NUMPAD_8,
+        73 => c.GHOSTTY_KEY_NUMPAD_9,
+        74 => c.GHOSTTY_KEY_NUMPAD_SUBTRACT,
+        75 => c.GHOSTTY_KEY_NUMPAD_4,
+        76 => c.GHOSTTY_KEY_NUMPAD_5,
+        77 => c.GHOSTTY_KEY_NUMPAD_6,
+        78 => c.GHOSTTY_KEY_NUMPAD_ADD,
+        79 => c.GHOSTTY_KEY_NUMPAD_1,
+        80 => c.GHOSTTY_KEY_NUMPAD_2,
+        81 => c.GHOSTTY_KEY_NUMPAD_3,
+        82 => c.GHOSTTY_KEY_NUMPAD_0,
+        83 => c.GHOSTTY_KEY_NUMPAD_DECIMAL,
+        86 => c.GHOSTTY_KEY_INTL_BACKSLASH,
+        87 => c.GHOSTTY_KEY_F11,
+        88 => c.GHOSTTY_KEY_F12,
+        96 => c.GHOSTTY_KEY_NUMPAD_ENTER,
+        97 => c.GHOSTTY_KEY_CONTROL_RIGHT,
+        98 => c.GHOSTTY_KEY_NUMPAD_DIVIDE,
+        99 => c.GHOSTTY_KEY_PRINT_SCREEN,
+        100 => c.GHOSTTY_KEY_ALT_RIGHT,
+        102 => c.GHOSTTY_KEY_HOME,
+        103 => c.GHOSTTY_KEY_ARROW_UP,
+        104 => c.GHOSTTY_KEY_PAGE_UP,
+        105 => c.GHOSTTY_KEY_ARROW_LEFT,
+        106 => c.GHOSTTY_KEY_ARROW_RIGHT,
+        107 => c.GHOSTTY_KEY_END,
+        108 => c.GHOSTTY_KEY_ARROW_DOWN,
+        109 => c.GHOSTTY_KEY_PAGE_DOWN,
+        110 => c.GHOSTTY_KEY_INSERT,
+        111 => c.GHOSTTY_KEY_DELETE,
+        119 => c.GHOSTTY_KEY_PAUSE,
+        125 => c.GHOSTTY_KEY_META_LEFT,
+        126 => c.GHOSTTY_KEY_META_RIGHT,
+        127 => c.GHOSTTY_KEY_CONTEXT_MENU,
+        117 => c.GHOSTTY_KEY_NUMPAD_EQUAL,
+        183...194 => @intCast(c.GHOSTTY_KEY_F13 + @as(c_int, @intCast(code - 183))),
+        else => null,
+    };
+}
+
+// The key encoder and its event: made once, reused for every key (the mode is read from the terminal each time).
+var key_encoder: c.GhosttyKeyEncoder = null;
+var key_event: c.GhosttyKeyEvent = null;
+
+/// A key of the user, for the program. libghostty encodes it as the terminal's modes say: the legacy bytes, xterm's
+/// modifyOtherKeys, or the kitty keyboard protocol (which Herdr turns on, and which is how Ctrl+1 reaches it).
+/// evdev: the physical key (see keyFromEvdev); action: 0 release, 1 press, 2 repeat; mods and consumed: libghostty's
+/// modifier bits (shift 1, ctrl 2, alt 4, super 8) and the ones the text already used; utf8: the text the key makes
+/// (empty for none); unshifted: its codepoint without shift. Returns 1 when bytes went to the program, else 0.
+pub export fn tc_key(evdev: u32, action: c_int, mods: u16, consumed: u16, utf8: [*c]const u8, utf8_len: usize, unshifted: u32) c_int {
+    if (term == null or master < 0) return 0;
+    const key = keyFromEvdev(evdev) orelse return 0;
+    if (key_encoder == null and c.ghostty_key_encoder_new(null, &key_encoder) != c.GHOSTTY_SUCCESS) return 0;
+    if (key_event == null and c.ghostty_key_event_new(null, &key_event) != c.GHOSTTY_SUCCESS) return 0;
+    c.ghostty_key_encoder_setopt_from_terminal(key_encoder, term);
+    c.ghostty_key_event_set_action(key_event, @intCast(action));
+    c.ghostty_key_event_set_key(key_event, key);
+    c.ghostty_key_event_set_mods(key_event, mods);
+    c.ghostty_key_event_set_consumed_mods(key_event, consumed);
+    c.ghostty_key_event_set_utf8(key_event, utf8, utf8_len);
+    c.ghostty_key_event_set_unshifted_codepoint(key_event, unshifted);
+    var buf: [256]u8 = undefined;
+    var len: usize = 0;
+    if (c.ghostty_key_encoder_encode(key_encoder, key_event, &buf, buf.len, &len) == c.GHOSTTY_SUCCESS and len > 0) {
+        tc_write(&buf, len);
+        return 1;
+    }
+    return 0;
+}
+
 /// True while the program has asked for mouse reports (then the wheel is sent to it, not to the scrollback).
 pub export fn tc_mouse_tracking() c_int {
     var on: bool = false;
