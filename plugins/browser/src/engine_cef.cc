@@ -72,6 +72,77 @@ const char kCssQueryJs[] =
     "(function retry(){if(document.head||document.documentElement)ins(c);else setTimeout(retry,0);})();},"
     "onFailure:function(){}});})();";
 
+// CEF shows no notifications itself, so the page's Notification API is redirected: a shown notification goes to the
+// browser process (the "vibe-notify" query), which shows it on the desktop. The permission is still the page's own.
+const char kNotifyShimJs[] = R"JS((function(){
+  // Runs now and again on the next task: the interface may not exist yet when the context is created.
+  var install = function () {
+  var O = window.Notification;
+  if (!O || window.__vibeNotify) return;
+  window.__vibeNotify = 1;
+  function N(title, opts) {
+    opts = opts || {};
+    this.title = String(title);
+    this.body = opts.body ? String(opts.body) : '';
+    this.tag = opts.tag ? String(opts.tag) : '';
+    this.onclick = null; this.onclose = null; this.onerror = null; this.onshow = null;
+    if (O.permission === 'granted' && window.cefQuery) {
+      window.cefQuery({request: 'vibe-notify ' + encodeURIComponent(this.title) + ' ' + encodeURIComponent(this.body),
+                       persistent: false, onSuccess: function () {}, onFailure: function () {}});
+    }
+  }
+  N.prototype.close = function () {};
+  N.prototype.addEventListener = function () {};
+  N.prototype.removeEventListener = function () {};
+  N.prototype.dispatchEvent = function () { return true; };
+  Object.defineProperty(N, 'permission', {get: function () { return O.permission; }});
+  N.requestPermission = function () { return O.requestPermission.apply(O, arguments); };
+  window.Notification = N;
+  };
+  install();
+  setTimeout(install, 0);
+})();)JS";
+
+// A credentialed cross-origin request (fetch or XHR with credentials) always fails in this build: the network service
+// rejects the renderer's Sec- header ("Forbidden Sec- header from renderer"). Chat images of Zalo and avatars load
+// that way from their CDNs. Those CDN requests go out without credentials instead. Only the image CDNs are changed,
+// so the login and API requests keep their cookies.
+const char kCrossOriginShimJs[] = R"JS((function(){
+  if (window.__vibeCrossOrigin || typeof window.fetch !== 'function') return;
+  window.__vibeCrossOrigin = 1;
+  var origin = location.origin;
+  var CDN = /(^|\.)(zadn\.vn|gravatar\.com)$/;
+  function isCross(url) {
+    try {
+      var u = new URL(String(url), location.href);
+      return u.origin !== origin && CDN.test(u.hostname);
+    } catch (e) { return false; }
+  }
+  var nativeFetch = window.fetch;
+  window.fetch = function (input, init) {
+    try {
+      var url = typeof input === 'string' ? input : (input && input.url);
+      if (isCross(url)) {
+        if (init && init.credentials === 'include') {
+          init = Object.assign({}, init, {credentials: 'omit'});
+        } else if (!init && input && typeof input === 'object' && input.credentials === 'include') {
+          input = new Request(input, {credentials: 'omit'});
+        }
+      }
+    } catch (e) {}
+    return nativeFetch.call(this, input, init);
+  };
+  var open = XMLHttpRequest.prototype.open, send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__vibeCross = isCross(url);
+    return open.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function () {
+    if (this.__vibeCross && this.withCredentials) this.withCredentials = false;
+    return send.apply(this, arguments);
+  };
+})();)JS";
+
 // Meta tag that turns scripts off for a document (used when the view has JavaScript disabled).
 const char kNoScriptMeta[] = "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">";
 
@@ -709,6 +780,22 @@ bool map_permission(uint32_t bits, EnginePermission* out) {
 }
 
 // Browser process message router: answers the page's cefQuery calls (CSS and eval results).
+// Undoes encodeURIComponent: %XX bytes, with '+' left as it is.
+std::string pct_decode(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); i++) {
+    if (s[i] == '%' && i + 2 < s.size() && isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+        isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+      out += static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16));
+      i += 2;
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
 class QueryHandler : public CefMessageRouterBrowserSide::Handler {
  public:
   bool OnQuery(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>, int64_t, const CefString& request, bool,
@@ -749,6 +836,17 @@ bool QueryHandler::OnQuery(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>, i
           }
         }
       }
+    }
+    callback->Success(CefString(std::string()));
+    return true;
+  }
+  if (starts_with(req, "vibe-notify ")) {
+    // "vibe-notify <title> <body>", both percent-encoded (encodeURIComponent) and separated by one space
+    size_t sp = req.find(' ', 12);
+    if (sp != std::string::npos && c && c->ev.notification) {
+      std::string title = pct_decode(req.substr(12, sp - 12));
+      std::string body = pct_decode(req.substr(sp + 1));
+      c->ev.notification(c->ev.user, c->view, title.c_str(), body.c_str());
     }
     callback->Success(CefString(std::string()));
     return true;
@@ -1207,6 +1305,8 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
     CefRefPtr<CefV8Value> retval;
     CefRefPtr<CefV8Exception> exception;
     context->Eval(kCssQueryJs, CefString(), 1, retval, exception);
+    context->Eval(kNotifyShimJs, CefString(), 1, retval, exception);
+    context->Eval(kCrossOriginShimJs, CefString(), 1, retval, exception);
     context->Exit();
   }
   void OnContextReleased(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,

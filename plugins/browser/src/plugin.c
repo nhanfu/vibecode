@@ -62,6 +62,8 @@ typedef struct Tab {
   char *tls_host;
   int theme_mode;                   /* the page theme of this tab: 0 follows the app, 1 dark, 2 light (the button in the toolbar) */
   char *source_uri;                 /* a view-source tab: the page it shows (the engine reports that address) */
+  gboolean headless;                /* the agent's tab: not in the strip, not in the history, not kept in the session */
+  char *pending;                    /* a tab of the last run: the address it loads when it is first shown, else NULL */
 } Tab;
 
 static GPtrArray *tabs = NULL;
@@ -112,7 +114,7 @@ static gboolean panel_shown = FALSE;          /* the panel is on screen: only th
 static void set_bars_visible(gboolean on);
 static void refresh_bookmarks_bar(void);
 static void bm_apply(void);
-static void save_pinned(void);
+static void session_save(void);
 static void on_tab_context(GtkGestureClick *g, int n, double x, double y, gpointer data);
 static const int pin_width = 36;             /* a pinned tab: its icon only */
 /* A download that finished this session, for the Downloads page (newest last). */
@@ -247,9 +249,13 @@ static void set_status(const char *text) {
   gtk_widget_set_visible(status, text && *text);
 }
 
+/* The address a tab shows, or the one it loads when it is first shown (a tab of the last run). */
+static const char *tab_address(Tab *t) { return t->pending ? t->pending : view_uri(t->view); }
+
 static char *title_or_url(Tab *t) {
   const char *title = view_title(t->view);
   const char *uri = view_uri(t->view);
+  if (t->pending) return g_strdup(strcmp(t->pending, "vibe:newtab") == 0 ? "New tab" : t->pending);
   if (title && *title) return g_strdup(title);
   if (uri && strcmp(uri, "about:blank") != 0 && *uri) return g_strdup(uri);
   return g_strdup("New tab");
@@ -1292,6 +1298,17 @@ static void perm_build(void) {
   gtk_widget_set_parent(perm_pop, lock_btn);
 }
 
+/* A page's notification (the Notification API, already allowed): the desktop shows it through the app. */
+static void on_notification(void *user, EngineView *v, const char *title, const char *body) {
+  (void)user; (void)v;
+  GApplication *app = g_application_get_default();
+  if (!app) return;
+  GNotification *n = g_notification_new(title && *title ? title : "Browser");
+  if (body && *body) g_notification_set_body(n, body);
+  g_application_send_notification(app, NULL, n);
+  g_object_unref(n);
+}
+
 static void on_permission(void *user, EngineView *v, EnginePermission kind, const char *origin, guint64 request_id) {
   (void)user; (void)v;
   const char *what = "use a feature";
@@ -1704,6 +1721,12 @@ static void tab_select(Tab *t) {
     engine_view_exit_fullscreen(f->view);
   }
   cur = t;
+  if (t->pending) { /* a tab of the last run loads now, when it is first shown */
+    char *u = t->pending;
+    t->pending = NULL;
+    tab_load(t, u);
+    g_free(u);
+  }
   for (guint i = 0; tabs && i < tabs->len; i++) /* only the shown tab of a shown panel paints */
     engine_view_set_hidden(tab_at(i)->view, tab_at(i) != t || !panel_shown);
   gtk_stack_set_visible_child_name(GTK_STACK(stack), t->name);
@@ -1724,6 +1747,7 @@ static void tab_select(Tab *t) {
   const char *u = view_uri(t->view);
   if (!u || !*u || strcmp(u, "about:blank") == 0 || strcmp(u, "vibe:newtab") == 0) gtk_widget_grab_focus(entry);
   else engine_view_focus(t->view);
+  session_save(); /* the shown tab is part of the session */
 }
 
 static void sync_toolbar(void);
@@ -1777,9 +1801,10 @@ static void on_load_changed(void *user, EngineView *v, gboolean loading, double 
   tab_update_loading(t);
   if (!loading) {
     const char *uri = view_uri(v);
-    if (!t->priv && *uri && !uri_is_internal(uri) && strcmp(uri, "about:blank") != 0) history_add(uri, view_title(v));
+    if (!t->priv && !t->headless && *uri && !uri_is_internal(uri) && strcmp(uri, "about:blank") != 0)
+      history_add(uri, view_title(v));
     if (!t->priv && *uri && t == cur) thumb_schedule(t, uri);
-    if (t->pinned) save_pinned();
+    session_save();
   }
   tab_refresh_strip(t);
   if (t == cur) sync_toolbar();
@@ -1791,6 +1816,7 @@ static void on_address_changed(void *user, EngineView *v, const char *uri) {
   if (uri && *uri) tab_apply_site(t, uri); /* a redirect may have changed the host */
   tab_refresh_strip(t);
   if (t == cur) sync_toolbar();
+  session_save(); /* a page's own address change (pushState) is kept too */
 }
 
 static void on_title_changed(void *user, EngineView *v, const char *title) {
@@ -2180,10 +2206,15 @@ static void on_new_view(void *user, EngineView *v, const char *uri, gboolean use
     g_timeout_add_seconds(4, popup_note_clear, NULL);
     return;
   }
+  if (t->headless) { /* the agent's tab stays hidden: its new window is its own page */
+    tab_load(t, uri);
+    return;
+  }
   tab_new(uri, t->priv, TRUE);
 }
 
-Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
+/* A tab with its widgets and page, not yet in the window and loading nothing. */
+static Tab *tab_create(gboolean priv) {
   Tab *t = g_new0(Tab, 1);
   t->priv = priv;
   t->name = g_strdup_printf("tab-%p", (void *)t);
@@ -2248,9 +2279,6 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
   g_signal_connect(drag, "prepare", G_CALLBACK(tab_drag_prepare), t);
   g_signal_connect(drag, "drag-begin", G_CALLBACK(tab_drag_begin), t);
   gtk_widget_add_controller(t->tabw, GTK_EVENT_CONTROLLER(drag));
-  gtk_box_append(GTK_BOX(strip), t->tabw);
-  relayout_tabs();
-  refresh_tab_flags();
 
   t->events = (EngineEvents){
       .user = t,
@@ -2271,26 +2299,63 @@ Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
       .file_dialog = on_file_dialog,
       .context_menu = on_context_menu,
       .fullscreen_changed = on_fullscreen_changed,
+      .notification = on_notification,
   };
   t->view = engine_view_new(&t->events, priv, "about:blank");
   engine_view_set_hidden(t->view, TRUE); /* until it is selected */
-  gtk_stack_add_named(GTK_STACK(stack), engine_view_widget(t->view), t->name);
+  return t;
+}
+
+/* Puts a tab into the window: its tab in the strip, its page in the stack, and the list of tabs. */
+static void tab_attach(Tab *t) {
   if (!tabs) tabs = g_ptr_array_new();
   g_ptr_array_add(tabs, t);
+  gtk_box_append(GTK_BOX(strip), t->tabw);
+  gtk_stack_add_named(GTK_STACK(stack), engine_view_widget(t->view), t->name);
+  relayout_tabs();
+  refresh_tab_flags();
+}
 
+Tab *tab_new(const char *uri, gboolean priv, gboolean select) {
+  Tab *t = tab_create(priv);
+  tab_attach(t);
   tab_load(t, uri && *uri ? uri : "vibe:newtab");
   tab_refresh_strip(t);
   if (select) {
     tab_select(t);
     sync_toolbar();
   }
+  session_save();
   return t;
+}
+
+/* A tab of the last run: it is listed now, and its address loads when it is first shown (see tab_select). */
+static Tab *tab_restore(const char *uri) {
+  Tab *t = tab_create(FALSE);
+  t->pending = g_strdup(uri && *uri ? uri : "vibe:newtab");
+  tab_attach(t);
+  tab_refresh_strip(t);
+  return t;
+}
+
+/* The agent's own page: the control socket's page commands act on it, so an agent never changes the tab the user
+ * reads. It is not in the strip, not shown, and kept out of the history and the session. Made on first use; it
+ * shares the profile's cookies (the logins work) and keeps painting, so screenshots and the page's timers work. */
+static Tab *agent = NULL;
+
+static Tab *agent_tab(void) {
+  if (!agent) {
+    agent = tab_create(FALSE);
+    agent->headless = TRUE;
+    engine_view_set_hidden(agent->view, FALSE);
+  }
+  return agent;
 }
 
 static void tab_close(Tab *t) {
   if (!t || !tabs) return;
-  const char *uri = view_uri(t->view);
-  if (*uri && !t->priv && !uri_is_internal(uri)) {
+  const char *uri = tab_address(t);
+  if (*uri && !t->priv && !t->headless && !uri_is_internal(uri)) {
     g_queue_push_head(&closed, g_strdup(uri));
     while (g_queue_get_length(&closed) > MAX_CLOSED) g_free(g_queue_pop_tail(&closed));
   }
@@ -2310,11 +2375,12 @@ static void tab_close(Tab *t) {
   gtk_box_remove(GTK_BOX(strip), t->tabw);
   gtk_stack_remove(GTK_STACK(stack), engine_view_widget(t->view));
   g_ptr_array_remove_index(tabs, index);
-  save_pinned();
+  session_save();
   engine_view_destroy(t->view); /* a private tab's cookies and storage go with the last private view */
   g_free(t->tls_uri);
   g_free(t->tls_host);
   g_free(t->source_uri);
+  g_free(t->pending);
   g_free(t->site_host);
   g_free(t->name);
   g_free(t);
@@ -2771,14 +2837,20 @@ static void zoom_indicator(void) {
   }
 }
 
-static void zoom(double delta) {
-  if (!cur) return;
-  double z = engine_view_zoom(cur->view);
+/* The page zoom of one view by delta (0 resets to 100%); returns the new level. */
+static double zoom_view(EngineView *v, double delta) {
+  double z = engine_view_zoom(v);
   if (delta == 0) z = 1.0;
   else z += delta;
   if (z < 0.3) z = 0.3;
   if (z > 3.0) z = 3.0;
-  engine_view_set_zoom(cur->view, z);
+  engine_view_set_zoom(v, z);
+  return z;
+}
+
+static void zoom(double delta) {
+  if (!cur) return;
+  double z = zoom_view(cur->view, delta);
   zoom_indicator();
   if (zoom_label) {
     char *s = g_strdup_printf("%.0f%%", z * 100.0);
@@ -2833,10 +2905,10 @@ static void print_done(void *user, gboolean ok) {
   g_free(r);
 }
 
-static void print_page(void) {
-  if (!cur || uri_is_internal(view_uri(cur->view))) return;
+static void print_page(Tab *t) {
+  if (!t || uri_is_internal(view_uri(t->view))) return;
   char *dir = downloads_dir();
-  const char *title = view_title(cur->view);
+  const char *title = view_title(t->view);
   char *base = g_strdup(title && *title ? title : "page");
   for (char *c = base; *c; c++) if (*c == '/' || *c == '\\' || *c == ':') *c = '_';
   char *path = NULL;
@@ -2856,7 +2928,7 @@ static void print_page(void) {
   char *name = g_path_get_basename(path);
   on_download_started(NULL, r->id, name);
   g_free(name);
-  engine_view_print_pdf(cur->view, path, print_done, r);
+  engine_view_print_pdf(t->view, path, print_done, r);
 }
 
 static void select_tab_at(guint i) {
@@ -2995,7 +3067,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
     case 'h': open_internal("history"); return TRUE;
     case 'j': open_internal("downloads"); return TRUE;
     case 'r': on_reload(NULL, NULL); return TRUE;
-    case 'p': print_page(); return TRUE;
+    case 'p': print_page(cur); return TRUE;
     case 'u': if (cur) open_view_source(view_uri(cur->view), cur->priv); return TRUE;
     case '=': case '+': case GDK_KEY_KP_Add: zoom(0.1); return TRUE;
     case '-': case GDK_KEY_KP_Subtract: zoom(-0.1); return TRUE;
@@ -3172,7 +3244,7 @@ static void menu_act(GtkButton *b, gpointer d) {
     case ACT_BOOKMARKS: open_internal("bookmarks"); break;
     case ACT_SETTINGS: open_internal("settings"); break;
     case ACT_FIND: find_show(TRUE); break;
-    case ACT_PRINT: print_page(); break;
+    case ACT_PRINT: print_page(cur); break;
     case ACT_REOPEN: reopen_closed(); break;
     default: break;
   }
@@ -3258,6 +3330,7 @@ static void tab_place(Tab *t, guint at) {
   g_ptr_array_insert(tabs, (gint)at, t);
   GtkWidget *before = at == 0 ? NULL : tab_at(at - 1)->tabw;
   gtk_box_reorder_child_after(GTK_BOX(strip), t->tabw, before);
+  session_save();
 }
 
 static void tab_set_pinned(Tab *t, gboolean on) {
@@ -3273,7 +3346,7 @@ static void tab_set_pinned(Tab *t, gboolean on) {
   tab_place(t, others);
   relayout_tabs();
   refresh_tab_flags();
-  save_pinned();
+  session_save();
 }
 
 static void on_tab_menu_pin(GtkButton *b, gpointer data) {
@@ -3495,47 +3568,71 @@ static void refresh_bookmarks_bar(void) {
   bm_layout(bm_probe ? gtk_widget_get_width(bm_probe) : 0);
 }
 
-/* Pinned tabs are kept across runs: their addresses, in strip order. Nothing is written while they are
-   being restored (a tab's address is known only after it loads). */
+/* The session: the tabs of the window are kept across runs, in strip order, one line each: "<flags>\t<address>".
+ * Flags: "p" for a pinned tab, "*" for the shown one. An empty address is a new tab. Private tabs, the agent's tab
+ * and pages of the browser itself (errors, warnings) are not kept. Written whenever the tabs change, and only when
+ * the text differs from the last one written; nothing is written while the session is being restored. */
 static gboolean restoring = FALSE;
+static char *session_last = NULL;
 
-static void save_pinned(void) {
-  if (restoring) return;
+static void session_save(void) {
+  if (restoring || !tabs) return;
   GString *out = g_string_new(NULL);
-  for (guint i = 0; tabs && i < tabs->len; i++) {
+  for (guint i = 0; i < tabs->len; i++) {
     Tab *t = tab_at(i);
-    const char *uri = view_uri(t->view);
-    if (!t->pinned || t->priv || !*uri || uri_is_internal(uri) || strcmp(uri, "about:blank") == 0) continue;
-    g_string_append(out, uri);
-    g_string_append_c(out, '\n');
+    const char *uri = tab_address(t);
+    if (t->priv) continue;
+    if (strcmp(uri, "about:blank") == 0 || strcmp(uri, "vibe:newtab") == 0) uri = "";
+    else if (uri_is_internal(uri) || strchr(uri, '\n') || strchr(uri, '\t')) continue;
+    g_string_append_printf(out, "%s%s\t%s\n", t->pinned ? "p" : "", t == cur ? "*" : "", uri);
   }
-  pinned_save(out->str);
+  if (!session_last || strcmp(session_last, out->str) != 0) {
+    session_write(out->str);
+    g_free(session_last);
+    session_last = g_strdup(out->str);
+  }
   g_string_free(out, TRUE);
 }
 
-/* The pinned tabs of the last run open first, pinned, and the first of them is shown; with none, a new tab. */
-static void restore_pinned(void) {
-  char *text = pinned_load();
-  gboolean any = FALSE;
+/* The tabs of the last run open again in their order, pinned as they were, and the one that was shown is selected;
+ * the others load when they are first shown. With no session, a new tab. */
+static void session_restore(void) {
+  char *text = session_read();
+  gboolean legacy = FALSE; /* an earlier version kept only the addresses of the pinned tabs, one per line */
+  if (!text) {
+    text = pinned_load();
+    legacy = TRUE;
+  }
+  Tab *first = NULL, *shown = NULL;
   restoring = TRUE;
   if (text) {
     char **lines = g_strsplit(text, "\n", -1);
     for (char **p = lines; p && *p; p++) {
       if (!**p) continue;
-      Tab *t = tab_new(*p, FALSE, FALSE);
-      tab_set_pinned(t, TRUE);
-      any = TRUE;
+      const char *addr = *p;
+      gboolean pinned = legacy, is_shown = FALSE;
+      char *tab = strchr(*p, '\t');
+      if (tab) { /* "<flags>\t<address>" */
+        addr = tab + 1;
+        pinned = memchr(*p, 'p', tab - *p) != NULL;
+        is_shown = memchr(*p, '*', tab - *p) != NULL;
+      }
+      Tab *t = tab_restore(addr);
+      if (pinned) tab_set_pinned(t, TRUE);
+      if (!first) first = t;
+      if (is_shown) shown = t;
     }
     g_strfreev(lines);
-    g_free(text);
   }
+  g_free(text);
   restoring = FALSE;
-  if (!any) {
+  if (!first) {
     tab_new(NULL, FALSE, TRUE);
     return;
   }
-  tab_select(tab_at(0));
+  tab_select(shown ? shown : first);
   sync_toolbar();
+  session_save(); /* the session in the new format, also after an earlier version's pinned tabs */
 }
 
 /* A double-click on the empty part of the tab strip opens a new tab, as in Chrome. */
@@ -3799,7 +3896,8 @@ static GtkWidget *build_ui(void) {
  *   request:  "<command> <argument, URL-encoded>\n"
  *   reply:    "ok <payload, URL-encoded>\n"  or  "err <message, URL-encoded>\n"
  * Commands: state, navigate, back, forward, reload, stop, text, eval, screenshot, tabs, newtab, closetab,
- * select, zoom, find, bookmark, history.
+ * select, zoom, find, bookmark, history, and the rest of the list in bin/browser-ctl.
+ * The page commands (see is_page_command) act on the agent's own headless tab; the others act on the user's tabs.
  * Work runs on the GTK main loop: the JavaScript and the snapshot finish in callbacks, so nothing blocks. */
 
 static GSocketService *control = NULL;
@@ -3842,9 +3940,21 @@ static void on_snapshot_done(void *user, gboolean ok) {
 
 void vibe_plugin_set_theme(int dark);
 
+/* The commands that work on a page: they go to the agent's headless tab, not to the tab the user reads. */
+static gboolean is_page_command(const char *cmd) {
+  static const char *const names[] = {"state", "navigate", "back", "forward", "reload", "stop", "text", "eval",
+      "screenshot", "zoom", "find", "click", "devtools", "site", "print", "viewsource", "newtab", NULL};
+  for (const char *const *n = names; *n; n++)
+    if (g_strcmp0(cmd, *n) == 0) return TRUE;
+  return FALSE;
+}
+
 static void run_command(Client *c, const char *cmd, const char *arg) {
-  if (!cur) return reply_err(c, "the browser is not open");
-  EngineView *v = cur->view;
+  Tab *target;
+  if (is_page_command(cmd)) target = agent_tab();
+  else if (cur) target = cur;
+  else return reply_err(c, "the browser is not open");
+  EngineView *v = target->view;
   if (g_strcmp0(cmd, "state") == 0) {
     char *s = g_strdup_printf("%s\n%s\n%s\n%s\n%s", view_uri(v), view_title(v),
         engine_view_loading(v) ? "loading" : "idle",
@@ -3854,7 +3964,7 @@ static void run_command(Client *c, const char *cmd, const char *arg) {
   } else if (g_strcmp0(cmd, "navigate") == 0) {
     char *url = to_url(arg ? arg : "");
     if (!url) return reply_err(c, "empty address");
-    tab_load(cur, url);
+    tab_load(target, url);
     g_free(url);
     reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "back") == 0) {
@@ -3878,14 +3988,15 @@ static void run_command(Client *c, const char *cmd, const char *arg) {
     for (guint i = 0; i < tabs->len; i++) {
       Tab *t = tab_at(i);
       char *title = title_or_url(t);
-      g_string_append_printf(o, "%u\t%s\t%s\t%s\n", i, t == cur ? "*" : "-", view_uri(t->view), title);
+      g_string_append_printf(o, "%u\t%s\t%s\t%s\n", i, t == cur ? "*" : "-", tab_address(t), title);
       g_free(title);
     }
     reply(c, "ok", o->str);
     g_string_free(o, TRUE);
   } else if (g_strcmp0(cmd, "newtab") == 0) {
+    /* on the agent's tab: a new page there (the user's tabs are not touched; "privatetab" opens one for the user) */
     char *url = arg && *arg ? to_url(arg) : NULL;
-    tab_new(url, FALSE, TRUE);
+    tab_load(target, url ? url : "vibe:newtab");
     g_free(url);
     reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "site") == 0) {
@@ -3937,15 +4048,19 @@ static void run_command(Client *c, const char *cmd, const char *arg) {
     sync_toolbar();
     reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "zoom") == 0) {
-    if (g_strcmp0(arg, "in") == 0) zoom(0.1);
-    else if (g_strcmp0(arg, "out") == 0) zoom(-0.1);
-    else if (g_strcmp0(arg, "reset") == 0) zoom(0); /* no argument only reports the level */
+    /* no argument only reports the level */
+    gboolean change = TRUE;
+    double delta = 0;
+    if (g_strcmp0(arg, "in") == 0) delta = 0.1;
+    else if (g_strcmp0(arg, "out") == 0) delta = -0.1;
+    else if (g_strcmp0(arg, "reset") == 0) delta = 0;
+    else change = FALSE;
+    if (change) zoom_view(v, delta); /* the agent's page: no zoom button of the user changes */
     char *s = g_strdup_printf("%.2f", engine_view_zoom(v));
     reply(c, "ok", s);
     g_free(s);
-  } else if (g_strcmp0(cmd, "find") == 0) {
-    find_show(TRUE);
-    gtk_editable_set_text(GTK_EDITABLE(find_entry), arg ? arg : "");
+  } else if (g_strcmp0(cmd, "find") == 0) { /* the page's matches; the user's find bar is not touched */
+    engine_view_find(v, arg ? arg : "", TRUE);
     reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "click") == 0) { /* click X Y [right|middle], in page coordinates */
     double x = 0, y = 0;
@@ -3973,14 +4088,16 @@ static void run_command(Client *c, const char *cmd, const char *arg) {
     engine_view_devtools(v, 0, 0);
     reply(c, "ok", "");
   } else if (g_strcmp0(cmd, "print") == 0) {
-    print_page();
+    print_page(target);
     reply(c, "ok", "");
-  } else if (g_strcmp0(cmd, "viewsource") == 0) {
-    open_view_source(view_uri(v), cur->priv);
+  } else if (g_strcmp0(cmd, "viewsource") == 0) { /* the source shows on the agent's page, not in a new tab */
+    char *src = g_strconcat("view-source:", view_uri(v), NULL);
+    tab_load(target, src);
+    g_free(src);
     reply(c, "ok", "");
-  } else if (g_strcmp0(cmd, "bookmark") == 0) {
+  } else if (g_strcmp0(cmd, "bookmark") == 0) { /* the user's own page */
     on_star(NULL, NULL);
-    reply(c, "ok", bookmark_exists(view_uri(v)) ? "bookmarked" : "removed");
+    reply(c, "ok", bookmark_exists(view_uri(cur->view)) ? "bookmarked" : "removed");
   } else if (g_strcmp0(cmd, "history") == 0) {
     GString *o = g_string_new(NULL);
     GPtrArray *h = history_items();
@@ -4140,7 +4257,7 @@ int vibe_panel_open(char **argv) {
   load_cosmetic();
   blocklist_start();
   g_timeout_add(2000, bg_refresh_timeout, NULL); /* the picture of the day, once the engine is up */
-  restore_pinned();
+  session_restore();
   start_control();
   return 0;
 }

@@ -86,6 +86,8 @@ typedef struct {
   void (*context_menu)(void *user, EngineView *v, const EngineContext *ctx);
   /* the page enters or leaves full screen (a video): the UI hides its bars while on */
   void (*fullscreen_changed)(void *user, EngineView *v, gboolean on);
+  /* the page shows a notification (the Notification API, once the user allowed it): the UI shows it on the desktop */
+  void (*notification)(void *user, EngineView *v, const char *title, const char *body);
 } EngineEvents;
 
 /* Navigation filter: called before a navigation starts. Return TRUE to cancel it (the UI handled it,

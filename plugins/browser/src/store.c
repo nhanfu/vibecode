@@ -283,10 +283,18 @@ void bookmark_move(guint from, guint to) {
 
 GPtrArray *bookmark_items(void) { return bookmarks; }
 
-void pinned_save(const char *lines) {
-  char *path = path_of("pinned-tabs.txt");
-  g_file_set_contents(path, lines, -1, NULL);
+void session_write(const char *text) {
+  char *path = path_of("session-tabs.txt");
+  g_file_set_contents(path, text, -1, NULL);
   g_free(path);
+}
+
+char *session_read(void) {
+  char *path = path_of("session-tabs.txt");
+  char *text = NULL;
+  if (!g_file_get_contents(path, &text, NULL, NULL)) text = NULL;
+  g_free(path);
+  return text;
 }
 
 char *pinned_load(void) {
