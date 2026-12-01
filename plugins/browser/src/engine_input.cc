@@ -312,9 +312,53 @@ void on_paste_read(GObject* source, GAsyncResult* res, gpointer user) {
   engine_view_eval(v, script.c_str(), on_ignore_done, nullptr);
 }
 
+// The clipboard holds an image and no text: the page gets it as a paste event whose clipboardData carries the image as
+// a file, which is how a browser gives an image to a page's own paste handler.
+void on_image_read(GObject* source, GAsyncResult* res, gpointer user) {
+  EngineView* v = static_cast<EngineView*>(user);
+  GError* err = nullptr;
+  GdkTexture* tex = gdk_clipboard_read_texture_finish(GDK_CLIPBOARD(source), res, &err);
+  if (err) {
+    g_error_free(err);
+    return;
+  }
+  if (!tex) return;
+  if (g_live_views.count(v) == 0) {
+    g_object_unref(tex);
+    return;
+  }
+  GBytes* png = gdk_texture_save_to_png_bytes(tex);
+  g_object_unref(tex);
+  gsize len = 0;
+  const guchar* data = static_cast<const guchar*>(g_bytes_get_data(png, &len));
+  gchar* b64 = g_base64_encode(data, len);
+  g_bytes_unref(png);
+  std::string script =
+      "(function(b){var a=document.activeElement||document.body;var s=atob(b);var u=new Uint8Array(s.length);"
+      "for(var i=0;i<s.length;i++)u[i]=s.charCodeAt(i);var dt=new DataTransfer();"
+      "dt.items.add(new File([u],'pasted.png',{type:'image/png'}));"
+      "a.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));return 1;})('" +
+      std::string(b64) + "')";
+  g_free(b64);
+  engine_view_eval(v, script.c_str(), on_ignore_done, nullptr);
+}
+
 void clipboard_paste(EngineView* v) {
   if (!v || !v->widget) return;
-  gdk_clipboard_read_text_async(gtk_widget_get_clipboard(v->widget), nullptr, on_paste_read, v);
+  GdkClipboard* cb = gtk_widget_get_clipboard(v->widget);
+  GdkContentFormats* formats = gdk_clipboard_get_formats(cb);
+  // An image copied by itself carries no text: its formats are image types (PNG on X11 and Wayland alike).
+  bool has_text = gdk_content_formats_contain_gtype(formats, G_TYPE_STRING) ||
+                  gdk_content_formats_contain_mime_type(formats, "text/plain") ||
+                  gdk_content_formats_contain_mime_type(formats, "text/plain;charset=utf-8") ||
+                  gdk_content_formats_contain_mime_type(formats, "UTF8_STRING");
+  bool has_image = gdk_content_formats_contain_gtype(formats, GDK_TYPE_TEXTURE) ||
+                   gdk_content_formats_contain_mime_type(formats, "image/png");
+  if (!has_text && has_image) {
+    gdk_clipboard_read_texture_async(cb, nullptr, on_image_read, v);
+    return;
+  }
+  gdk_clipboard_read_text_async(cb, nullptr, on_paste_read, v);
 }
 
 gboolean on_key_pressed(GtkEventControllerKey*, guint keyval, guint keycode, GdkModifierType state, gpointer user) {
