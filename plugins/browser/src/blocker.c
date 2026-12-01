@@ -1,3 +1,5 @@
+#include "blocker_internal.h"
+
 /*
  * blocker.c: request blocking from the WebKit content-rule files in filters/ (see blocker.h).
  *
@@ -14,81 +16,35 @@
  * from the page host's; a small built-in list covers common two-label suffixes (co.uk, com.au, ...). With an
  * unknown page host (""), requests count as third-party, except document loads, which use the request host.
  */
-#include "blocker.h"
 
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
-enum { TK_STAR = 0, TK_SEP = 1, TK_LIT = 3 };
-enum { RF_EXC = 1, RF_DOMAIN = 2, RF_START = 4, RF_END = 8 };
 
-#define KEY_BITS 14
-#define KEY_BUCKETS (1u << KEY_BITS)
-#define SEP_CLASS "[^a-zA-Z0-9_.%-]"
-#define SEP_LEN (sizeof(SEP_CLASS) - 1)
-#define DOM_PREFIX "^[^:/?#]+://([^/?#]*\\.)?"
-#define ALL_KINDS 0x1FFu
 
-typedef struct {
-  uint32_t tok_off, tok_len; /* tokens in tpool */
-  uint32_t host_off;         /* RF_DOMAIN: host string in spool */
-  uint32_t if_off, if_n;     /* if-domain entries: dlist[if_off..if_off+if_n) = spool offsets */
-  uint32_t unl_off, unl_n;   /* unless-domain entries */
-  uint32_t stamp;            /* last match call that evaluated this rule */
-  uint16_t mask;             /* kinds (1 << BlockerKind) this rule applies to */
-  uint8_t load;              /* 0 any, 1 first-party only, 2 third-party only */
-  uint8_t flags;             /* RF_* */
-} Rule;
 
-typedef struct {
-  gboolean has_url, bad, domain, start, end;
-  uint32_t tok_off, tok_len, host_off;
-  gboolean has_rt, first, third;
-  uint32_t rt_bits;
-  uint32_t if_off, if_n, unl_off, unl_n;
-} RuleTmp;
 
-typedef struct {
-  const char *s, *end;
-} Cur;
 
-typedef struct {
-  const char *lurl;   /* lowercased URL */
-  size_t len;
-  const char *host;   /* lowercased request host, NUL terminated */
-  size_t host_len;
-  size_t host_end;    /* offset in lurl just after the host */
-  const char *ph;     /* lowercased page host ("" when unknown) */
-  uint32_t kbit;
-  int load;           /* 0 unknown, 1 first-party, 2 third-party */
-} Ctx;
 
-static gboolean loaded;
-static GArray *rules;       /* Rule */
-static GByteArray *tpool;   /* token bytes */
-static GByteArray *spool;   /* NUL-terminated strings: hosts and if/unless entries */
-static GArray *dlist;       /* uint32 offsets into spool: if/unless entries */
-static GArray *dom_idx;     /* uint32 rule indexes of domain rules, sorted by host */
-static GHashTable *dom_ht;  /* host -> (start << 32 | count) into dom_idx */
+gboolean loaded;
+GArray *rules;       /* Rule */
+GByteArray *tpool;   /* token bytes */
+GByteArray *spool;   /* NUL-terminated strings: hosts and if/unless entries */
+GArray *dlist;       /* uint32 offsets into spool: if/unless entries */
+GArray *dom_idx;     /* uint32 rule indexes of domain rules, sorted by host */
+GHashTable *dom_ht;  /* host -> (start << 32 | count) into dom_idx */
 /* Pattern rules are indexed by a 4-byte or an 8-byte literal (the first bytes of their longest literal run). */
-typedef struct {
-  uint32_t width;     /* 4 or 8 */
-  uint32_t *off;      /* KEY_BUCKETS + 1: entries of bucket b are off[b]..off[b+1] */
-  uint64_t *val;      /* key per entry */
-  uint32_t *rule;     /* rule index per entry */
-} PatIndex;
-static PatIndex pidx[2];   /* [0]: width 4, [1]: width 8 */
-static GArray *always;      /* uint32 rule indexes without a usable literal */
-static uint32_t stamp_now;
-static uint32_t n_skipped;
-static GString *scratch;    /* decoded JSON strings with escapes */
+PatIndex pidx[2];   /* [0]: width 4, [1]: width 8 */
+GArray *always;      /* uint32 rule indexes without a usable literal */
+uint32_t stamp_now;
+uint32_t n_skipped;
+GString *scratch;    /* decoded JSON strings with escapes */
 
-static char *lbuf;   static size_t lcap;   /* lowercased URL */
-static char *hbuf;   static size_t hcap;   /* lowercased request host */
-static char *pbuf;   static size_t pcap;   /* lowercased page host */
+char *lbuf;
+size_t lcap;   /* lowercased URL */
+char *hbuf;
+size_t hcap;   /* lowercased request host */
+char *pbuf;
+size_t pcap;   /* lowercased page host */
 
-#define RULE_AT(i) (&((Rule *)rules->data)[i])
 
 /* Two-label public suffixes (registrable domain = three labels under them). Not exhaustive. */
 static const char *const SLD[] = {
@@ -98,536 +54,16 @@ static const char *const SLD[] = {
   "org.in", "co.za", "com.co", "co.il", "com.pl",
 };
 
-/* ---- buffers ---- */
-
-static void ensure_buf(char **buf, size_t *cap, size_t need) {
-  if (need > *cap) {
-    size_t n = need * 2 > 1024 ? need * 2 : 1024;
-    *buf = g_realloc(*buf, n);
-    *cap = n;
-  }
-}
-
-static uint32_t spool_add(const char *s, size_t n, gboolean lower) {
-  uint32_t off = (uint32_t)spool->len;
-  g_byte_array_set_size(spool, off + n + 1);
-  guint8 *d = spool->data + off;
-  for (size_t i = 0; i < n; i++)
-    d[i] = lower ? (guint8)g_ascii_tolower(s[i]) : (guint8)s[i];
-  d[n] = 0;
-  return off;
-}
-
-/* ---- tokens ---- */
-
-static void tok_byte(guint8 b) {
-  g_byte_array_append(tpool, &b, 1);
-}
-
-static gboolean tok_lit(unsigned char c) {
-  if (c < TK_LIT)
-    return FALSE;
-  tok_byte((guint8)g_ascii_tolower(c));
-  return TRUE;
-}
-
-/* Compiles a regex fragment in the converter's subset. Sets *end_anch for a trailing "$". */
-static gboolean tokenize(const char *s, size_t n, gboolean *end_anch) {
-  size_t i = 0;
-  *end_anch = FALSE;
-  while (i < n) {
-    unsigned char c = (unsigned char)s[i];
-    if (c == 0)
-      return FALSE;
-    if (c == '\\') {
-      if (i + 1 >= n || !tok_lit((unsigned char)s[i + 1]))
-        return FALSE;
-      i += 2;
-    } else if (c == '[' && n - i >= SEP_LEN && memcmp(s + i, SEP_CLASS, SEP_LEN) == 0) {
-      tok_byte(TK_SEP);
-      i += SEP_LEN;
-    } else if (c == '.' && i + 1 < n && s[i + 1] == '*') {
-      tok_byte(TK_STAR);
-      i += 2;
-    } else if (c == '$' && i + 1 == n) {
-      *end_anch = TRUE;
-      i++;
-    } else if (strchr("+?()[]{}|$^.*", c)) {
-      return FALSE;
-    } else {
-      if (!tok_lit(c))
-        return FALSE;
-      i++;
-    }
-  }
-  return TRUE;
-}
-
-/* Compiles url-filter s into tokens (appended to tpool) and sets the RuleTmp fields. */
-static gboolean compile_url(const char *s, size_t n, RuleTmp *t) {
-  const size_t plen = sizeof(DOM_PREFIX) - 1;
-  t->tok_off = (uint32_t)tpool->len;
-  t->domain = FALSE;
-  t->start = FALSE;
-  if (n >= plen && memcmp(s, DOM_PREFIX, plen) == 0) {
-    char host[256];
-    size_t hl = 0, i = plen;
-    while (i < n) {
-      unsigned char c = (unsigned char)s[i];
-      if (g_ascii_isalnum(c) || c == '-' || c == '_') {
-        if (hl >= sizeof host - 1)
-          return FALSE;
-        host[hl++] = (char)g_ascii_tolower(c);
-        i++;
-      } else if (c == '\\' && i + 1 < n && s[i + 1] == '.') {
-        if (hl >= sizeof host - 1)
-          return FALSE;
-        host[hl++] = '.';
-        i += 2;
-      } else {
-        break;
-      }
-    }
-    if (hl == 0)
-      return FALSE;
-    /* A host followed by more name characters or a wildcard would not be a suffix match: skip such rules. */
-    if (i < n) {
-      unsigned char c = (unsigned char)s[i];
-      if (g_ascii_isalnum(c) || c == '-' || c == '_' || c == '.' || c == '%' || c == '*')
-        return FALSE;
-    }
-    t->host_off = spool_add(host, hl, FALSE);
-    if (!tokenize(s + i, n - i, &t->end))
-      return FALSE;
-    t->domain = TRUE;
-    t->start = TRUE;
-  } else {
-    size_t i = 0;
-    if (n >= 1 + SEP_LEN && s[0] == '^' && memcmp(s + 1, SEP_CLASS, SEP_LEN) != 0) {
-      t->start = TRUE;
-      i = 1;
-    } else if (n >= 1 && s[0] == '^' && n < 1 + SEP_LEN) {
-      t->start = TRUE;
-      i = 1;
-    }
-    if (!tokenize(s + i, n - i, &t->end))
-      return FALSE;
-  }
-  t->tok_len = (uint32_t)(tpool->len - t->tok_off);
-  return TRUE;
-}
-
-/* ---- glob matching over tokens ---- */
-
-static gboolean is_word(unsigned char c) {
-  return g_ascii_isalnum(c) || c == '_' || c == '.' || c == '%' || c == '-';
-}
-
-static gboolean seg_at(const guint8 *seg, uint32_t sl, const char *s, size_t slen, size_t pos) {
-  if (pos > slen || slen - pos < sl)
-    return FALSE;
-  for (uint32_t i = 0; i < sl; i++) {
-    unsigned char ch = (unsigned char)s[pos + i];
-    if (seg[i] == TK_SEP) {
-      if (is_word(ch))
-        return FALSE;
-    } else if (seg[i] != ch) {
-      return FALSE;
-    }
-  }
-  return TRUE;
-}
-
-/* Matches tokens against s. Unanchored search unless start_anch; end_anch requires the match to reach the end. */
-static gboolean glob_match(const guint8 *tok, uint32_t ntok, const char *s, size_t slen, gboolean start_anch,
-                           gboolean end_anch) {
-  size_t pos = 0;
-  uint32_t a = 0;
-  gboolean first = TRUE;
-  for (;;) {
-    uint32_t b = a;
-    while (b < ntok && tok[b] != TK_STAR)
-      b++;
-    gboolean last = (b == ntok);
-    const guint8 *seg = tok + a;
-    uint32_t sl = b - a;
-    if (first && start_anch) {
-      if (!seg_at(seg, sl, s, slen, 0))
-        return FALSE;
-      pos = sl;
-    } else if (last && end_anch) {
-      if (slen < pos + sl || !seg_at(seg, sl, s, slen, slen - sl))
-        return FALSE;
-      pos = slen;
-    } else {
-      size_t i = pos;
-      while (i + sl <= slen && !seg_at(seg, sl, s, slen, i))
-        i++;
-      if (i + sl > slen)
-        return FALSE;
-      pos = i + sl;
-    }
-    if (last)
-      break;
-    a = b + 1;
-    first = FALSE;
-  }
-  return !end_anch || pos == slen;
-}
-
-/* ---- JSON reader (only the shapes in the filter files; strings are decoded on demand) ---- */
-
-static void skip_ws(Cur *c) {
-  while (c->s < c->end && (*c->s == ' ' || *c->s == '\t' || *c->s == '\n' || *c->s == '\r'))
-    c->s++;
-}
-
-static gboolean eat(Cur *c, char ch) {
-  skip_ws(c);
-  if (c->s < c->end && *c->s == ch) {
-    c->s++;
-    return TRUE;
-  }
-  return FALSE;
-}
-
-static int peek(Cur *c) {
-  skip_ws(c);
-  return c->s < c->end ? (unsigned char)*c->s : -1;
-}
-
-static gboolean hexval(char ch, unsigned *v) {
-  if (ch >= '0' && ch <= '9') *v = (unsigned)(ch - '0');
-  else if (ch >= 'a' && ch <= 'f') *v = (unsigned)(ch - 'a' + 10);
-  else if (ch >= 'A' && ch <= 'F') *v = (unsigned)(ch - 'A' + 10);
-  else return FALSE;
-  return TRUE;
-}
-
-/* Reads a string. Without escapes, *out points into the file; with escapes, into the scratch buffer (valid until
- * the next call). */
-static gboolean parse_str(Cur *c, const char **out, size_t *outn) {
-  const char *p, *start;
-  skip_ws(c);
-  if (c->s >= c->end || *c->s != '"')
-    return FALSE;
-  p = start = c->s + 1;
-  while (p < c->end && *p != '"' && *p != '\\')
-    p++;
-  if (p >= c->end)
-    return FALSE;
-  if (*p == '"') {
-    *out = start;
-    *outn = (size_t)(p - start);
-    c->s = p + 1;
-    return TRUE;
-  }
-  g_string_truncate(scratch, 0);
-  g_string_append_len(scratch, start, p - start);
-  while (p < c->end) {
-    char ch = *p;
-    if (ch == '"') {
-      c->s = p + 1;
-      *out = scratch->str;
-      *outn = scratch->len;
-      return TRUE;
-    }
-    if (ch != '\\') {
-      g_string_append_c(scratch, ch);
-      p++;
-      continue;
-    }
-    if (p + 1 >= c->end)
-      return FALSE;
-    char e = p[1];
-    p += 2;
-    switch (e) {
-      case '"': case '\\': case '/': g_string_append_c(scratch, e); break;
-      case 'b': g_string_append_c(scratch, '\b'); break;
-      case 'f': g_string_append_c(scratch, '\f'); break;
-      case 'n': g_string_append_c(scratch, '\n'); break;
-      case 'r': g_string_append_c(scratch, '\r'); break;
-      case 't': g_string_append_c(scratch, '\t'); break;
-      case 'u': {
-        unsigned cp = 0, v;
-        if (c->end - p < 4)
-          return FALSE;
-        for (int i = 0; i < 4; i++) {
-          if (!hexval(p[i], &v))
-            return FALSE;
-          cp = cp * 16 + v;
-        }
-        p += 4;
-        if (cp < 0x80) {
-          g_string_append_c(scratch, (char)cp);
-        } else if (cp < 0x800) {
-          g_string_append_c(scratch, (char)(0xC0 | (cp >> 6)));
-          g_string_append_c(scratch, (char)(0x80 | (cp & 0x3F)));
-        } else {
-          g_string_append_c(scratch, (char)(0xE0 | (cp >> 12)));
-          g_string_append_c(scratch, (char)(0x80 | ((cp >> 6) & 0x3F)));
-          g_string_append_c(scratch, (char)(0x80 | (cp & 0x3F)));
-        }
-        break;
-      }
-      default:
-        return FALSE;
-    }
-  }
-  return FALSE;
-}
-
-static gboolean skip_value(Cur *c, int depth) {
-  int ch;
-  if (depth > 32)
-    return FALSE;
-  ch = peek(c);
-  if (ch < 0)
-    return FALSE;
-  if (ch == '"') {
-    const char *s;
-    size_t n;
-    return parse_str(c, &s, &n);
-  }
-  if (ch == '{' || ch == '[') {
-    char close = ch == '{' ? '}' : ']';
-    c->s++;
-    if (eat(c, close))
-      return TRUE;
-    for (;;) {
-      if (ch == '{') {
-        const char *s;
-        size_t n;
-        if (!parse_str(c, &s, &n) || !eat(c, ':'))
-          return FALSE;
-      }
-      if (!skip_value(c, depth + 1))
-        return FALSE;
-      if (eat(c, ','))
-        continue;
-      return eat(c, close);
-    }
-  }
-  {
-    const char *st = c->s;
-    while (c->s < c->end && (g_ascii_isalnum(*c->s) || *c->s == '-' || *c->s == '+' || *c->s == '.'))
-      c->s++;
-    return c->s > st;
-  }
-}
-
-#define KEY_IS(k, n, lit) ((n) == sizeof(lit) - 1 && memcmp((k), (lit), (n)) == 0)
-
-static uint32_t kind_bits(const char *s, size_t n) {
-  if (KEY_IS(s, n, "script")) return 1u << BLK_SCRIPT;
-  if (KEY_IS(s, n, "image")) return 1u << BLK_IMAGE;
-  if (KEY_IS(s, n, "style-sheet")) return 1u << BLK_STYLESHEET;
-  if (KEY_IS(s, n, "font")) return 1u << BLK_FONT;
-  if (KEY_IS(s, n, "media")) return 1u << BLK_MEDIA;
-  if (KEY_IS(s, n, "raw")) return (1u << BLK_XHR) | (1u << BLK_OTHER);
-  if (KEY_IS(s, n, "document")) return (1u << BLK_DOCUMENT) | (1u << BLK_SUBDOCUMENT);
-  return 0; /* svg-document, popup: no request kind here */
-}
-
-enum { AR_RT, AR_LT, AR_IF, AR_UNL };
-
-static gboolean parse_str_array(Cur *c, int which, RuleTmp *t) {
-  uint32_t start = (uint32_t)dlist->len;
-  if (!eat(c, '['))
-    return FALSE;
-  if (eat(c, ']'))
-    goto done;
-  for (;;) {
-    const char *s;
-    size_t n;
-    if (!parse_str(c, &s, &n))
-      return FALSE;
-    switch (which) {
-      case AR_RT: t->rt_bits |= kind_bits(s, n); break;
-      case AR_LT:
-        if (KEY_IS(s, n, "first-party")) t->first = TRUE;
-        else if (KEY_IS(s, n, "third-party")) t->third = TRUE;
-        else t->bad = TRUE;
-        break;
-      default: /* domain lists: lowercase copy, '*' prefix kept */
-        if (n == 0 || memchr(s, 0, n)) {
-          t->bad = TRUE;
-        } else {
-          uint32_t off = spool_add(s, n, TRUE);
-          g_array_append_val(dlist, off);
-        }
-        break;
-    }
-    if (eat(c, ','))
-      continue;
-    if (eat(c, ']'))
-      break;
-    return FALSE;
-  }
-done:
-  if (which == AR_IF) {
-    t->if_off = start;
-    t->if_n = (uint32_t)dlist->len - start;
-  } else if (which == AR_UNL) {
-    t->unl_off = start;
-    t->unl_n = (uint32_t)dlist->len - start;
-  }
-  return TRUE;
-}
-
-static gboolean parse_trigger(Cur *c, RuleTmp *t) {
-  if (!eat(c, '{'))
-    return FALSE;
-  if (eat(c, '}'))
-    return TRUE;
-  for (;;) {
-    const char *k;
-    size_t kn;
-    if (!parse_str(c, &k, &kn) || !eat(c, ':'))
-      return FALSE;
-    if (KEY_IS(k, kn, "url-filter")) {
-      const char *s;
-      size_t n;
-      if (!parse_str(c, &s, &n))
-        return FALSE;
-      t->has_url = TRUE;
-      if (!compile_url(s, n, t))
-        t->bad = TRUE;
-    } else if (KEY_IS(k, kn, "resource-type")) {
-      t->has_rt = TRUE;
-      if (!parse_str_array(c, AR_RT, t)) return FALSE;
-    } else if (KEY_IS(k, kn, "load-type")) {
-      if (!parse_str_array(c, AR_LT, t)) return FALSE;
-    } else if (KEY_IS(k, kn, "if-domain")) {
-      if (!parse_str_array(c, AR_IF, t)) return FALSE;
-    } else if (KEY_IS(k, kn, "unless-domain")) {
-      if (!parse_str_array(c, AR_UNL, t)) return FALSE;
-    } else {
-      if (!skip_value(c, 1))
-        return FALSE;
-    }
-    if (eat(c, ','))
-      continue;
-    return eat(c, '}');
-  }
-}
-
-/* Returns 1 for a block, 2 for an exception, 0 for an unknown action. */
-static int parse_action(Cur *c) {
-  int type = 0;
-  if (!eat(c, '{'))
-    return -1;
-  if (eat(c, '}'))
-    return -1;
-  for (;;) {
-    const char *k, *v;
-    size_t kn, vn;
-    if (!parse_str(c, &k, &kn) || !eat(c, ':'))
-      return -1;
-    if (KEY_IS(k, kn, "type")) {
-      if (!parse_str(c, &v, &vn))
-        return -1;
-      if (KEY_IS(v, vn, "block")) type = 1;
-      else if (KEY_IS(v, vn, "ignore-previous-rules")) type = 2;
-      else type = 0;
-    } else if (!skip_value(c, 1)) {
-      return -1;
-    }
-    if (eat(c, ','))
-      continue;
-    if (!eat(c, '}'))
-      return -1;
-    return type;
-  }
-}
-
-/* Parses one rule. Returns 1 when accepted, 0 when skipped, -1 on a syntax error. */
-static int parse_rule(Cur *c) {
-  size_t tok0 = tpool->len, sp0 = spool->len, dl0 = dlist->len;
-  RuleTmp t;
-  int action = 0;
-  Rule r;
-
-  memset(&t, 0, sizeof t);
-  if (!eat(c, '{'))
-    return -1;
-  for (;;) {
-    const char *k;
-    size_t kn;
-    if (!parse_str(c, &k, &kn) || !eat(c, ':'))
-      return -1;
-    if (KEY_IS(k, kn, "trigger")) {
-      if (!parse_trigger(c, &t))
-        return -1;
-    } else if (KEY_IS(k, kn, "action")) {
-      action = parse_action(c);
-      if (action < 0)
-        return -1;
-    } else if (!skip_value(c, 1)) {
-      return -1;
-    }
-    if (eat(c, ','))
-      continue;
-    if (!eat(c, '}'))
-      return -1;
-    break;
-  }
-
-  {
-    uint32_t mask = t.has_rt ? t.rt_bits : ALL_KINDS;
-    gboolean ok = t.has_url && !t.bad && action != 0 && mask != 0;
-    if (!ok) {
-      g_byte_array_set_size(tpool, tok0);
-      g_byte_array_set_size(spool, sp0);
-      g_array_set_size(dlist, dl0);
-      n_skipped++;
-      return 0;
-    }
-    memset(&r, 0, sizeof r);
-    r.tok_off = t.tok_off;
-    r.tok_len = t.tok_len;
-    r.host_off = t.host_off;
-    r.if_off = t.if_off;
-    r.if_n = t.if_n;
-    r.unl_off = t.unl_off;
-    r.unl_n = t.unl_n;
-    r.mask = (uint16_t)mask;
-    r.load = (t.first && t.third) ? 0 : t.first ? 1 : t.third ? 2 : 0;
-    r.flags = (uint8_t)((action == 2 ? RF_EXC : 0) | (t.domain ? RF_DOMAIN : 0) | (t.start ? RF_START : 0) |
-                        (t.end ? RF_END : 0));
-    g_array_append_val(rules, r);
-  }
-  return 1;
-}
-
-static int parse_file(const char *data, size_t len) {
-  Cur c = {data, data + len};
-  int n = 0;
-  if (!eat(&c, '['))
-    return -1;
-  if (eat(&c, ']'))
-    return 0;
-  for (;;) {
-    int r = parse_rule(&c);
-    if (r < 0)
-      return -1;
-    n += r;
-    if (eat(&c, ','))
-      continue;
-    return eat(&c, ']') ? n : -1;
-  }
-}
-
 /* ---- index ---- */
 
-static int cmp_dom(const void *a, const void *b) {
+int cmp_dom(const void *a, const void *b) {
   const Rule *ra = RULE_AT(*(const uint32_t *)a), *rb = RULE_AT(*(const uint32_t *)b);
   return strcmp((const char *)spool->data + ra->host_off, (const char *)spool->data + rb->host_off);
 }
 
 /* Key from the longest literal run: its first 8 bytes when the run has 8, else its first 4. Returns the width, 0 if
  * the run is shorter than 4 bytes. */
-static uint32_t pattern_key(const Rule *r, uint64_t *key) {
+uint32_t pattern_key(const Rule *r, uint64_t *key) {
   const guint8 *t;
   uint32_t best_len = 0, best_at = 0, run_len = 0, run_at = 0;
   if (r->tok_len == 0)
@@ -653,11 +89,11 @@ static uint32_t pattern_key(const Rule *r, uint64_t *key) {
   return best_len >= 8 ? 8 : 4;
 }
 
-static uint32_t pat_hash(uint64_t k) {
+uint32_t pat_hash(uint64_t k) {
   return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> (64 - KEY_BITS));
 }
 
-static void build_index(void) {
+void build_index(void) {
   uint32_t n = rules->len;
   dom_idx = g_array_new(FALSE, FALSE, sizeof(uint32_t));
   for (uint32_t i = 0; i < n; i++)
@@ -717,7 +153,7 @@ static void build_index(void) {
   }
 }
 
-static void blocker_unload(void) {
+void blocker_unload(void) {
   loaded = FALSE;
   if (dom_ht) g_hash_table_destroy(dom_ht);
   dom_ht = NULL;
@@ -806,7 +242,7 @@ out:
 
 /* ---- matching ---- */
 
-static gboolean list_has(const char *ph, uint32_t off, uint32_t n) {
+gboolean list_has(const char *ph, uint32_t off, uint32_t n) {
   const uint32_t *offs = (const uint32_t *)dlist->data + off;
   size_t pl = strlen(ph);
   if (pl == 0)
@@ -828,7 +264,7 @@ static gboolean list_has(const char *ph, uint32_t off, uint32_t n) {
 }
 
 /* The registrable domain of h (a pointer into h). */
-static const char *reg_domain(const char *h) {
+const char *reg_domain(const char *h) {
   const char *last = strrchr(h, '.'), *d2, *d3;
   const char *q;
   gboolean numeric = TRUE;
@@ -857,7 +293,7 @@ static const char *reg_domain(const char *h) {
   return d2 + 1;
 }
 
-static gboolean is_third(Ctx *cx) {
+gboolean is_third(Ctx *cx) {
   if (!cx->load) {
     gboolean third = cx->host_len == 0 || cx->ph[0] == 0 ||
                      strcmp(reg_domain(cx->host), reg_domain(cx->ph)) != 0;
@@ -866,7 +302,7 @@ static gboolean is_third(Ctx *cx) {
   return cx->load == 2;
 }
 
-static gboolean rule_matches(const Rule *r, Ctx *cx) {
+gboolean rule_matches(const Rule *r, Ctx *cx) {
   const guint8 *tok;
   gboolean end = (r->flags & RF_END) != 0;
   if (!(r->mask & cx->kbit))
@@ -888,7 +324,7 @@ static gboolean rule_matches(const Rule *r, Ctx *cx) {
   return glob_match(tok, r->tok_len, cx->lurl, cx->len, (r->flags & RF_START) != 0, end);
 }
 
-static int scheme_ok(const char *s) {
+int scheme_ok(const char *s) {
   /* "scheme://" with a scheme made of characters other than :/?# */
   const char *colon = strchr(s, ':');
   if (!colon || colon == s || colon[1] != '/' || colon[2] != '/')
@@ -899,7 +335,7 @@ static int scheme_ok(const char *s) {
   return 1;
 }
 
-static uint32_t stamp_next(void) {
+uint32_t stamp_next(void) {
   if (++stamp_now == 0) {
     for (uint32_t i = 0; i < rules->len; i++)
       RULE_AT(i)->stamp = 0;
@@ -1032,3 +468,4 @@ gboolean blocker_match(const char *url, const char *page_host, BlockerKind kind)
   }
   return hit;
 }
+
