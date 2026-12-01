@@ -176,6 +176,16 @@ static GtkWidget *label_wrapped(const char *text, const char *css) {
     return l;
 }
 
+/* A plugin's name in bold, then its version dimmed, on one line. */
+static GtkWidget *name_label(const char *name, const char *version) {
+    char *title = g_markup_printf_escaped("<b>%s</b>  <span alpha=\"60%%\">%s</span>", name, version);
+    GtkWidget *label = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(label), title);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    g_free(title);
+    return label;
+}
+
 /* The installed plugins are one grid: a heading row, then a row per plugin, with the same columns in every row, so each
  * control sits under its heading. Every column has a fixed width (the name takes the rest); an empty cell keeps its place. */
 enum { COL_NAME, COL_STATE, COL_ON, COL_RUN, COL_RESTART, COL_AUTOSTART, COL_LOGS, COL_REMOVE, COL_COUNT };
@@ -211,12 +221,7 @@ static int plugin_row(GtkWidget *grid, int row, const JVal *p) {
 
     /* the name and version, the description (two lines) and the error under them */
     GtkWidget *info = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    char *title = g_markup_printf_escaped("<b>%s</b>  <span alpha=\"60%%\">%s</span>", json_str(p, "name"), json_str(p, "version"));
-    GtkWidget *name = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(name), title);
-    gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
-    g_free(title);
-    gtk_box_append(GTK_BOX(info), name);
+    gtk_box_append(GTK_BOX(info), name_label(json_str(p, "name"), json_str(p, "version")));
     GtkWidget *desc = label_wrapped(json_str(p, "description"), "dim-label");
     gtk_label_set_lines(GTK_LABEL(desc), 2); /* two lines in every row: a longer text is cut with "...", a shorter one keeps the space */
     gtk_label_set_ellipsize(GTK_LABEL(desc), PANGO_ELLIPSIZE_END);
@@ -374,12 +379,7 @@ static void show_registry(const char *json_text) {
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
         gtk_widget_set_margin_top(row, 8);
         gtk_widget_set_margin_bottom(row, 8);
-        char *title = g_markup_printf_escaped("<b>%s</b>  <span alpha=\"60%%\">%s</span>", json_str(e, "name"), json_str(e, "version"));
-        GtkWidget *name = gtk_label_new(NULL);
-        gtk_label_set_markup(GTK_LABEL(name), title);
-        gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
-        g_free(title);
-        gtk_box_append(GTK_BOX(row), name);
+        gtk_box_append(GTK_BOX(row), name_label(json_str(e, "name"), json_str(e, "version")));
         if (*json_str(e, "description")) gtk_box_append(GTK_BOX(row), label_wrapped(json_str(e, "description"), "dim-label"));
 
         GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);

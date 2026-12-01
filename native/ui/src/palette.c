@@ -17,23 +17,6 @@ static GtkWindow *g_window;
 static GtkWidget *g_entry, *g_list, *g_scroll;
 static PaletteRun g_run;
 
-/* The shell's own commands. The name is the one run_command takes. */
-static const struct { const char *title, *command; } BUILT_IN[] = {
-    {"Reload Window", "reloadWindow"},
-    {"Reload Keybindings", "reloadApp"},
-    {"Toggle Light and Dark Theme", "theme"},
-    {"Toggle Full Screen", "fullscreen"},
-    {"Show Next Panel", "miniAppNext"},
-    {"Show Previous Panel", "miniAppPrev"},
-    {"Move Panel Left", "movePanelLeft"},
-    {"Move Panel Right", "movePanelRight"},
-    {"Open Claude Pane on the Right", "agentPane:claude"},
-    {"Open Claude Pane Below", "agentPaneDown:claude"},
-    {"Open Plugins", "viewPlugins"},
-    {"Open Keyboard Shortcuts", "keyboardShortcuts"},
-    {"Show Processes", "processTree"},
-};
-
 static void add_entry(const char *title, const char *command) {
     if (!g_entries) g_entries = g_ptr_array_new();
     Entry *e = g_new0(Entry, 1);
@@ -165,7 +148,7 @@ static gboolean on_key(GtkEventControllerKey *c, guint key, guint code, GdkModif
 void palette_init(GtkWindow *window, PaletteRun run) {
     if (g_window) return;
     g_run = run;
-    if (!g_entries) for (size_t i = 0; i < sizeof BUILT_IN / sizeof BUILT_IN[0]; i++) add_entry(BUILT_IN[i].title, BUILT_IN[i].command);
+    if (!g_entries) g_entries = g_ptr_array_new();
     g_shown = g_ptr_array_new();
 
     g_window = GTK_WINDOW(gtk_window_new());

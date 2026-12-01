@@ -39,16 +39,6 @@ static void set_status(const char *text) {
     gtk_label_set_text(GTK_LABEL(g_status), text);
 }
 
-static void json_string(GString *out, const char *s) {
-    g_string_append_c(out, '"');
-    for (const char *p = s; *p; p++) {
-        if (*p == '"' || *p == '\\') g_string_append_printf(out, "\\%c", *p);
-        else if (*p == '\n') g_string_append(out, "\\n");
-        else g_string_append_c(out, *p);
-    }
-    g_string_append_c(out, '"');
-}
-
 /* The rules as the file text, and the rules in force from it. */
 static void apply(void) {
     char *text = keys_format_file(g_file, g_file_count);
@@ -89,7 +79,7 @@ static void save_file(void) {
     }
     char *text = keys_format_file(g_file, g_file_count);
     GString *payload = g_string_new("{\"text\":");
-    json_string(payload, text);
+    json_append_string(payload, text);
     g_string_append_c(payload, '}');
     char answer[256];
     long rc = vibe_cmd("keybindings_write", payload->str, answer, sizeof answer - 1);

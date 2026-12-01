@@ -430,27 +430,17 @@ int keys_parse_file(const char *text, KeyEntry *out, int max) {
     return n;
 }
 
-static void append_json_string(GString *out, const char *s) {
-    g_string_append_c(out, '"');
-    for (const char *p = s; *p; p++) {
-        if (*p == '"' || *p == '\\') g_string_append_printf(out, "\\%c", *p);
-        else if (*p == '\n') g_string_append(out, "\\n");
-        else g_string_append_c(out, *p);
-    }
-    g_string_append_c(out, '"');
-}
-
 /* The rules as keybindings.json text (plain JSON, one rule per line). Free with g_free. */
 char *keys_format_file(const KeyEntry *entries, int count) {
     GString *out = g_string_new("[\n");
     for (int i = 0; i < count; i++) {
         g_string_append(out, "  { \"key\": ");
-        append_json_string(out, entries[i].key);
+        json_append_string(out, entries[i].key);
         g_string_append(out, ", \"command\": ");
-        append_json_string(out, entries[i].command);
+        json_append_string(out, entries[i].command);
         if (entries[i].when[0]) {
             g_string_append(out, ", \"when\": ");
-            append_json_string(out, entries[i].when);
+            json_append_string(out, entries[i].when);
         }
         g_string_append(out, i + 1 < count ? " },\n" : " }\n");
     }

@@ -416,6 +416,36 @@ static int settings_processes_shown(void) {
     return top < value + page && bottom > value;
 }
 
+// The strip of section icons: a click goes to that section, and the icon of the section in view is lit.
+static GtkWidget *build_settings_strip(void) {
+    GtkWidget *tabs = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_add_css_class(tabs, "settings-tabs");
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PLUGINS, "puzzle", "Plugins"));
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_SHORTCUTS, "keyboard", "Keyboard shortcuts"));
+    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PROCESSES, "activity", "Processes"));
+    return tabs;
+}
+
+// Every section in order in one panel, with one scrollbar for all of it. Its width follows its sections
+// (see place_settings): no horizontal scrollbar, only the vertical one.
+static GtkWidget *build_settings_scroll(void) {
+    g_sections = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
+    gtk_widget_set_margin_end(g_sections, 8);
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PLUGINS, "Plugins", manager_widget()));
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_SHORTCUTS, "Keyboard shortcuts", shortcuts_widget()));
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PROCESSES, "Processes", build_processes_page()));
+
+    g_settings_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(g_settings_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(g_settings_scroll), TRUE);
+    gtk_widget_set_vexpand(g_settings_scroll, TRUE);
+    gtk_widget_set_hexpand(g_settings_scroll, TRUE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(g_settings_scroll), g_sections);
+    g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_settings_scroll)), "value-changed",
+                     G_CALLBACK(on_scroll_changed), NULL);
+    return g_settings_scroll;
+}
+
 static void build_settings(void) {
     g_expanded = g_hash_table_new(NULL, NULL);
     g_tree_store = gtk_tree_store_new(N_COLS,
@@ -433,31 +463,8 @@ static void build_settings(void) {
     gtk_widget_set_margin_top(root, 10);
     gtk_widget_set_margin_bottom(root, 10);
 
-    /* the strip: one icon per section; a click goes to that section, and the icon of the section in view is lit */
-    GtkWidget *tabs = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_widget_add_css_class(tabs, "settings-tabs");
-    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PLUGINS, "puzzle", "Plugins"));
-    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_SHORTCUTS, "keyboard", "Keyboard shortcuts"));
-    gtk_box_append(GTK_BOX(tabs), settings_tab(PAGE_PROCESSES, "activity", "Processes"));
-    gtk_box_append(GTK_BOX(root), tabs);
-
-    /* one panel with every section in order, and one scrollbar for all of it */
-    g_sections = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
-    gtk_widget_set_margin_end(g_sections, 8);
-    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PLUGINS, "Plugins", manager_widget()));
-    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_SHORTCUTS, "Keyboard shortcuts", shortcuts_widget()));
-    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PROCESSES, "Processes", build_processes_page()));
-
-    /* the panel is as wide as its sections (see place_settings): no horizontal scrollbar, only the vertical one */
-    g_settings_scroll = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(g_settings_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(g_settings_scroll), TRUE);
-    gtk_widget_set_vexpand(g_settings_scroll, TRUE);
-    gtk_widget_set_hexpand(g_settings_scroll, TRUE);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(g_settings_scroll), g_sections);
-    g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(g_settings_scroll)), "value-changed",
-                     G_CALLBACK(on_scroll_changed), NULL);
-    gtk_box_append(GTK_BOX(root), g_settings_scroll);
+    gtk_box_append(GTK_BOX(root), build_settings_strip());
+    gtk_box_append(GTK_BOX(root), build_settings_scroll());
     gtk_popover_set_child(GTK_POPOVER(g_settings_pop), root);
 }
 
@@ -694,6 +701,44 @@ void *zero_native_gtk_app_overlay(void) { return NULL; }
 void zero_native_gtk_app_eval(const char *script) __attribute__((weak));
 void zero_native_gtk_app_eval(const char *script) { (void)script; }
 
+// The index of the panel with this id, or -1 when there is none.
+static int panel_index(const char *id) {
+    for (int i = 0; i < g_panel_count; i++) {
+        if (!strcmp(g_panels[i].id, id)) return i;
+    }
+    return -1;
+}
+
+static void hide_native_frame(const Panel *p);
+static void refresh_status(int index);
+
+// Calls fn for every panel, in order, with the panel, its index and the caller's pointer.
+static void each_panel(void (*fn)(Panel *p, int index, void *user), void *user) {
+    for (int i = 0; i < g_panel_count; i++) fn(&g_panels[i], i, user);
+}
+
+static void unparent_pane(Panel *p, int index, void *user) {
+    (void)index; (void)user;
+    if (p->pane && gtk_widget_get_parent(p->pane)) gtk_widget_unparent(p->pane);
+}
+
+static void release_pane(Panel *p, int index, void *user) {
+    (void)index; (void)user;
+    if (!p->pane) return;
+    if (gtk_widget_get_parent(p->pane)) gtk_widget_unparent(p->pane);
+    g_object_unref(p->pane);
+}
+
+static void hide_frame_of(Panel *p, int index, void *user) {
+    (void)index; (void)user;
+    if (p->framed) hide_native_frame(p);
+}
+
+static void status_of(Panel *p, int index, void *user) {
+    (void)p; (void)user;
+    refresh_status(index);
+}
+
 static void hide_native_frame(const Panel *p) {
     vibe_plugin_native_frame(p->id, 0, 0, 0, 0, 0);
 }
@@ -729,48 +774,55 @@ static void refresh_status(int index) {
 }
 
 // Keeps the title bar icons in step with the selection and the pins.
+static void tab_style_of(Panel *p, int index, void *user) {
+    (void)user;
+    GtkWidget *tab = p->tab;
+    if (!tab) return;
+    if (index == g_active) gtk_widget_add_css_class(tab, "on");
+    else gtk_widget_remove_css_class(tab, "on");
+    if (p->pinned) gtk_widget_add_css_class(tab, "pinned");
+    else gtk_widget_remove_css_class(tab, "pinned");
+}
+
 static void refresh_tabs(void) {
-    for (int i = 0; i < g_panel_count; i++) {
-        GtkWidget *tab = g_panels[i].tab;
-        if (!tab) continue;
-        if (i == g_active) gtk_widget_add_css_class(tab, "on");
-        else gtk_widget_remove_css_class(tab, "on");
-        if (g_panels[i].pinned) gtk_widget_add_css_class(tab, "pinned");
-        else gtk_widget_remove_css_class(tab, "pinned");
-    }
+    each_panel(tab_style_of, NULL);
 }
 
 // Runs every frame: places each shown native panel over its pane, and hides the ones no longer shown. A frame is
 // sent only when a pane moved.
+// Places one native panel over its pane, or hides it. A frame is sent only when its pane moved.
+static void frame_panel(Panel *p, int index, void *user) {
+    (void)user;
+    if (p->kind != PANEL_KIND_NATIVE) return;
+    if (!panel_shown(index) || !p->pane || !gtk_widget_get_mapped(p->pane)) {
+        if (p->framed) {
+            hide_native_frame(p);
+            p->framed = 0;
+        }
+        return;
+    }
+    graphene_rect_t r;
+    if (!gtk_widget_compute_bounds(p->pane, g_overlay, &r)) return;
+    double x = graphene_rect_get_x(&r), y = graphene_rect_get_y(&r);
+    double w = graphene_rect_get_width(&r), h = graphene_rect_get_height(&r);
+    if (p->framed && x == p->fx && y == p->fy && w == p->fw && h == p->fh) return;
+    vibe_plugin_native_frame(p->id, x, y, w, h, 1);
+    p->framed = 1;
+    p->fx = x;
+    p->fy = y;
+    p->fw = w;
+    p->fh = h;
+}
+
 static gboolean on_layout_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
     (void)w; (void)clock; (void)data;
-    for (int i = 0; i < g_panel_count; i++) {
-        Panel *p = &g_panels[i];
-        if (p->kind != PANEL_KIND_NATIVE) continue;
-        if (!panel_shown(i) || !p->pane || !gtk_widget_get_mapped(p->pane)) {
-            if (p->framed) {
-                hide_native_frame(p);
-                p->framed = 0;
-            }
-            continue;
-        }
-        graphene_rect_t r;
-        if (!gtk_widget_compute_bounds(p->pane, g_overlay, &r)) continue;
-        double x = graphene_rect_get_x(&r), y = graphene_rect_get_y(&r);
-        double w = graphene_rect_get_width(&r), h = graphene_rect_get_height(&r);
-        if (p->framed && x == p->fx && y == p->fy && w == p->fw && h == p->fh) continue;
-        vibe_plugin_native_frame(p->id, x, y, w, h, 1);
-        p->framed = 1;
-        p->fx = x;
-        p->fy = y;
-        p->fw = w;
-        p->fh = h;
-    }
+    each_panel(frame_panel, NULL);
     return G_SOURCE_CONTINUE;
 }
 
 // The shown panes, side by side in the panel order: one pane, or a chain of GtkPaned (drag a handle to resize).
-static void relayout(void) {
+// Takes the GtkPaned widgets of the last layout apart, and every pane off its parent.
+static void clear_layout(void) {
     GtkWidget *child;
     while ((child = gtk_widget_get_first_child(g_content))) gtk_box_remove(GTK_BOX(g_content), child);
     for (int i = 0; i < g_chain_count; i++) {
@@ -779,31 +831,45 @@ static void relayout(void) {
         g_object_unref(g_chain[i]);
     }
     g_chain_count = 0;
-    for (int i = 0; i < g_panel_count; i++) {
-        GtkWidget *pane = g_panels[i].pane;
-        if (pane && gtk_widget_get_parent(pane)) gtk_widget_unparent(pane);
-    }
+    each_panel(unparent_pane, NULL);
+}
 
-    GtkWidget *root = NULL;
-    for (int i = 0; i < g_panel_count; i++) {
-        if (!panel_shown(i)) continue;
-        GtkWidget *pane = g_panels[i].pane;
-        if (!root) {
-            root = pane;
-            continue;
-        }
-        GtkWidget *paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-        gtk_paned_set_wide_handle(GTK_PANED(paned), TRUE);
-        gtk_paned_set_start_child(GTK_PANED(paned), root);
-        gtk_paned_set_end_child(GTK_PANED(paned), pane);
-        gtk_paned_set_resize_start_child(GTK_PANED(paned), TRUE);
-        gtk_paned_set_resize_end_child(GTK_PANED(paned), TRUE);
-        gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
-        gtk_paned_set_shrink_end_child(GTK_PANED(paned), FALSE);
-        g_object_ref_sink(paned);
-        g_chain[g_chain_count++] = paned;
-        root = paned;
+// A resizable split: the start pane and the end pane side by side, with a handle between them.
+static GtkWidget *make_split(GtkWidget *start, GtkWidget *end) {
+    GtkWidget *paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_paned_set_wide_handle(GTK_PANED(paned), TRUE);
+    gtk_paned_set_start_child(GTK_PANED(paned), start);
+    gtk_paned_set_end_child(GTK_PANED(paned), end);
+    gtk_paned_set_resize_start_child(GTK_PANED(paned), TRUE);
+    gtk_paned_set_resize_end_child(GTK_PANED(paned), TRUE);
+    gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
+    gtk_paned_set_shrink_end_child(GTK_PANED(paned), FALSE);
+    g_object_ref_sink(paned);
+    return paned;
+}
+
+// The shown panes in panel order, joined by splits: the root of the chain, or NULL when none is shown.
+// Joins one shown pane to the chain built so far (user points at the chain's root).
+static void join_panel(Panel *p, int index, void *user) {
+    GtkWidget **root = user;
+    if (!panel_shown(index)) return;
+    if (!*root) {
+        *root = p->pane;
+        return;
     }
+    *root = make_split(*root, p->pane);
+    g_chain[g_chain_count++] = *root;
+}
+
+static GtkWidget *build_layout(void) {
+    GtkWidget *root = NULL;
+    each_panel(join_panel, &root);
+    return root;
+}
+
+static void relayout(void) {
+    clear_layout();
+    GtkWidget *root = build_layout();
     if (root) {
         gtk_box_append(GTK_BOX(g_content), root);
         gtk_widget_set_visible(g_empty, FALSE);
@@ -812,7 +878,7 @@ static void relayout(void) {
     }
     gtk_widget_set_hexpand(root ? root : g_empty, TRUE);
     gtk_widget_set_vexpand(root ? root : g_empty, TRUE);
-    for (int i = 0; i < g_panel_count; i++) refresh_status(i);
+    each_panel(status_of, NULL);
     refresh_tabs();
 }
 
@@ -889,10 +955,7 @@ static void shell_run(const char *name, const char *payload, ManagerDone done, v
 
 static gboolean page_ready(Job *job) {
     /* found by id: the panels may have been moved or reloaded meanwhile */
-    int index = -1;
-    for (int i = 0; i < g_panel_count; i++) {
-        if (!strcmp(g_panels[i].id, job->id)) index = i;
-    }
+    int index = panel_index(job->id);
     if (index < 0) {
         g_free(job);
         return G_SOURCE_REMOVE;
@@ -1083,6 +1146,40 @@ static int saved_panel_order(const PanelInfo *infos, int count, int *order) {
     return found;
 }
 
+// A panel's pane: a blank area for its page, with the status line over it (starting, an error, or a hint).
+static void build_panel_pane(Panel *p) {
+    p->pane = gtk_overlay_new();
+    g_object_ref_sink(p->pane);
+    GtkWidget *blank = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(blank, TRUE);
+    gtk_widget_set_vexpand(blank, TRUE);
+    gtk_overlay_set_child(GTK_OVERLAY(p->pane), blank);
+    p->status = gtk_label_new("");
+    gtk_widget_add_css_class(p->status, "dim-label");
+    gtk_widget_set_halign(p->status, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(p->status, GTK_ALIGN_CENTER);
+    gtk_overlay_add_overlay(GTK_OVERLAY(p->pane), p->status);
+}
+
+// A panel's icon in the menu card: a click shows it, and a right click opens its menu (pin, close).
+static GtkWidget *make_panel_tab(int index, const char *title, const char *icon) {
+    GtkWidget *img = icon_image(icon, 16);
+    GtkWidget *btn = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(btn), img);
+    gtk_widget_add_css_class(btn, "stack-btn");
+    gtk_widget_add_css_class(btn, "flat");
+    char tip[160];
+    snprintf(tip, sizeof tip, "%s: click to show it, right-click for more", title);
+    gtk_widget_set_tooltip_text(btn, tip);
+    g_object_set_data(G_OBJECT(btn), "index", GINT_TO_POINTER(index));
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_tab_clicked), NULL);
+    GtkGesture *right = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right), GDK_BUTTON_SECONDARY);
+    g_signal_connect(right, "pressed", G_CALLBACK(on_tab_right_click), btn);
+    gtk_widget_add_controller(btn, GTK_EVENT_CONTROLLER(right));
+    return btn;
+}
+
 static void load_panels(void) {
     int count = vibe_plugin_panel_count();
     if (count > MAX_PANELS) count = MAX_PANELS;
@@ -1109,32 +1206,8 @@ static void load_panels(void) {
         if (p->kind == PANEL_KIND_NATIVE && vibe_plugin_native_open(p->id) != 0) {
             fprintf(stderr, "plugin %s: its panel could not be opened\n", p->id);
         }
-        p->pane = gtk_overlay_new();
-        g_object_ref_sink(p->pane);
-        GtkWidget *blank = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-        gtk_widget_set_hexpand(blank, TRUE);
-        gtk_widget_set_vexpand(blank, TRUE);
-        gtk_overlay_set_child(GTK_OVERLAY(p->pane), blank);
-        p->status = gtk_label_new("");
-        gtk_widget_add_css_class(p->status, "dim-label");
-        gtk_widget_set_halign(p->status, GTK_ALIGN_CENTER);
-        gtk_widget_set_valign(p->status, GTK_ALIGN_CENTER);
-        gtk_overlay_add_overlay(GTK_OVERLAY(p->pane), p->status);
-
-        GtkWidget *img = icon_image(icon, 16);
-        GtkWidget *btn = gtk_button_new();
-        gtk_button_set_child(GTK_BUTTON(btn), img);
-        gtk_widget_add_css_class(btn, "stack-btn");
-        gtk_widget_add_css_class(btn, "flat");
-        char tip[160];
-        snprintf(tip, sizeof tip, "%s: click to show it, right-click for more", p->title);
-        gtk_widget_set_tooltip_text(btn, tip);
-        g_object_set_data(G_OBJECT(btn), "index", GINT_TO_POINTER(shown));
-        g_signal_connect(btn, "clicked", G_CALLBACK(on_tab_clicked), NULL);
-        GtkGesture *right = gtk_gesture_click_new();
-        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right), GDK_BUTTON_SECONDARY);
-        g_signal_connect(right, "pressed", G_CALLBACK(on_tab_right_click), btn);
-        gtk_widget_add_controller(btn, GTK_EVENT_CONTROLLER(right));
+        build_panel_pane(p);
+        GtkWidget *btn = make_panel_tab(shown, p->title, icon);
         gtk_box_append(GTK_BOX(g_tabs), btn);
         p->tab = btn;
         shown++;
@@ -1144,10 +1217,7 @@ static void load_panels(void) {
 
 // Drops every panel (its pane, its page, its title bar icon) and builds the list again.
 static void reload_panels(void) {
-    for (int i = 0; i < g_panel_count; i++) {
-        Panel *p = &g_panels[i];
-        if (p->framed) hide_native_frame(p);
-    }
+    each_panel(hide_frame_of, NULL);
     for (int i = 0; i < g_chain_count; i++) {
         gtk_paned_set_start_child(GTK_PANED(g_chain[i]), NULL);
         gtk_paned_set_end_child(GTK_PANED(g_chain[i]), NULL);
@@ -1157,13 +1227,7 @@ static void reload_panels(void) {
     GtkWidget *child;
     while ((child = gtk_widget_get_first_child(g_content))) gtk_box_remove(GTK_BOX(g_content), child);
     while ((child = gtk_widget_get_first_child(g_tabs))) gtk_box_remove(GTK_BOX(g_tabs), child);
-    for (int i = 0; i < g_panel_count; i++) {
-        Panel *p = &g_panels[i];
-        if (p->pane) {
-            if (gtk_widget_get_parent(p->pane)) gtk_widget_unparent(p->pane);
-            g_object_unref(p->pane);
-        }
-    }
+    each_panel(release_pane, NULL);
     memset(g_panels, 0, sizeof g_panels);
     g_panel_count = 0;
     g_active = -1;
@@ -1355,16 +1419,19 @@ static void set_theme_variant(int dark) {
 static void apply_theme(int dark);
 static void open_settings(int page);
 static void show_panel(int index);
+// Starts a page panel whose page is up but whose sidecar is not running any more.
+static void start_if_stopped(Panel *p, int index, void *user) {
+    (void)user;
+    if (p->kind == PANEL_KIND_PAGE && p->web && !p->starting) start_page(index);
+}
+
 static void apply_theme(int dark) {
     set_theme_variant(dark);
     char payload[64];
     snprintf(payload, sizeof payload, "{\"patch\":{\"theme\":\"%s\"}}", dark ? "dark" : "light");
     char answer[256];
     vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
-    for (int i = 0; i < g_panel_count; i++) {
-        Panel *p = &g_panels[i];
-        if (p->kind == PANEL_KIND_PAGE && p->web && !p->starting) start_page(i);
-    }
+    each_panel(start_if_stopped, NULL);
     update_theme_button();
 }
 
@@ -1423,13 +1490,10 @@ static void open_agent_pane(const char *spec, const char *direction) {
 // no fallback to the desktop's browser: this app is that browser now, so handing it the link again would loop.
 static void open_link(const char *url) {
     if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) return;
-    for (int i = 0; i < g_panel_count; i++) {
-        if (strcmp(g_panels[i].id, "browser")) continue;
-        if (vibe_plugin_open_url("browser", url) == 0) {
-            show_panel(i);
-            return;
-        }
-        break;
+    int browser = panel_index("browser");
+    if (browser >= 0 && vibe_plugin_open_url("browser", url) == 0) {
+        show_panel(browser);
+        return;
     }
     fprintf(stderr, "link not opened (the browser panel is not up): %s\n", url);
 }
@@ -1437,27 +1501,62 @@ static void open_link(const char *url) {
 // A link given on the command line (the desktop opens one when it is the default browser): opened once the panels are up.
 static char g_startup_url[4096];
 
-// Runs a command named by a key rule (keys.c). Returns 0 for a name the shell does not know.
+// ---- commands: the names key rules (keys.c) and the palette run ----
+
+typedef void (*CommandFn)(void);
+
+static void cmd_reload_keys(void) { load_keys(); }
+static void cmd_reload_window(void) { relaunch_app(); }
+static void cmd_palette(void) { palette_toggle(); }
+static void cmd_theme(void) { toggle_theme(); }
+static void cmd_fullscreen(void) { set_fullscreen(!g_fullscreen); }
+static void cmd_panel_prev(void) { cycle_panel(-1); }
+static void cmd_panel_next(void) { cycle_panel(1); }
+static void cmd_move_left(void) { move_panel(-1); }
+static void cmd_move_right(void) { move_panel(1); }
+static void cmd_plugins(void) { open_plugins(); }
+static void cmd_shortcuts(void) { open_keybindings_file(); }
+/* the Settings panel hangs under the gear, which is in the menu card: the card is opened first so the gear shows */
+static void cmd_processes(void) {
+    gtk_revealer_set_reveal_child(GTK_REVEALER(g_menu_reveal), TRUE);
+    open_settings(PAGE_PROCESSES);
+}
+static void cmd_claude_right(void) { open_agent_pane("claude", "right"); }
+static void cmd_claude_down(void) { open_agent_pane("claude", "down"); }
+
+/* Every command with a fixed name. A title makes it a palette row; a NULL title keeps it off the palette. */
+static const struct { const char *name, *title; CommandFn run; } COMMANDS[] = {
+    {"reloadApp", "Reload Keybindings", cmd_reload_keys},
+    {"reloadWindow", "Reload Window", cmd_reload_window},
+    {"commandPalette", NULL, cmd_palette},
+    {"theme", "Toggle Light and Dark Theme", cmd_theme},
+    {"fullscreen", "Toggle Full Screen", cmd_fullscreen},
+    {"miniAppNext", "Show Next Panel", cmd_panel_next},
+    {"miniAppPrev", "Show Previous Panel", cmd_panel_prev},
+    {"movePanelLeft", "Move Panel Left", cmd_move_left},
+    {"movePanelRight", "Move Panel Right", cmd_move_right},
+    {"viewPlugins", "Open Plugins", cmd_plugins},
+    {"keyboardShortcuts", "Open Keyboard Shortcuts", cmd_shortcuts},
+    {"processTree", "Show Processes", cmd_processes},
+    {"agentPane:claude", "Open Claude Pane on the Right", cmd_claude_right},
+    {"agentPaneDown:claude", "Open Claude Pane Below", cmd_claude_down},
+};
+
+// Runs a command by name. A fixed name runs its entry of COMMANDS; agentPane:<spec> and agentPaneDown:<spec> open
+// the agent named by <spec>, with its arguments. Any other name does nothing.
 static void run_command(const char *name) {
+    for (size_t i = 0; i < sizeof COMMANDS / sizeof COMMANDS[0]; i++) {
+        if (!strcmp(COMMANDS[i].name, name)) {
+            COMMANDS[i].run();
+            return;
+        }
+    }
     if (!strncmp(name, "agentPane:", 10)) open_agent_pane(name + 10, "right");
     else if (!strncmp(name, "agentPaneDown:", 14)) open_agent_pane(name + 14, "down");
-    else if (!strcmp(name, "reloadApp")) load_keys();
-    else if (!strcmp(name, "reloadWindow")) relaunch_app();
-    else if (!strcmp(name, "commandPalette")) palette_toggle();
-    else if (!strcmp(name, "theme")) toggle_theme();
-    else if (!strcmp(name, "viewPlugins")) open_plugins();
-    else if (!strcmp(name, "keyboardShortcuts")) open_keybindings_file();
-    else if (!strcmp(name, "processTree")) open_settings(PAGE_PROCESSES);
-    else if (!strcmp(name, "fullscreen")) set_fullscreen(!g_fullscreen);
-    else if (!strcmp(name, "miniAppPrev")) cycle_panel(-1);
-    else if (!strcmp(name, "miniAppNext")) cycle_panel(1);
-    else if (!strcmp(name, "movePanelLeft")) move_panel(-1);
-    else if (!strcmp(name, "movePanelRight")) move_panel(1);
 }
 
-// The context the `when` clauses read: focus, full screen, and each panel's shown and pinned state.
-static gboolean on_main_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType st, gpointer d);
-
+// Runs the key rules for a key press. The context the `when` clauses read: focus, full screen, and each panel's
+// shown and pinned state.
 static gboolean on_main_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType st, gpointer d) {
     (void)c; (void)code; (void)d;
     static KeyContextVar vars[3 + 2 * MAX_PANELS];
@@ -1580,8 +1679,8 @@ static void on_float_drag_update(GtkGestureDrag *g, double offset_x, double offs
     gtk_widget_set_margin_top(g_float_group, top);
 }
 
-static void on_activate(GtkApplication *app, gpointer data) {
-    (void)data;
+// Starts what the shell runs beside its window: the tray, the command worker, the look and the saved keys.
+static void start_services(void) {
     tray_start(); /* the tray icon, with "New VIBE CODE" in its menu */
     vibe_plugin_warm_up();
     vibe_ui_set_host(shell_overlay, shell_eval);
@@ -1603,14 +1702,24 @@ static void on_activate(GtkApplication *app, gpointer data) {
     }
     apply_bar_opacity();
     load_keys();
+}
 
+// The window: its title, its close and full screen handling, and a hidden title bar (the window has none).
+static void build_window(GtkApplication *app) {
     g_window = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(g_window), "VIBE CODE");
     gtk_window_set_icon_name(GTK_WINDOW(g_window), "vibe-code");
     gtk_window_set_default_size(GTK_WINDOW(g_window), 1100, 700);
     g_signal_connect(g_window, "close-request", G_CALLBACK(on_main_close), app);
     g_signal_connect(g_window, "notify::fullscreened", G_CALLBACK(on_fullscreen_changed), NULL);
+    /* the window has no title bar: this hidden one keeps the window from drawing its own */
+    GtkWidget *no_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_visible(no_bar, FALSE);
+    gtk_window_set_titlebar(GTK_WINDOW(g_window), no_bar);
+}
 
+// The menu card the floating button opens: the meter, the see-through slider, the panel icons, theme and settings.
+static GtkWidget *build_menu_card(void) {
     /* No title bar: the panel icons, the figures, and the theme and settings buttons sit in the menu card that the
        floating button at the top right opens. */
     g_tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2); /* the panel icons: icons only, in a row */
@@ -1653,12 +1762,11 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_box_append(GTK_BOX(card), g_tabs);
     gtk_box_append(GTK_BOX(card), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
     gtk_box_append(GTK_BOX(card), footer);
+    return card;
+}
 
-    /* the window has no title bar: this hidden one keeps the window from drawing its own */
-    GtkWidget *no_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_visible(no_bar, FALSE);
-    gtk_window_set_titlebar(GTK_WINDOW(g_window), no_bar);
-
+// The panel area and the floating menu bar over it, which is the window's only child.
+static void build_float_bar(GtkWidget *card) {
     g_overlay = gtk_overlay_new();
     g_content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_hexpand(g_content, TRUE);
@@ -1701,15 +1809,28 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_widget_add_controller(g_float_top, GTK_EVENT_CONTROLLER(float_drag));
     gtk_window_set_child(GTK_WINDOW(g_window), g_float_top);
     gtk_widget_add_tick_callback(g_content, on_layout_tick, NULL, NULL);
+}
 
-    load_panels();
-
+// The key rules of the window and the command palette, which lists the commands that have a title.
+static void install_keys(void) {
     GtkEventController *keys = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_main_key), NULL);
     gtk_widget_add_controller(g_window, keys);
+    for (size_t i = 0; i < sizeof COMMANDS / sizeof COMMANDS[0]; i++) {
+        if (COMMANDS[i].title) palette_register(COMMANDS[i].title, COMMANDS[i].name);
+    }
     palette_init(GTK_WINDOW(g_window), run_command);
+}
 
+static void on_activate(GtkApplication *app, gpointer data) {
+    (void)data;
+    start_services();
+    build_window(app);
+    GtkWidget *card = build_menu_card();
+    build_float_bar(card);
+    load_panels();
+    install_keys();
     gtk_window_present(GTK_WINDOW(g_window));
     on_tick(NULL);
     g_timeout_add(METER_TICK_MS, on_tick, NULL);
