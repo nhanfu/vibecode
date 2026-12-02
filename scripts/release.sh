@@ -304,7 +304,8 @@ PY
     gh release create "$tag" -R "$REPO" --title "VIBE CODE $version" \
       --notes "VIBE CODE $version for Linux x86-64: the app and the registry (index.json)."
   fi
-  gh release upload "$tag" "$archive" "$PLUGINS/index.json" -R "$REPO" --clobber
+  # install.sh rides along, so releases/latest/download/install.sh is the one-line installer's URL
+  gh release upload "$tag" "$archive" "$PLUGINS/index.json" "$ROOT/scripts/install.sh" -R "$REPO" --clobber
   log "app $version: $url"
 }
 
