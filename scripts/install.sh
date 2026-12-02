@@ -5,29 +5,31 @@
 #
 # Options (when piped, put them after "sh -s --"):
 #   --plugins-only    plugins only (the app is already installed)
+#   --beta            the newest beta (a prerelease tagged v<X.Y.Z>-beta.<N>) instead of the prod release
 #   --from-source     build the app from a checkout of this repository (zig 0.16, gtk4, webkitgtk-6.0)
 #   --help
 #
 # Environment:
 #   PREFIX            the app goes to $PREFIX/share/vibe-code, the command to $PREFIX/bin/vibe-ui (default ~/.local)
 #   STUDIO_USER_DATA  the app's data folder (default ~/.config/TINJS Studio); plugins go to <data>/plugins/<id>/
-#   VIBE_INDEX_URL    the registry (default: the newest release's index.json)
+#   VIBE_INDEX_URL    the registry (default: the newest prod release's index.json; --beta: the newest beta's)
 #
 # The registry lists the app and each plugin with its sha256; every archive is checked before it is unpacked.
 # Needs curl, tar, sha256sum and python3.
 set -eu
 
-INDEX_URL="${VIBE_INDEX_URL:-https://github.com/nhanfu/vibecode/releases/latest/download/index.json}"
 PREFIX="${PREFIX:-$HOME/.local}"
 DATA="${STUDIO_USER_DATA:-${XDG_CONFIG_HOME:-$HOME/.config}/TINJS Studio}"
 PLUGINS_ONLY=0
 FROM_SOURCE=0
+BETA=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --plugins-only) PLUGINS_ONLY=1 ;;
     --from-source) FROM_SOURCE=1 ;;
-    -h|--help) sed -n '2,15p' "$0" 2>/dev/null || echo "usage: install.sh [--plugins-only] [--from-source]"; exit 0 ;;
+    --beta) BETA=1 ;;
+    -h|--help) sed -n '2,17p' "$0" 2>/dev/null || echo "usage: install.sh [--plugins-only] [--beta] [--from-source]"; exit 0 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -42,6 +44,25 @@ done
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+
+if [ -n "${VIBE_INDEX_URL:-}" ]; then
+  INDEX_URL="$VIBE_INDEX_URL"
+elif [ "$BETA" -eq 1 ]; then
+  # the newest prerelease whose tag is a beta (v<X.Y.Z>-beta.<N>)
+  curl -fsSL "https://api.github.com/repos/nhanfu/vibecode/releases?per_page=30" -o "$TMP/releases.json" \
+    || die "could not list the releases"
+  BETA_TAG="$(python3 -I -c '
+import json, sys
+for r in json.load(open(sys.argv[1])):
+    if r.get("prerelease") and "-beta." in r.get("tag_name", ""):
+        print(r["tag_name"]); break
+' "$TMP/releases.json")"
+  [ -n "$BETA_TAG" ] || die "no beta release yet"
+  INDEX_URL="https://github.com/nhanfu/vibecode/releases/download/$BETA_TAG/index.json"
+  log "beta $BETA_TAG"
+else
+  INDEX_URL="https://github.com/nhanfu/vibecode/releases/latest/download/index.json"
+fi
 
 # download URL SHA256 DEST: fetches one file; a non-empty SHA256 must match it
 download() {

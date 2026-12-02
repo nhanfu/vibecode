@@ -1,0 +1,80 @@
+# Builds and publishes the artifacts of a tag. See docs/releasing.md for the convention.
+#   v<X.Y.Z>            prod: must be on master; a normal release (GitHub's "Latest")
+#   v<X.Y.Z>-beta.<N>   beta: must be on develop; a prerelease (installed with install.sh --beta)
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag's branch
+        run: |
+          set -eu
+          git fetch --quiet origin master:refs/remotes/origin/master develop:refs/remotes/origin/develop
+          case "$GITHUB_REF_NAME" in
+            *-beta.*) base=origin/develop ;;
+            *)        base=origin/master ;;
+          esac
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "$base"; then
+            echo "::error::$GITHUB_REF_NAME is not on ${base#origin/} (prod tags go on master, beta tags on develop)"
+            exit 1
+          fi
+
+      - name: What changed since the previous tag
+        id: changed
+        run: |
+          set -eu
+          prev="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)"
+          if [ -n "$prev" ]; then base="$prev"; else base="$(git rev-list --max-parents=0 HEAD | tail -n 1)"; fi
+          files="$(git diff --name-only "$base" "$GITHUB_REF_NAME")"
+          ids=""
+          for p in dbx vscode ghostty browser adblock; do
+            if printf '%s\n' "$files" | grep -q "^plugins/$p/"; then ids="$ids,$p"; fi
+          done
+          app=0
+          if printf '%s\n' "$files" | grep -q "^native/\|^resources/\|^scripts/release.sh"; then app=1; fi
+          echo "base=$base"
+          echo "only=${ids#,}" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "changed plugins: ${ids#,}; app: $app (since $base)"
+
+      - name: Build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config gcc python3 curl
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Cache the Chromium runtime (browser)
+        if: contains(steps.changed.outputs.only, 'browser')
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/vibe-browser-cef
+          key: cef-${{ hashFiles('plugins/browser/build.sh') }}
+
+      - name: Build and publish
+        if: steps.changed.outputs.only != '' || steps.changed.outputs.app == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONLY: ${{ steps.changed.outputs.only }}
+          APP: ${{ steps.changed.outputs.app }}
+        run: |
+          set -eu
+          args=(--tag "$GITHUB_REF_NAME")
+          if [ -n "$ONLY" ]; then args+=(--only "$ONLY"); fi
+          if [ "$APP" = 1 ]; then args+=(--app); fi
+          scripts/release.sh "${args[@]}"

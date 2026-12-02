@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# Builds the whole VIBE CODE release: the app, then every plugin (dbx, vscode, ghostty, browser, adblock), and
-# publishes the plugin archives to GitHub releases (nhanfu/vibecode).
+# Releases VIBE CODE. One tag makes one GitHub release that holds every artifact of that version.
 #
-#   scripts/release.sh
+#   prod  v<X.Y.Z>            e.g. v0.3.0. A normal release: GitHub's "Latest", so releases/latest/download/... works.
+#   beta  v<X.Y.Z>-beta.<N>   e.g. v0.3.0-beta.1. A prerelease: never "Latest"; installed with install.sh --beta.
 #
-# DBX is not built here: its published archive (release dbx-v<version>) is downloaded, the same file the
-# registry lists. Pass --build to build it from source instead.
+# The tag's version must match: the app's version (native/build.zig.zon) and each plugin's (plugin.json) are the
+# versions in the archive names. Bump them in the commit you tag.
+#
+# Only what changed is built and uploaded. A plugin that is not in --only keeps the URL it has in plugins/index.json,
+# so the index can point at archives of several releases. Keep those releases.
+#
+#   scripts/release.sh --tag v0.3.0 --only browser,adblock --app     build and publish the changed artifacts
+#   scripts/release.sh --only browser --no-publish                   build and package locally, publish nothing
 #
 # Flags:
-#   --build       run each plugin's build.sh first, DBX included (long; browser downloads CEF)
-#   --no-publish  build and package only: no GitHub release, no plugins/index.json change
-#   --replace     upload over the asset of a release that already exists (same tag and version).
-#                 Without it, a version whose release tag is taken is bumped (patch) in plugin.json first.
-#   --only ID     build and publish that one plugin only (no app build, no other plugins)
-#   --app         build and publish the app only (release v<version> and the index's "app" entry)
+#   --tag TAG       the release to publish to: v<X.Y.Z> (prod) or v<X.Y.Z>-beta.<N> (beta). Required to publish.
+#   --only IDS      plugins to build and publish, comma separated (dbx, vscode, ghostty, browser, adblock)
+#   --app           build the app and publish it (its archive and the index's "app" entry)
+#   --build         build DBX from source too (by default DBX's archive from its existing release is used)
+#   --no-publish    build and package only: no release, and plugins/index.json is not changed
 #
-# adblock always runs its build.sh (it downloads the filter lists; they are not in git).
+# Every release also gets plugins/index.json (the registry) and scripts/install.sh, so the installer's URLs work.
+# plugins/index.json changes in this checkout: commit it with the tag's commit.
 #
-# Outputs (gitignored):
-#   dist/vibe-code-linux-x64.tar.gz      the app: bin/vibe-ui, built with ReleaseFast, no plugins
-#   dist/plugins/<id>-<version>-linux-x64.tar.gz   one plugin, plugin.json at the archive root
-#
-# Each plugin is one release tagged <id>-v<version>, the same as the existing dbx and vscode releases.
-# A published plugin's url and sha256 go into plugins/index.json, which the app's Browse list reads.
-# A release that already exists is left alone (its asset's digest goes into the index) unless --replace.
+# Outputs (gitignored): dist/vibe-code-linux-x64.tar.gz and dist/plugins/<id>-<version>-linux-x64.tar.gz
 #
 # Needs: zig 0.16, gcc, pkg-config, gtk4, webkitgtk-6.0 (app); tar, python3; gh, logged in (publishing).
 set -euo pipefail
@@ -32,31 +32,47 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PLUGINS="$ROOT/plugins"
 NATIVE="$ROOT/native"
 DIST="$ROOT/dist"
+STAGE="$DIST/stage"
 REPO="nhanfu/vibecode"
-PLUGIN_IDS=(dbx vscode ghostty browser adblock)
+ALL_PLUGINS=(dbx vscode ghostty browser adblock)
 
+TAG=""
+ONLY=""
+APP=0
 BUILD=0
 PUBLISH=1
-REPLACE=0
-ONLY=""
-APP_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --app) APP_ONLY=1 ;;
+    --tag) [ $# -ge 2 ] || { echo "--tag needs a tag" >&2; exit 2; }; TAG="$2"; shift ;;
+    --tag=*) TAG="${1#--tag=}" ;;
+    --only) [ $# -ge 2 ] || { echo "--only needs plugin ids" >&2; exit 2; }; ONLY="$2"; shift ;;
+    --only=*) ONLY="${1#--only=}" ;;
+    --app) APP=1 ;;
     --build) BUILD=1 ;;
     --no-publish) PUBLISH=0 ;;
-    --replace) REPLACE=1 ;;
-    --only) [ $# -ge 2 ] || { echo "--only needs a plugin id" >&2; exit 2; }; ONLY="$2"; shift ;;
-    --only=*) ONLY="${1#--only=}" ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
-    *) echo "unknown argument: $1 (the script builds everything; flags: --build --no-publish --replace --only ID)" >&2; exit 2 ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
 
 log() { echo "==> $*" >&2; }
 die() { echo "release: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- checks
+ONLY="${ONLY//,/ }"
+for id in $ONLY; do
+  case " ${ALL_PLUGINS[*]} " in *" $id "*) ;; *) die "no plugin named '$id' (${ALL_PLUGINS[*]})" ;; esac
+done
+if [ "$PUBLISH" -eq 1 ]; then
+  [ -n "$TAG" ] || die "publishing needs --tag v<X.Y.Z> (prod) or v<X.Y.Z>-beta.<N> (beta); or pass --no-publish"
+  [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || die "tag '$TAG' is not v<X.Y.Z> or v<X.Y.Z>-beta.<N>"
+  [ -n "$ONLY" ] || [ "$APP" -eq 1 ] || die "nothing to publish: pass --app and/or --only"
+fi
+[ -n "$ONLY" ] || [ "$APP" -eq 1 ] || die "nothing to do: pass --app and/or --only"
+
+prerelease() { case "$TAG" in *-beta.*) echo 1 ;; *) echo 0 ;; esac; }
 
 # ---------------------------------------------------------------- the app
 build_app() {
@@ -75,6 +91,30 @@ build_app() {
   sha256sum "$DIST/$name.tar.gz"
 }
 
+# The app's archive goes into the release, and the index's "app" entry points at it.
+add_app() {
+  local version archive sha url base
+  build_app
+  version="$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' "$NATIVE/build.zig.zon" | head -1)"
+  base="${TAG%-beta.*}"
+  if [ "$PUBLISH" -eq 1 ] && [ "$base" != "v$version" ]; then
+    die "the app is version $version (native/build.zig.zon) but the tag is $TAG"
+  fi
+  archive="$DIST/vibe-code-linux-x64.tar.gz"
+  sha="$(sha256sum "$archive" | cut -d' ' -f1)"
+  url="https://github.com/$REPO/releases/download/$TAG/vibe-code-linux-x64.tar.gz"
+  if [ "$PUBLISH" -eq 1 ]; then
+    python3 - "$PLUGINS/index.json" "$version" "$url" "$sha" <<'PY'
+import json, sys
+path, version, url, sha = sys.argv[1:5]
+index = json.load(open(path))
+index["app"] = {"version": version, "url": url, "sha256": sha}
+open(path, "w").write(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
+PY
+    UPLOADS+=("$archive")
+  fi
+}
+
 # ---------------------------------------------------------------- the plugins
 # Each prints the tar arguments for one plugin: -C <dir> then the entries to ship from it.
 # Only what the app needs at run time: no sources, no build folders, no caches.
@@ -91,12 +131,19 @@ pack_args() {
       ARGS=(-C "$PLUGINS/browser" plugin.json bin) ;;
     adblock)
       ARGS=(-C "$PLUGINS/adblock" plugin.json README.md filters) ;;
-    *) die "no plugin named '$1' (dbx, vscode, ghostty, browser, adblock)" ;;
+    *) die "no plugin named '$1'" ;;
   esac
 }
 
-# A plugin's archive from its published release (<id>-v<version>), with no build: the file is downloaded into
-# dist/plugins and its digest checked against plugins/index.json. Nothing is published or changed.
+# The plugin's name, version and so on, read from its plugin.json.
+manifest() { python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m[sys.argv[2]])' "$PLUGINS/$1/plugin.json" "$2"; }
+
+build_plugin() {
+  log "building plugin $1 (its build.sh)"
+  bash "$PLUGINS/$1/build.sh"
+}
+
+# DBX is upstream's code: its archive from its existing release (dbx-v<version>), checked against the index.
 fetch_prebuilt() {
   local id="$1" version tag asset archive sha expected
   version="$(manifest "$id" version)"
@@ -106,26 +153,16 @@ fetch_prebuilt() {
   mkdir -p "$DIST/plugins"
   log "$id $version: prebuilt archive from release $tag"
   gh release download "$tag" -R "$REPO" --pattern "$asset" --dir "$DIST/plugins" --clobber \
-    || die "release $tag has no $asset: publish it first, or build the plugin with --build"
+    || die "release $tag has no $asset: build it with --build"
   sha="$(sha256sum "$archive" | cut -d' ' -f1)"
-  expected="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(next(p["sha256"] for p in m["plugins"] if p["id"]==sys.argv[2]))' "$PLUGINS/index.json" "$id" 2>/dev/null || true)"
-  echo "    sha256 $sha"
+  expected="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(next((p["sha256"] for p in m["plugins"] if p["id"]==sys.argv[2]), ""))' "$PLUGINS/index.json" "$id" 2>/dev/null || true)"
   if [ -n "$expected" ] && [ "$expected" != "$sha" ]; then
     die "$asset differs from plugins/index.json (index $expected)"
   fi
 }
 
-build_plugin() {
-  log "building plugin $1 (its build.sh)"
-  bash "$PLUGINS/$1/build.sh"
-}
-
-# The plugin's name, version and tag, read from its plugin.json.
-manifest() { python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m[sys.argv[2]])' "$PLUGINS/$1/plugin.json" "$2"; }
-
 # The browser's runtime, trimmed for the archive: libcef.so without its debug sections (they are most of
 # its size), no locales but en-US, no desktop entry of this machine. Copied from the cache (symlinks followed).
-STAGE="$DIST/stage"
 stage_browser() {
   local src="$PLUGINS/browser" stage="$STAGE/browser" f name
   rm -rf "$stage"
@@ -156,81 +193,9 @@ make_archive() { # id archive
   fi
 }
 
-# The first version from plugin.json's, bumped in its patch number, whose release tag is free. Writes it
-# back to plugin.json (the index and the archive name follow it). Only when publishing.
-bump_version() {
-  local id="$1" old version
-  old="$(manifest "$id" version)"
-  version="$old"
-  while gh release view "$id-v$version" -R "$REPO" >/dev/null 2>&1; do
-    version="$(python3 -c 'import sys; p = sys.argv[1].split("."); p[-1] = str(int(p[-1]) + 1); print(".".join(p))' "$version")"
-  done
-  if [ "$version" != "$old" ]; then
-    python3 - "$PLUGINS/$id/plugin.json" "$old" "$version" <<'PY'
-import re, sys
-path, old, new = sys.argv[1:4]
-text = open(path).read()
-text, n = re.subn(r'("version":\s*")' + re.escape(old) + '"', lambda m: m.group(1) + new + '"', text, count=1)
-assert n == 1, "no version field to bump"
-open(path, "w").write(text)
-PY
-    log "$id: release $id-v$old exists, using $version"
-  fi
-  echo "$version"
-}
-
-publish_plugin() {
-  local id="$1" version tag asset archive url sha remote
-  if [ "$PUBLISH" -eq 1 ] && [ "$REPLACE" -eq 0 ]; then
-    version="$(bump_version "$id")"
-  else
-    version="$(manifest "$id" version)"
-  fi
-  tag="$id-v$version"
-  asset="$id-$version-linux-x64.tar.gz"
-  archive="$DIST/plugins/$asset"
-  mkdir -p "$DIST/plugins"
-
-  make_archive "$id" "$archive"
-  sha="$(sha256sum "$archive" | cut -d' ' -f1)"
-  echo "    sha256 $sha"
-
-  if [ "$PUBLISH" -eq 0 ]; then
-    return 0
-  fi
-
-  url="https://github.com/$REPO/releases/download/$tag/$asset"
-  if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
-    if [ "$REPLACE" -eq 1 ]; then
-      log "replacing $asset in release $tag"
-      gh release upload "$tag" "$archive" -R "$REPO" --clobber
-    else
-      # keep the release as it is; the index takes its digest, so the app checks the same file
-      remote="$(gh release view "$tag" -R "$REPO" --json assets \
-        -q ".assets[] | select(.name == \"$asset\") | .digest" || true)"
-      [ -n "$remote" ] || die "release $tag exists without $asset: bump the version in plugins/$id/plugin.json, or pass --replace"
-      sha="${remote#sha256:}"
-      log "release $tag already exists: kept (sha256 $sha)"
-      if [ "$sha" != "$(sha256sum "$archive" | cut -d' ' -f1)" ]; then
-        echo "    note: the local archive differs from the published one; the index uses the published digest"
-      fi
-    fi
-  else
-    log "creating release $tag"
-    gh release create "$tag" -R "$REPO" --title "$(manifest "$id" name) $version (linux x64)" \
-      --notes "$(manifest "$id" name) $version plugin for VIBE CODE, built for Linux x86-64. Source and license: $(manifest "$id" homepage) ($(manifest "$id" license)). Install from the Plugins panel with this link, or from the registry."
-    gh release upload "$tag" "$archive" -R "$REPO"
-  fi
-
-  update_index "$id" "$url" "$sha"
-  # the registry is a release asset too: the app reads releases/latest/download/index.json
-  # every release carries the registry and the installer: releases/latest is the newest release, so its URLs must work
-  gh release upload "$tag" "$PLUGINS/index.json" "$ROOT/scripts/install.sh" -R "$REPO" --clobber
-}
-
-# Adds or replaces the plugin's entry in plugins/index.json (the registry the app's Browse list reads). A plugin with a
-# "parent" in its plugin.json is listed under the parent's "plugins" (nested); the parent is kept as a placeholder
-# (no url) when it has not been published, so its nested plugins can be offered before it is.
+# Sets the plugin's entry in plugins/index.json to this archive's URL and digest. A plugin with a "parent" in its
+# plugin.json is listed under the parent's "plugins" (nested); the parent is kept as a placeholder (no url) when it
+# has not been published, so its nested plugins can be offered before it is.
 update_index() {
   python3 - "$PLUGINS/index.json" "$PLUGINS/$1/plugin.json" "$2" "$3" "$PLUGINS" <<'PY'
 import json, os, sys
@@ -285,52 +250,48 @@ print("    plugins/index.json:", where, entry["version"])
 PY
 }
 
-# The app's archive goes to the release v<version> (created at this commit when missing), and the index gets its "app"
-# entry: scripts/install.sh installs the app from there without a checkout.
-publish_app() {
-  local version tag archive sha url
-  version="$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' "$NATIVE/build.zig.zon" | head -1)"
-  tag="v$version"
-  archive="$DIST/vibe-code-linux-x64.tar.gz"
-  sha="$(sha256sum "$archive" | cut -d' ' -f1)"
-  url="https://github.com/$REPO/releases/download/$tag/vibe-code-linux-x64.tar.gz"
-  python3 - "$PLUGINS/index.json" "$version" "$url" "$sha" <<'PY'
-import json, sys
-path, version, url, sha = sys.argv[1:5]
-index = json.load(open(path))
-index["app"] = {"version": version, "url": url, "sha256": sha}
-open(path, "w").write(json.dumps(index, ensure_ascii=False, indent=2) + "\n")
-PY
-  if ! gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
-    gh release create "$tag" -R "$REPO" --title "VIBE CODE $version" \
-      --notes "VIBE CODE $version for Linux x86-64: the app and the registry (index.json)."
+add_plugin() {
+  local id="$1" version asset archive sha url
+  version="$(manifest "$id" version)"
+  asset="$id-$version-linux-x64.tar.gz"
+  archive="$DIST/plugins/$asset"
+  mkdir -p "$DIST/plugins"
+  if [ "$id" = dbx ] && [ "$BUILD" -eq 0 ]; then
+    fetch_prebuilt "$id"
+  else
+    build_plugin "$id"
+    make_archive "$id" "$archive"
   fi
-  # install.sh rides along, so releases/latest/download/install.sh is the one-line installer's URL
-  gh release upload "$tag" "$archive" "$PLUGINS/index.json" "$ROOT/scripts/install.sh" -R "$REPO" --clobber
-  log "app $version: $url"
+  sha="$(sha256sum "$archive" | cut -d' ' -f1)"
+  echo "    sha256 $sha"
+  if [ "$PUBLISH" -eq 1 ]; then
+    url="https://github.com/$REPO/releases/download/$TAG/$asset"
+    update_index "$id" "$url" "$sha"
+    UPLOADS+=("$archive")
+  fi
+}
+
+# ---------------------------------------------------------------- the release
+# Creates the tag's release when it is missing (a prerelease for a beta), then uploads every archive of this run,
+# plugins/index.json and scripts/install.sh. An existing asset with the same name is replaced.
+publish_release() {
+  local flags=()
+  if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+    [ "$(prerelease)" -eq 1 ] && flags+=(--prerelease)
+    log "creating release $TAG"
+    gh release create "$TAG" -R "$REPO" --title "VIBE CODE $TAG" "${flags[@]}" \
+      --notes "VIBE CODE $TAG for Linux x86-64: the app, the plugins that changed, the registry (index.json) and the installer (install.sh)."
+  fi
+  log "uploading ${#UPLOADS[@]} archive(s), index.json and install.sh to $TAG"
+  gh release upload "$TAG" "${UPLOADS[@]}" "$PLUGINS/index.json" "$ROOT/scripts/install.sh" -R "$REPO" --clobber
 }
 
 # ---------------------------------------------------------------- run
-if [ "$APP_ONLY" -eq 1 ]; then
-  build_app
-  [ "$PUBLISH" -eq 1 ] && publish_app
-  log "done"
-  exit 0
+UPLOADS=()
+[ "$APP" -eq 1 ] && add_app
+for id in $ONLY; do add_plugin "$id"; done
+if [ "$PUBLISH" -eq 1 ]; then
+  publish_release
+  if [ "$(prerelease)" -eq 1 ]; then log "published $TAG as a beta (prerelease)"; else log "published $TAG as prod (latest)"; fi
 fi
-if [ -n "$ONLY" ]; then
-  case " ${PLUGIN_IDS[*]} " in *" $ONLY "*) ;; *) die "no plugin named '$ONLY' (${PLUGIN_IDS[*]})" ;; esac
-  PLUGIN_IDS=("$ONLY")
-else
-  build_app
-  [ "$PUBLISH" -eq 1 ] && publish_app
-fi
-for id in "${PLUGIN_IDS[@]}"; do
-  if [ "$id" = dbx ] && [ "$BUILD" -eq 0 ]; then
-    fetch_prebuilt "$id"   # DBX is upstream's code: its published archive is used; --build builds it from source
-    continue
-  fi
-  # adblock's lists are not in git: its build.sh downloads and converts them, so it always runs before packing
-  if [ "$BUILD" -eq 1 ] || [ "$id" = adblock ]; then build_plugin "$id"; fi
-  publish_plugin "$id"
-done
 log "done"

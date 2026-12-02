@@ -27,6 +27,9 @@ Options (when piped, put them after `sh -s --`):
 # plugins only, when the app is already installed
 curl -fsSL https://github.com/nhanfu/vibecode/releases/latest/download/install.sh | sh -s -- --plugins-only
 
+# the newest beta instead of the prod release (see docs/releasing.md)
+curl -fsSL https://github.com/nhanfu/vibecode/releases/latest/download/install.sh | sh -s -- --beta
+
 # the app built from a checkout of this repository (needs Zig 0.16, GTK 4 and WebKitGTK 6 for building)
 git clone https://github.com/nhanfu/vibecode && cd vibecode && scripts/install.sh --from-source
 ```
