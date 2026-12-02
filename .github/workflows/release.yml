@@ -21,7 +21,8 @@ jobs:
         run: |
           set -eu
           apt-get update
-          apt-get install -y git ca-certificates
+          # xz and tar: setup-zig unpacks Zig's .tar.xz with them; zstd is the cache's
+          apt-get install -y git ca-certificates xz-utils tar zstd
           # the workspace belongs to the runner's user, not root (the container's user): git would refuse it
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
