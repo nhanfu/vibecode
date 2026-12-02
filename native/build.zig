@@ -35,6 +35,32 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = bridge_mod });
     b.step("test", "Unit tests of the command layer").dependOn(&b.addRunArtifact(tests).step);
 
+    // The Windows shell (Win32, native/ui/win): `zig build win-ui` builds vibe-ui.exe for x86_64 Windows, with the
+    // GUI subsystem (no console window). It runs on Windows only; this step cross-compiles from any host.
+    const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
+    const win_bridge = b.createModule(.{
+        .root_source_file = b.path("src/ui_bridge.zig"),
+        .target = win_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const win_mod = b.createModule(.{
+        .root_source_file = b.path("ui/win/main.zig"),
+        .target = win_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win_mod.addImport("ui_bridge", win_bridge);
+    win_mod.addIncludePath(b.path("include"));
+    win_mod.addCSourceFiles(.{ .root = b.path("ui/win"), .files = &.{"win_ui.c"}, .flags = &.{ "-std=c11", "-Wall" } });
+    win_mod.linkSystemLibrary("user32", .{});
+    win_mod.linkSystemLibrary("gdi32", .{});
+    win_mod.linkSystemLibrary("comctl32", .{});
+    const win_exe = b.addExecutable(.{ .name = "vibe-ui", .root_module = win_mod });
+    win_exe.subsystem = .windows;
+    const win_install = b.addInstallArtifact(win_exe, .{ .dest_dir = .{ .override = .{ .custom = "win" } } });
+    b.step("win-ui", "The Windows shell: zig-out/win/vibe-ui.exe (x86_64 Windows)").dependOn(&win_install.step);
+
     // The command layer as a static library for iOS (arm64). The iOS app links zig-out/lib/libvibe_core.a and calls
     // the C API in include/vibe_core.h. Nothing is started or loaded at run time on iOS (see platform/process.zig).
     // Not part of the default step: `zig build ios-core`.

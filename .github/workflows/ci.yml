@@ -53,6 +53,13 @@ jobs:
           zig build-lib src/ui_bridge.zig -target aarch64-macos -lc -fno-emit-bin
           zig build ios-core
 
+      - name: Windows - build the shell and open its window (smoke test)
+        if: matrix.os == 'windows-latest'
+        working-directory: native
+        run: |
+          zig build win-ui
+          ./zig-out/win/vibe-ui.exe --smoke
+
       - name: macOS - iOS static library
         if: matrix.os == 'macos-latest'
         working-directory: native
