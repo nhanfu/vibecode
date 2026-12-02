@@ -13,6 +13,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const cmd = @import("root.zig");
+const platform = @import("../platform/platform.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -512,7 +513,7 @@ fn stopSidecar(id: []const u8) bool {
 
 /// The pidfile of this app's sidecar: one per running app, so an app never stops the sidecars of another app.
 fn pidfilePath(a: Allocator, id: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/plugin-data/{s}/sidecar-{d}.pid", .{ try userDataDir(a), id, linux.getpid() });
+    return std.fmt.allocPrint(a, "{s}/plugin-data/{s}/sidecar-{d}.pid", .{ try userDataDir(a), id, platform.selfPid() });
 }
 
 /// The app's pid in a pidfile's name ("sidecar-<pid>.pid"), or null for another file.
@@ -521,13 +522,9 @@ fn pidOfPidfile(name: []const u8) ?c_int {
     return std.fmt.parseInt(c_int, name["sidecar-".len .. name.len - ".pid".len], 10) catch null;
 }
 
-/// Whether a process with this pid exists (Linux: its /proc folder is there).
+/// Whether a process with this pid exists.
 fn appRunning(pid: c_int) bool {
-    var buffer: [32]u8 = undefined;
-    const path = std.fmt.bufPrint(&buffer, "/proc/{d}", .{pid}) catch return false;
-    var dir = std.Io.Dir.cwd().openDir(cmd.io, path, .{}) catch return false;
-    dir.close(cmd.io);
-    return true;
+    return platform.processAlive(cmd.io, pid);
 }
 
 fn removePidfile(id: []const u8) void {
@@ -558,7 +555,7 @@ pub fn warmUp() void {
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const own = linux.getpid();
+    const own = platform.selfPid();
     for (discover(a) catch return) |p| {
         if (p.manifest.sidecar == null) continue;
         const dir_path = std.fmt.allocPrint(a, "{s}/plugin-data/{s}", .{ userDataDir(a) catch continue, p.manifest.id }) catch continue;
@@ -582,22 +579,13 @@ pub fn warmUp() void {
     }
 }
 
-/// Whether some process in process group `pgid` runs `program` (scans /proc; Linux).
+/// Whether some process in process group `pgid` runs `program` (its command line holds the program's path).
 fn groupRunsProgram(a: Allocator, pgid: c_int, program: []const u8) bool {
-    var proc = std.Io.Dir.cwd().openDir(cmd.io, "/proc", .{ .iterate = true }) catch return false;
-    defer proc.close(cmd.io);
-    var it = proc.iterate();
-    while (it.next(cmd.io) catch return false) |entry| {
-        const pid = std.fmt.parseInt(c_int, entry.name, 10) catch continue;
-        const stat = std.Io.Dir.cwd().readFileAlloc(cmd.io, std.fmt.allocPrint(a, "/proc/{d}/stat", .{pid}) catch continue, a, .limited(4096)) catch continue;
-        // the process group is the 3rd field after the command name, which is in parentheses
-        const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
-        var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
-        _ = fields.next(); // state
-        _ = fields.next(); // parent
-        const group = std.fmt.parseInt(c_int, fields.next() orelse continue, 10) catch continue;
-        if (group != pgid) continue;
-        const cmdline = std.Io.Dir.cwd().readFileAlloc(cmd.io, std.fmt.allocPrint(a, "/proc/{d}/cmdline", .{pid}) catch continue, a, .limited(64 * 1024)) catch continue;
+    var procs: std.ArrayList(platform.Proc) = .empty;
+    platform.listProcesses(cmd.io, a, &procs) catch return false;
+    for (procs.items) |p| {
+        if (p.pgid != pgid) continue;
+        const cmdline = platform.processDetail(cmd.io, a, p.pid, 64 * 1024).cmdline;
         if (std.mem.indexOf(u8, cmdline, program) != null) return true;
     }
     return false;
@@ -726,7 +714,7 @@ fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: 
     const pid = fork();
     if (pid < 0) return error.ForkFailed;
     if (pid > 0) {
-        const pidfile = try std.fmt.allocPrint(a, "{s}/sidecar-{d}.pid", .{ data, linux.getpid() });
+        const pidfile = try std.fmt.allocPrint(a, "{s}/sidecar-{d}.pid", .{ data, platform.selfPid() });
         const text = try std.fmt.allocPrint(a, "{d}\n{s}", .{ pid, program });
         std.Io.Dir.cwd().writeFile(cmd.io, .{ .sub_path = pidfile, .data = text }) catch {};
     }

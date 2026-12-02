@@ -4,6 +4,7 @@ const std = @import("std");
 const cmd = @import("root.zig");
 const settings = @import("settings.zig");
 const native_plugins = @import("native_plugins.zig");
+const platform = @import("../platform/platform.zig");
 
 // ---------------- settings ----------------
 
@@ -41,9 +42,7 @@ pub fn appOpenExternal(invocation: cmd.Invocation, output: []u8) ![]const u8 {
     const a = arena.allocator();
     const args = try cmd.args(struct { url: []const u8 }, a, invocation);
     if (std.mem.startsWith(u8, args.url, "http://") or std.mem.startsWith(u8, args.url, "https://")) {
-        const result = std.process.run(cmd.gpa, cmd.io, .{ .argv = &.{ "xdg-open", args.url }, .timeout = cmd.helper_timeout }) catch |err| return cmd.fail(output, @errorName(err));
-        cmd.gpa.free(result.stdout);
-        cmd.gpa.free(result.stderr);
+        platform.openUrl(cmd.io, cmd.gpa, args.url) catch |err| return cmd.fail(output, @errorName(err));
     }
     return cmd.json(output, null);
 }
@@ -61,12 +60,13 @@ pub fn appRelaunch(_: cmd.Invocation, output: []u8) ![]const u8 {
 
 const plugins = @import("plugins.zig");
 
-/// One process from /proc: its parent, its CPU ticks so far (user + system), and its resident pages.
-const Proc = struct { pid: i32, ppid: i32, ticks: u64, rss_pages: u64 };
-const max_procs = 4096;
+/// One process: its parent, its CPU ticks so far, and its resident memory.
+const Proc = platform.Proc;
 /// The process view lists at most this many processes (the busiest first); the meter's list is shorter.
 const max_listed = 200;
 const max_hover = 30;
+/// The command line kept per process, in bytes.
+const max_cmd = 240;
 
 /// A process of the app as the pages show it: where it sits in the tree, which tab (plugin) it belongs to,
 /// its command line, and its own CPU share of the whole machine and resident memory.
@@ -80,80 +80,30 @@ pub const Sample = struct { cpu: f64, memBytes: u64, memTotal: u64, processes: u
 var last_ticks: u64 = 0;
 var last_ms: u64 = 0;
 var have_last = false;
-var last_pids: [max_procs]i32 = undefined;
-var last_pid_ticks: [max_procs]u64 = undefined;
+var last_pids: [platform.max_processes]i32 = undefined;
+var last_pid_ticks: [platform.max_processes]u64 = undefined;
 var last_pid_count: usize = 0;
 
-/// Reads a file under /proc into `buf`. Files there report a size of 0, so readFileAlloc would return nothing; a
-/// positional read gets the contents. Null when the file cannot be read.
-fn readProc(path: []const u8, buf: []u8) ?[]const u8 {
-    const file = std.Io.Dir.cwd().openFile(cmd.io, path, .{}) catch return null;
-    defer file.close(cmd.io);
-    const n = file.readPositionalAll(cmd.io, buf, 0) catch return null;
-    return buf[0..n];
-}
-
-/// The program a process runs (its /proc/<pid>/exe path), or "" when it cannot be read (another user's process).
-fn exePath(a: std.mem.Allocator, pid: i32) []const u8 {
-    var buf: [4096]u8 = undefined;
-    const path = std.fmt.allocPrint(a, "/proc/{d}/exe", .{pid}) catch return "";
-    const n = std.Io.Dir.cwd().readLink(cmd.io, path, &buf) catch return "";
-    return a.dupe(u8, buf[0..n]) catch "";
-}
-
-/// The command line as one line: its NUL separators become spaces, and it is cut to `max` bytes.
-fn commandLine(a: std.mem.Allocator, pid: i32, max: usize) []const u8 {
-    var buf: [4096]u8 = undefined;
-    const path = std.fmt.allocPrint(a, "/proc/{d}/cmdline", .{pid}) catch return "";
-    const raw = readProc(path, &buf) orelse return "";
-    const out = a.dupe(u8, raw[0..@min(raw.len, max)]) catch return "";
-    for (out) |*c| {
-        if (c.* == 0) c.* = ' ';
-    }
-    return std.mem.trimEnd(u8, out, " ");
-}
-
 /// The app's processes now: the app itself, and every process started from inside that set (its web view, its
-/// plugins), each with its share of the machine's CPU since the previous reading. Null when /proc cannot be read.
-/// Only the `detail` busiest processes get their name, program, command line and group read (each is a few file
-/// reads); the others are left out of `rows`, but still count in `processes`.
+/// plugins), each with its share of the machine's CPU since the previous reading. Null when the process table
+/// cannot be read on this system. Only the `detail` busiest processes get their name, program, command line and group
+/// read; the others are left out of `rows`, but still count in `processes`.
 pub fn sample(a: std.mem.Allocator, detail: usize) !?Sample {
-    const self_pid: i32 = @intCast(std.os.linux.getpid());
-    var procs: [max_procs]Proc = undefined;
-    var count: usize = 0;
-    var dir = std.Io.Dir.cwd().openDir(cmd.io, "/proc", .{ .iterate = true }) catch return null;
-    defer dir.close(cmd.io);
-    var it = dir.iterate();
-    while (it.next(cmd.io) catch null) |entry| {
-        if (count == max_procs) break;
-        const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
-        var stat_buf: [1024]u8 = undefined;
-        const path = std.fmt.allocPrint(a, "/proc/{d}/stat", .{pid}) catch continue;
-        const stat = readProc(path, &stat_buf) orelse continue;
-        // the fields after the command name (which is in parentheses): state, ppid, ..., utime (11), stime (12), rss (21)
-        const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
-        var tok: [22][]const u8 = undefined;
-        var n: usize = 0;
-        var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
-        while (n < tok.len) : (n += 1) tok[n] = fields.next() orelse break;
-        if (n < tok.len) continue;
-        const ppid = std.fmt.parseInt(i32, tok[1], 10) catch continue;
-        const utime = std.fmt.parseInt(u64, tok[11], 10) catch continue;
-        const stime = std.fmt.parseInt(u64, tok[12], 10) catch continue;
-        const rss = std.fmt.parseInt(u64, tok[21], 10) catch continue;
-        procs[count] = .{ .pid = pid, .ppid = ppid, .ticks = utime + stime, .rss_pages = rss };
-        count += 1;
-    }
+    const self_pid = platform.selfPid();
+    var list: std.ArrayList(Proc) = .empty;
+    platform.listProcesses(cmd.io, a, &list) catch return null;
+    const procs = list.items;
+    const count = procs.len;
 
     // where each process is in this reading: a pid finds its index in one lookup, not a scan of the list
     var index = std.AutoHashMap(i32, usize).init(a);
     defer index.deinit();
-    for (procs[0..count], 0..) |p, i| try index.put(p.pid, i);
+    for (procs, 0..) |p, i| try index.put(p.pid, i);
 
     // the app's own process, and every process started from inside the set. state: 0 not yet known, 1 inside, 2 outside.
     // Each chain of parents is walked once: its processes take the answer of the first one already known.
-    var state: [max_procs]u8 = @splat(0);
-    var chain: [max_procs]usize = undefined;
+    var state: [platform.max_processes]u8 = @splat(0);
+    var chain: [platform.max_processes]usize = undefined;
     for (0..count) |start| {
         var n: usize = 0;
         var cur = start;
@@ -163,7 +113,7 @@ pub fn sample(a: std.mem.Allocator, detail: usize) !?Sample {
                 state[cur] = 1;
                 break true;
             }
-            if (n == max_procs) break false; // a chain that never reaches the app: a loop in the parents
+            if (n == platform.max_processes) break false; // a chain that never reaches the app: a loop in the parents
             chain[n] = cur;
             n += 1;
             cur = index.get(procs[cur].ppid) orelse break false;
@@ -179,11 +129,12 @@ pub fn sample(a: std.mem.Allocator, detail: usize) !?Sample {
     const now = cmd.nowMs();
     const cores: f64 = @floatFromInt(std.Thread.getCpuCount() catch 1);
     const seconds = @as(f64, @floatFromInt(if (have_last and now > last_ms) now - last_ms else 0)) / 1000.0;
-    // USER_HZ is 100 on Linux: 100 ticks a second per core. A share of the whole machine is ticks / (seconds * cores).
+    const hz: f64 = @floatFromInt(platform.ticksPerSecond());
+    // a share of the whole machine is ticks / (seconds * cores), ticks being 1/hz of a second per core
     const share = struct {
-        fn of(ticks_used: u64, secs: f64, n_cores: f64) f64 {
+        fn of(ticks_used: u64, secs: f64, n_cores: f64, ticks_hz: f64) f64 {
             if (secs <= 0) return 0;
-            return std.math.clamp(@as(f64, @floatFromInt(ticks_used)) / 100.0 / (secs * n_cores) * 100.0, 0.0, 100.0);
+            return std.math.clamp(@as(f64, @floatFromInt(ticks_used)) / ticks_hz / (secs * n_cores) * 100.0, 0.0, 100.0);
         }
     }.of;
 
@@ -191,15 +142,15 @@ pub fn sample(a: std.mem.Allocator, detail: usize) !?Sample {
     const sidecars = plugins.sidecarPids(a) catch &.{};
 
     var ticks: u64 = 0;
-    var rss_pages: u64 = 0;
+    var rss_bytes: u64 = 0;
     var rows: std.ArrayList(Row) = .empty;
-    var pid_ticks: [max_procs]u64 = undefined;
-    var pid_list: [max_procs]i32 = undefined;
+    var pid_ticks: [platform.max_processes]u64 = undefined;
+    var pid_list: [platform.max_processes]i32 = undefined;
     var members: usize = 0;
-    for (procs[0..count]) |p| {
+    for (procs) |p| {
         if (state[index.get(p.pid).?] != 1) continue;
         ticks += p.ticks;
-        rss_pages += p.rss_pages;
+        rss_bytes += p.rss_bytes;
         // this process's CPU since the previous reading: its ticks minus the ticks it had then (0 when it is new)
         const used: u64 = if (previous.get(p.pid)) |b| (if (p.ticks >= b) p.ticks - b else 0) else 0;
         pid_list[members] = p.pid;
@@ -212,8 +163,8 @@ pub fn sample(a: std.mem.Allocator, detail: usize) !?Sample {
             .exe = "",
             .cmd = "",
             .group = "",
-            .cpu = share(used, seconds, cores),
-            .memBytes = p.rss_pages * std.heap.pageSize(),
+            .cpu = share(used, seconds, cores, hz),
+            .memBytes = p.rss_bytes,
         });
     }
 
@@ -222,30 +173,26 @@ pub fn sample(a: std.mem.Allocator, detail: usize) !?Sample {
     const kept = @min(rows.items.len, detail);
     rows.shrinkRetainingCapacity(kept);
     for (rows.items) |*row| {
-        var comm_buf: [64]u8 = undefined;
-        const comm_path = std.fmt.allocPrint(a, "/proc/{d}/comm", .{row.pid}) catch "";
-        const comm = readProc(comm_path, &comm_buf) orelse "";
-        // the name is copied out: `comm` points into a buffer of this iteration
-        const name = a.dupe(u8, std.mem.trimEnd(u8, comm, "\n")) catch "?";
-        row.name = if (name.len > 0) name else "?";
-        row.exe = exePath(a, row.pid);
-        row.cmd = commandLine(a, row.pid, 240);
-        row.group = groupOf(row.pid, &index, procs[0..count], sidecars, self_pid);
+        const info = platform.processDetail(cmd.io, a, row.pid, max_cmd);
+        row.name = if (info.name.len > 0) info.name else "?";
+        row.exe = info.exe;
+        row.cmd = info.cmdline;
+        row.group = groupOf(row.pid, &index, procs, sidecars, self_pid);
     }
 
     var cpu: f64 = 0;
-    if (have_last and now > last_ms and ticks >= last_ticks) cpu = share(ticks - last_ticks, seconds, cores);
+    if (have_last and now > last_ms and ticks >= last_ticks) cpu = share(ticks - last_ticks, seconds, cores, hz);
     last_ticks = ticks;
     last_ms = now;
     have_last = true;
-    last_pid_count = @min(members, max_procs);
+    last_pid_count = members;
     @memcpy(last_pids[0..last_pid_count], pid_list[0..last_pid_count]);
     @memcpy(last_pid_ticks[0..last_pid_count], pid_ticks[0..last_pid_count]);
 
     return .{
         .cpu = cpu,
-        .memBytes = rss_pages * std.heap.pageSize(),
-        .memTotal = memTotalBytes(),
+        .memBytes = rss_bytes,
+        .memTotal = platform.memTotal(cmd.io),
         .processes = members,
         .rows = rows.items,
     };
@@ -272,7 +219,7 @@ pub fn appStats(_: cmd.Invocation, output: []u8) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const s = (try sample(a, max_hover)) orelse return cmd.fail(output, "no /proc");
+    const s = (try sample(a, max_hover)) orelse return cmd.fail(output, "the process list is not available on this system");
     std.mem.sort(Row, s.rows, {}, busier);
     const listed = s.rows[0..@min(s.rows.len, max_hover)];
     return cmd.json(output, .{
@@ -290,7 +237,7 @@ pub fn appTree(_: cmd.Invocation, output: []u8) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const s = (try sample(a, max_listed)) orelse return cmd.fail(output, "no /proc");
+    const s = (try sample(a, max_listed)) orelse return cmd.fail(output, "the process list is not available on this system");
     std.mem.sort(Row, s.rows, {}, busier);
     const listed = s.rows[0..@min(s.rows.len, max_listed)];
     return cmd.json(output, .{
@@ -305,18 +252,4 @@ pub fn appTree(_: cmd.Invocation, output: []u8) ![]const u8 {
 pub fn busier(_: void, x: Row, y: Row) bool {
     if (x.cpu != y.cpu) return x.cpu > y.cpu;
     return x.memBytes > y.memBytes;
-}
-
-/// MemTotal from /proc/meminfo, in bytes (0 when it cannot be read).
-fn memTotalBytes() u64 {
-    var buf: [8192]u8 = undefined;
-    const text = readProc("/proc/meminfo", &buf) orelse return 0;
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "MemTotal:")) continue;
-        var fields = std.mem.tokenizeScalar(u8, line["MemTotal:".len..], ' ');
-        const kb = std.fmt.parseInt(u64, fields.next() orelse return 0, 10) catch return 0;
-        return kb * 1024;
-    }
-    return 0;
 }
