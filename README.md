@@ -4,6 +4,45 @@ A desktop shell for plugins. The app is a GTK4 window (`native/ui`) over a Zig c
 (`native/src/commands`). Everything that does work is a plugin: a terminal (Ghostty, `plugins/ghostty`),
 a browser (Chromium, `plugins/browser`), a database client (DBX, `plugins/dbx`), VS Code (`plugins/vscode`).
 
+## Install
+
+Linux x86-64. One command installs the app and every plugin in the registry:
+
+```bash
+curl -fsSL https://github.com/nhanfu/vibecode/releases/latest/download/install.sh | sh
+```
+
+Then start it with `vibe-ui`. If `~/.local/bin` is not on your `PATH`, the script prints the full path.
+
+What it does:
+
+- Reads the newest release's registry (`index.json`) and installs the app to `~/.local/share/vibe-code`,
+  with the command `~/.local/bin/vibe-ui`.
+- Downloads each plugin (dbx, vscode, browser, adblock, ghostty), checks its sha256, and unpacks it into
+  `~/.config/TINJS Studio/plugins/<id>/`.
+
+Options (when piped, put them after `sh -s --`):
+
+```bash
+# plugins only, when the app is already installed
+curl -fsSL https://github.com/nhanfu/vibecode/releases/latest/download/install.sh | sh -s -- --plugins-only
+
+# the app built from a checkout of this repository (needs Zig 0.16, GTK 4 and WebKitGTK 6 for building)
+git clone https://github.com/nhanfu/vibecode && cd vibecode && scripts/install.sh --from-source
+```
+
+Environment:
+
+- `PREFIX`: where the app goes (default `~/.local`).
+- `STUDIO_USER_DATA`: the app's data folder (default `~/.config/TINJS Studio`). Plugins go under `plugins/`.
+- `VIBE_INDEX_URL`: another registry to install from.
+
+The app needs GTK 4 and WebKitGTK 6 at run time (`libgtk-4-1`, `libwebkitgtk-6.0-4` on Debian and Ubuntu).
+The install needs `curl`, `tar`, `sha256sum` and `python3`.
+
+To remove it: delete `~/.local/share/vibe-code`, `~/.local/bin/vibe-ui`, and the plugin folders under
+`~/.config/TINJS Studio/plugins/`.
+
 ## Run
 
 ```bash
