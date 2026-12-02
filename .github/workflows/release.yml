@@ -22,6 +22,8 @@ jobs:
           set -eu
           apt-get update
           apt-get install -y git ca-certificates
+          # the workspace belongs to the runner's user, not root (the container's user): git would refuse it
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@v4
         with:
