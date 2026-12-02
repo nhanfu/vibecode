@@ -13,6 +13,7 @@
 #   --replace     upload over the asset of a release that already exists (same tag and version).
 #                 Without it, a version whose release tag is taken is bumped (patch) in plugin.json first.
 #   --only ID     build and publish that one plugin only (no app build, no other plugins)
+#   --app         build and publish the app only (release v<version> and the index's "app" entry)
 #
 # adblock always runs its build.sh (it downloads the filter lists; they are not in git).
 #
@@ -38,9 +39,11 @@ BUILD=0
 PUBLISH=1
 REPLACE=0
 ONLY=""
+APP_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --app) APP_ONLY=1 ;;
     --build) BUILD=1 ;;
     --no-publish) PUBLISH=0 ;;
     --replace) REPLACE=1 ;;
@@ -281,12 +284,43 @@ print("    plugins/index.json:", where, entry["version"])
 PY
 }
 
+# The app's archive goes to the release v<version> (created at this commit when missing), and the index gets its "app"
+# entry: scripts/install.sh installs the app from there without a checkout.
+publish_app() {
+  local version tag archive sha url
+  version="$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' "$NATIVE/build.zig.zon" | head -1)"
+  tag="v$version"
+  archive="$DIST/vibe-code-linux-x64.tar.gz"
+  sha="$(sha256sum "$archive" | cut -d' ' -f1)"
+  url="https://github.com/$REPO/releases/download/$tag/vibe-code-linux-x64.tar.gz"
+  python3 - "$PLUGINS/index.json" "$version" "$url" "$sha" <<'PY'
+import json, sys
+path, version, url, sha = sys.argv[1:5]
+index = json.load(open(path))
+index["app"] = {"version": version, "url": url, "sha256": sha}
+open(path, "w").write(json.dumps(index, ensure_ascii=False, indent=2) + "\n")
+PY
+  if ! gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+    gh release create "$tag" -R "$REPO" --title "VIBE CODE $version" \
+      --notes "VIBE CODE $version for Linux x86-64: the app and the registry (index.json)."
+  fi
+  gh release upload "$tag" "$archive" "$PLUGINS/index.json" -R "$REPO" --clobber
+  log "app $version: $url"
+}
+
 # ---------------------------------------------------------------- run
+if [ "$APP_ONLY" -eq 1 ]; then
+  build_app
+  [ "$PUBLISH" -eq 1 ] && publish_app
+  log "done"
+  exit 0
+fi
 if [ -n "$ONLY" ]; then
   case " ${PLUGIN_IDS[*]} " in *" $ONLY "*) ;; *) die "no plugin named '$ONLY' (${PLUGIN_IDS[*]})" ;; esac
   PLUGIN_IDS=("$ONLY")
 else
   build_app
+  [ "$PUBLISH" -eq 1 ] && publish_app
 fi
 for id in "${PLUGIN_IDS[@]}"; do
   if [ "$id" = dbx ] && [ "$BUILD" -eq 0 ]; then
