@@ -12,8 +12,17 @@ permissions:
 
 jobs:
   release:
+    # The browser's CEF runtime is built against glibc 2.43 (Ubuntu 26.04); the hosted ubuntu-24.04 runner has 2.39.
+    # So the job runs inside the 26.04 image, on the runner host.
     runs-on: ubuntu-24.04
+    container: ubuntu:26.04
     steps:
+      - name: Git, for checkout
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y git ca-certificates
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -42,8 +51,8 @@ jobs:
           for p in dbx vscode ghostty browser adblock; do
             if printf '%s\n' "$files" | grep -q "^plugins/$p/"; then ids="$ids,$p"; fi
           done
-          app=0
-          if printf '%s\n' "$files" | grep -q "^native/\|^resources/\|^scripts/release.sh"; then app=1; fi
+          # the app is built for every tag: the tag's release carries the shell, the registry and the installer
+          app=1
           echo "base=$base"
           echo "only=${ids#,}" >> "$GITHUB_OUTPUT"
           echo "app=$app" >> "$GITHUB_OUTPUT"
@@ -52,8 +61,11 @@ jobs:
       - name: Build dependencies
         run: |
           set -eu
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config gcc python3 curl
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update
+          # the app: GTK 4 and WebKitGTK 6; the browser: the CEF runtime's link-time libraries; gh to publish
+          apt-get install -y gh curl tar zstd python3 gcc binutils pkg-config \
+            libgtk-4-dev libwebkitgtk-6.0-dev libopenh264-8 libxml2-16 libflac14
 
       - uses: mlugg/setup-zig@v2
         with:
