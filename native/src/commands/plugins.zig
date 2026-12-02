@@ -58,7 +58,7 @@ const Sidecar = struct {
 const NativeSpec = struct {
     library: []const u8,
     command: []const []const u8 = &.{},
-    /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir). Older plugins keep working.
+    /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir), 3 (adds app_open_url). Older plugins keep working.
     abi: u32 = 1,
 };
 
@@ -208,7 +208,7 @@ fn problem(a: Allocator, p: Plugin) !?[]const u8 {
         if (try programPath(a, p.dir, side.command) == null) return "its program is missing (not built or installed)";
     }
     if (m.native) |native| {
-        if (native.abi < 1 or native.abi > 2) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1 or 2)", .{native.abi});
+        if (native.abi < 1 or native.abi > 3) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1, 2 or 3)", .{native.abi});
         if (native.library.len == 0) return "its native library is not named";
         if (!fileExists(try std.fs.path.join(a, &.{ p.dir, native.library }))) return "its native library is missing (not built)";
     }
@@ -448,6 +448,18 @@ fn removeRunning(id: []const u8) ?Running {
     return null;
 }
 
+/// Drops a plugin's entry from the running list, under the state lock (its process is already gone or handled).
+fn forgetRunning(id: []const u8) void {
+    state_mutex.lockUncancelable(cmd.io);
+    _ = removeRunning(id);
+    state_mutex.unlock(cmd.io);
+}
+
+/// Waits between two health probes of a starting sidecar.
+fn pauseForHealth() void {
+    std.Io.sleep(cmd.io, std.Io.Duration.fromMilliseconds(150), .real) catch {};
+}
+
 /// A running sidecar: the plugin's id and its process (the root of that plugin's processes).
 pub const SidecarPid = struct { id: []const u8, pid: c_int };
 
@@ -658,19 +670,24 @@ fn fill(a: Allocator, text: []const u8, port: u16, token: []const u8, dir: []con
 }
 
 fn cString(a: Allocator, text: []const u8) ![:0]const u8 {
-    return a.dupeZ(u8, text);
+    return a.dupeSentinel(u8, text, 0);
 }
 
 /// Starts the sidecar's program in its own process group, with its output on two pipes.
 /// The child dies with the app (PR_SET_PDEATHSIG) and cannot outlive a crash of this process.
-fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) !c_int {
+/// The program and its arguments, as a NULL-ended C array; the arguments are filled with the port, token and dirs.
+fn sidecarArgv(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) ![*:null]const ?[*:0]const u8 {
     const side = p.manifest.sidecar.?;
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
     try argv.append(a, (try cString(a, program)).ptr);
     for (side.args) |arg| try argv.append(a, (try cString(a, try fill(a, arg, port, token, p.dir, data))).ptr);
     try argv.append(a, null);
-    const argv_z: [*:null]const ?[*:0]const u8 = @ptrCast((try argv.toOwnedSlice(a)).ptr);
+    return @ptrCast((try argv.toOwnedSlice(a)).ptr);
+}
 
+/// The app's environment, minus the variables the plugin's manifest sets, plus those it sets (as NULL-ended C array).
+fn sidecarEnv(a: Allocator, p: Plugin, port: u16, token: []const u8, data: []const u8) ![*:null]const ?[*:0]const u8 {
+    const side = p.manifest.sidecar.?;
     var envp: std.ArrayList(?[*:0]const u8) = .empty;
     const env = std.c.environ;
     var i: usize = 0;
@@ -682,7 +699,7 @@ fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: 
                 if (std.mem.startsWith(u8, text, k) and text.len > k.len and text[k.len] == '=') skip = true;
             }
         }
-        if (!skip) try envp.append(a, (try a.dupeZ(u8, text)).ptr);
+        if (!skip) try envp.append(a, (try a.dupeSentinel(u8, text, 0)).ptr);
     }
     if (side.env == .object) {
         for (side.env.object.keys(), side.env.object.values()) |k, v| {
@@ -692,8 +709,12 @@ fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: 
         }
     }
     try envp.append(a, null);
-    const envp_z: [*:null]const ?[*:0]const u8 = @ptrCast((try envp.toOwnedSlice(a)).ptr);
+    return @ptrCast((try envp.toOwnedSlice(a)).ptr);
+}
 
+fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) !c_int {
+    const argv_z = try sidecarArgv(a, p, program, port, token, data);
+    const envp_z = try sidecarEnv(a, p, port, token, data);
     var out_pipe: [2]c_int = undefined;
     var err_pipe: [2]c_int = undefined;
     if (std.c.pipe(&out_pipe) != 0 or std.c.pipe(&err_pipe) != 0) return error.PipeFailed;
@@ -717,13 +738,16 @@ fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: 
     }
     _ = close(out_pipe[1]);
     _ = close(err_pipe[1]);
-    const out_id = try cmd.gpa.dupe(u8, p.manifest.id);
-    const out_thread = try std.Thread.spawn(.{}, pump, .{ out_id, out_pipe[0] });
-    out_thread.detach();
-    const err_id = try cmd.gpa.dupe(u8, p.manifest.id);
-    const err_thread = try std.Thread.spawn(.{}, pump, .{ err_id, err_pipe[0] });
-    err_thread.detach();
+    try pumpOutput(p.manifest.id, out_pipe[0]);
+    try pumpOutput(p.manifest.id, err_pipe[0]);
     return pid;
+}
+
+/// Reads one of a sidecar's output pipes on its own thread, into the plugin's log.
+fn pumpOutput(id: []const u8, fd: c_int) !void {
+    const owned = try cmd.gpa.dupe(u8, id);
+    const thread = try std.Thread.spawn(.{}, pump, .{ owned, fd });
+    thread.detach();
 }
 
 fn setError(id: []const u8, message: []const u8) void {
@@ -757,14 +781,10 @@ fn ensure(a: Allocator, p: Plugin) !struct { port: u16, token: []const u8 } {
     if (known) |k| {
         if (reapExited(p.manifest.id) == null) {
             var waited: usize = 0;
-            while (waited < 100 and !healthy(a, k.port, health)) : (waited += 1) {
-                std.Io.sleep(cmd.io, std.Io.Duration.fromMilliseconds(150), .real) catch {};
-            }
+            while (waited < 100 and !healthy(a, k.port, health)) : (waited += 1) pauseForHealth();
             return .{ .port = k.port, .token = k.token };
         }
-        state_mutex.lockUncancelable(cmd.io);
-        _ = removeRunning(p.manifest.id);
-        state_mutex.unlock(cmd.io);
+        forgetRunning(p.manifest.id);
     }
 
     const program = (try programPath(a, p.dir, side.command)) orelse return error.NotBuilt;
@@ -785,12 +805,10 @@ fn ensure(a: Allocator, p: Plugin) !struct { port: u16, token: []const u8 } {
             return .{ .port = ep.port, .token = ep.token };
         }
         if (reapExited(p.manifest.id)) |_| {
-            state_mutex.lockUncancelable(cmd.io);
-            _ = removeRunning(p.manifest.id);
-            state_mutex.unlock(cmd.io);
+            forgetRunning(p.manifest.id);
             return error.ExitedAtStart;
         }
-        std.Io.sleep(cmd.io, std.Io.Duration.fromMilliseconds(150), .real) catch {};
+        pauseForHealth();
     }
     _ = stopSidecar(p.manifest.id);
     return error.DidNotAnswer;
@@ -823,14 +841,26 @@ const PluginInfo = struct {
     platforms: []const []const u8,
 };
 
+/// A plugin's status for the pages, and the reason under it when there is one. A problem with the plugin comes
+/// before how its sidecar is doing; a sidecar that is up is "running", else the last error, else "stopped".
+const State = struct { status: []const u8, error_text: ?[]const u8 };
+
+fn statusOf(p: Plugin, is_enabled: bool, issue: ?[]const u8, was_starting: bool, is_running: bool, last_error: ?[]const u8) State {
+    if (!is_enabled) return .{ .status = "disabled", .error_text = null };
+    if (issue) |why| return .{ .status = "unavailable", .error_text = why };
+    if (p.manifest.sidecar == null) return .{ .status = "ready", .error_text = null };
+    if (was_starting) return .{ .status = "starting", .error_text = null };
+    if (is_running) return .{ .status = "running", .error_text = null };
+    if (last_error) |e| return .{ .status = "error", .error_text = e };
+    return .{ .status = "stopped", .error_text = null };
+}
+
 fn info(a: Allocator, p: Plugin) !PluginInfo {
     const id = p.manifest.id;
     const issue = try problem(a, p);
     const is_enabled = isEnabled(id);
     if (reapExited(id)) |code| {
-        state_mutex.lockUncancelable(cmd.io);
-        _ = removeRunning(id);
-        state_mutex.unlock(cmd.io);
+        forgetRunning(id);
         const text = try std.fmt.allocPrint(a, "exited ({d})", .{code});
         setError(id, text);
         logLine(id, text);
@@ -842,25 +872,7 @@ fn info(a: Allocator, p: Plugin) !PluginInfo {
     const last_error = errors.get(id);
     state_mutex.unlock(cmd.io);
 
-    var status: []const u8 = "ready";
-    var error_text: ?[]const u8 = null;
-    if (!is_enabled) {
-        status = "disabled";
-    } else if (issue) |why| {
-        status = "unavailable";
-        error_text = why;
-    } else if (p.manifest.sidecar == null) {
-        status = "ready";
-    } else if (was_starting) {
-        status = "starting";
-    } else if (run != null) {
-        status = "running";
-    } else if (last_error) |e| {
-        status = "error";
-        error_text = e;
-    } else {
-        status = "stopped";
-    }
+    const state = statusOf(p, is_enabled, issue, was_starting, run != null, last_error);
     return .{
         .id = id,
         .name = p.manifest.name,
@@ -879,8 +891,8 @@ fn info(a: Allocator, p: Plugin) !PluginInfo {
         .native = p.manifest.native,
         .hasSettings = settingsPath(a, p) != null,
         .autostart = autostarts(p),
-        .status = status,
-        .@"error" = error_text,
+        .status = state.status,
+        .@"error" = state.error_text,
         .port = if (run) |r| r.port else null,
         .platforms = p.manifest.platforms,
     };
@@ -1236,27 +1248,40 @@ pub fn uninstall(invocation: cmd.Invocation, output: []u8) ![]const u8 {
     const user_dir = try userPlugins(a);
     if (p.source == .user and std.mem.startsWith(u8, p.dir, user_dir)) {
         std.Io.Dir.cwd().deleteTree(cmd.io, p.dir) catch return cmd.fail(output, "could not remove it");
-        if (args.purge) {
-            const data = try std.fmt.allocPrint(a, "{s}/plugin-data/{s}", .{ try userDataDir(a), args.id });
-            std.Io.Dir.cwd().deleteTree(cmd.io, data) catch {};
-        }
-        const prefs = loadPrefs();
-        if (prefsObject(prefs).getPtr("plugins")) |plugins| _ = plugins.object.swapRemove(args.id);
-        try savePrefs();
+        if (args.purge) try purgeData(a, args.id);
+        try forgetPref(args.id);
     } else {
         try saveRemoved(args.id, true);
     }
     clearError(args.id);
+    dropLogs(args.id);
+    return cmd.json(output, null);
+}
+
+/// Deletes a plugin's data folder (its settings and files the plugin wrote).
+fn purgeData(a: Allocator, id: []const u8) !void {
+    const data = try std.fmt.allocPrint(a, "{s}/plugin-data/{s}", .{ try userDataDir(a), id });
+    std.Io.Dir.cwd().deleteTree(cmd.io, data) catch {};
+}
+
+/// Drops a plugin from the saved preferences.
+fn forgetPref(id: []const u8) !void {
+    const prefs = loadPrefs();
+    if (prefsObject(prefs).getPtr("plugins")) |plugins| _ = plugins.object.swapRemove(id);
+    try savePrefs();
+}
+
+/// Frees a plugin's log lines.
+fn dropLogs(id: []const u8) void {
     state_mutex.lockUncancelable(cmd.io);
+    defer state_mutex.unlock(cmd.io);
     ensureState();
-    if (logs.fetchRemove(args.id)) |kv| {
+    if (logs.fetchRemove(id)) |kv| {
         cmd.gpa.free(kv.key);
         for (kv.value.items) |line| cmd.gpa.free(line);
         var list_value = kv.value;
         list_value.deinit(cmd.gpa);
     }
-    state_mutex.unlock(cmd.io);
-    return cmd.json(output, null);
 }
 
 // ---------------- registry ----------------

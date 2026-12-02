@@ -1,17 +1,20 @@
 /*
- * Native plugin ABI, version 1. The app loads a plugin's library (plugin.json: "native"), looks up the three
+ * Native plugin ABI, version 3. The app loads a plugin's library (plugin.json: "native"), looks up the three
  * functions below, and passes the host's table to vibe_plugin_init. The plugin runs in the app's process, so
- * it uses only what the table gives it.
+ * it uses only what the table gives it. The table is for the ABI the plugin declares in plugin.json ("abi");
+ * version 1 has the first three fields, version 2 adds data_dir, version 3 adds app_open_url.
  */
 #ifndef VIBE_PLUGIN_H
 #define VIBE_PLUGIN_H
 
-#define VIBE_NATIVE_ABI 1
+#define VIBE_NATIVE_ABI 3
 
 typedef struct vibe_host {
-  int abi;                                 /* VIBE_NATIVE_ABI */
+  int abi;                                 /* the version this table was made for */
   void *(*app_overlay)(void);              /* the app window's GtkOverlay (a GtkWidget *) */
   void (*app_eval)(const char *script);    /* runs a script in the app window's page */
+  const char *data_dir;                    /* ABI 2: this plugin's private data folder, NUL-terminated */
+  void (*app_open_url)(const char *url);   /* ABI 3: opens a http(s) link in the app's browser panel */
 } vibe_host;
 
 /* Called once, before anything else. Returns 0 on success. */

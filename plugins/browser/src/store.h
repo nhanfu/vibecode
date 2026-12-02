@@ -35,8 +35,10 @@ void bookmark_toggle(const char *url, const char *title);
 void bookmark_remove(const char *url);
 void bookmark_move(guint from, guint to); /* to = the index it goes in front of, 0 .. n */
 GPtrArray *bookmark_items(void);
-/* The pinned tabs' addresses, one per line, kept for the next start (NULL when none were saved). */
-void pinned_save(const char *lines);
+/* The session: the tabs of the window at the last change, one line per tab (see plugin.c). NULL when none was saved. */
+void session_write(const char *text);
+char *session_read(void);
+/* The pinned tabs' addresses of an earlier version, one per line (read once, to restore them; not written any more). */
 char *pinned_load(void);
 
 void item_free(gpointer p);

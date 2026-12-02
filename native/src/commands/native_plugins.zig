@@ -15,6 +15,8 @@ const Host = extern struct {
     app_eval: *const fn ([*c]const u8) callconv(.c) void,
     // ABI 2 (appended): the plugin's private data folder, NUL-terminated and created before the plugin starts.
     data_dir: [*c]const u8,
+    // ABI 3 (appended): opens a link in the app's browser panel.
+    app_open_url: *const fn ([*c]const u8) callconv(.c) void,
 };
 
 const InitFn = *const fn (*const Host) callconv(.c) c_int;
@@ -40,6 +42,21 @@ fn evalForPlugin(script: [*c]const u8) callconv(.c) void {
     if (shell_eval) |f| f(script);
 }
 
+/// The shell's opener for a link (native/ui shows the browser panel with it). Set by the shell before any plugin loads.
+pub var shell_open_url: ?*const fn ([*c]const u8) callconv(.c) void = null;
+
+fn openUrlForPlugin(url: [*c]const u8) callconv(.c) void {
+    if (shell_open_url) |f| f(url);
+}
+
+/// Calls the loaded plugin `id`'s `vibe_plugin_open_url(url)`: a new tab in the browser panel. Returns the plugin's
+/// answer (0 on success), or -1 when the plugin is not loaded or has no such entry point.
+pub fn openUrlInPanel(id: []const u8, url: [*:0]const u8) c_int {
+    const entry = loaded.getPtr(id) orelse return -1;
+    const f = entry.lib.lookup(*const fn ([*c]const u8) callconv(.c) c_int, "vibe_plugin_open_url") orelse return -1;
+    return f(url);
+}
+
 const Loaded = struct {
     lib: std.DynLib,
     open: OpenFn,
@@ -48,7 +65,7 @@ const Loaded = struct {
 
 /// The theme entry points of the loaded plugins. Only ever appended (by the thread that loads a plugin), and read by
 /// whichever thread changes the theme, so the count is published with release/acquire and no lock is needed.
-var theme_fns: [32]?ThemeFn = [_]?ThemeFn{null} ** 32;
+var theme_fns: [32]?ThemeFn = @splat(null);
 var theme_count: usize = 0;
 
 /// 1 when the app's theme is dark: every setting but "light" ("system" is shown dark until the shell follows the desktop).
@@ -72,7 +89,7 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
     if (loaded.getPtr(id)) |entry| return entry;
     const path = (try plugins.nativeLibrary(a, id)) orelse return error.NotNative;
     const abi = (try plugins.nativeAbi(a, id)) orelse return error.NotNative;
-    const path_z = try a.dupeZ(u8, path);
+    const path_z = try a.dupeSentinel(u8, path, 0);
     var lib = try std.DynLib.open(path_z);
     errdefer lib.close();
     const init = lib.lookup(InitFn, "vibe_plugin_init") orelse return error.MissingSymbol;
@@ -80,13 +97,14 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
     const frame_fn = lib.lookup(FrameFn, "vibe_panel_frame") orelse return error.MissingSymbol;
 
     // The plugin keeps the pointer, so the table lives on the heap for as long as the app runs.
-    const data_dir = try cmd.gpa.dupeZ(u8, try plugins.pluginDataDir(a, id));
+    const data_dir = try cmd.gpa.dupeSentinel(u8, try plugins.pluginDataDir(a, id), 0);
     const host = try cmd.gpa.create(Host);
     host.* = .{
         .abi = @intCast(abi),
         .app_overlay = &overlayForPlugin,
         .app_eval = &evalForPlugin,
         .data_dir = data_dir.ptr,
+        .app_open_url = &openUrlForPlugin,
     };
     if (init(host) != 0) return error.InitFailed;
     // The theme comes before the panel opens, so the panel starts in the app's colours.
@@ -109,7 +127,7 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
 pub fn openNative(a: std.mem.Allocator, id: []const u8, command: []const []const u8) !void {
     const lib = try load(a, id);
     const argv = try a.alloc([*c]u8, command.len + 1);
-    for (command, 0..) |part, i| argv[i] = (try a.dupeZ(u8, part)).ptr;
+    for (command, 0..) |part, i| argv[i] = (try a.dupeSentinel(u8, part, 0)).ptr;
     argv[command.len] = null;
     if (lib.open(argv.ptr) != 0) return error.PanelFailed;
 }

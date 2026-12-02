@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
     });
     ui_mod.addImport("ui_bridge", bridge_mod);
     const c_flags: []const []const u8 = &.{ "-std=c11", "-Wno-deprecated-declarations" };
-    ui_mod.addCSourceFiles(.{ .root = b.path("ui/src"), .files = &.{ "ui_gtk.c", "manager.c", "json.c", "keys.c", "shortcuts.c", "icons.c" }, .flags = c_flags });
+    ui_mod.addCSourceFiles(.{ .root = b.path("ui/src"), .files = &.{ "ui_gtk.c", "manager.c", "tray.c", "json.c", "keys.c", "shortcuts.c", "palette.c", "icons.c" }, .flags = c_flags });
     ui_mod.linkSystemLibrary("gtk4", .{});
     ui_mod.linkSystemLibrary("webkitgtk-6.0", .{});
 
@@ -30,7 +30,6 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(ui_exe);
 
     const run_ui = b.addRunArtifact(ui_exe);
-    if (b.args) |args| run_ui.addArgs(args);
     b.step("run-ui", "Run VIBE CODE (GTK4)").dependOn(&run_ui.step);
 
     const tests = b.addTest(.{ .root_module = bridge_mod });

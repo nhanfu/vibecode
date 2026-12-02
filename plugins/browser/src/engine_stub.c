@@ -39,6 +39,7 @@ void engine_view_load(EngineView *v, const char *url) { (void)v; (void)url; }
 void engine_view_back(EngineView *v) { (void)v; }
 void engine_view_forward(EngineView *v) { (void)v; }
 void engine_view_reload(EngineView *v) { (void)v; }
+void engine_view_reload_ignore_cache(EngineView *v) { (void)v; }
 void engine_view_stop(EngineView *v) { (void)v; }
 gboolean engine_view_can_back(EngineView *v) { (void)v; return FALSE; }
 gboolean engine_view_can_forward(EngineView *v) { (void)v; return FALSE; }

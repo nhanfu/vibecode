@@ -46,6 +46,7 @@ void tc_write(const uint8_t *data, size_t len);
 void tc_resize(uint16_t cols, uint16_t rows);
 void tc_scroll(int32_t delta);
 int tc_mouse_tracking(void);
+void tc_paste(char *text, size_t len);
 void tc_snapshot(TcFrame *out);
 
 // Kitty graphics (termcore.zig): the placements on screen, and the pixels of one stored image.
@@ -67,6 +68,13 @@ void tc_set_cell_px(uint32_t w, uint32_t h);
 void tc_mouse(int action, int button, uint16_t mods, int any_held, float x, float y, uint32_t width, uint32_t height);
 void tc_set_herdr_config(const char *path);
 uint64_t tc_kitty_generation(void);
+// Keys to the program, encoded by libghostty (termcore.zig): 1 when bytes went out.
+int tc_key(uint32_t evdev, int action, uint16_t mods, uint16_t consumed, const char *utf8, size_t utf8_len, uint32_t unshifted);
+
+// The keys the terminal has down, by hardware keycode: a press of a key that is already down is a repeat, and its
+// release clears it. Cleared when the panel loses focus, so no key stays down there.
+static unsigned char key_down[256];
+
 uint32_t tc_kitty_placements(KittyPlacement *out, uint32_t cap, uint32_t *all);
 int tc_kitty_image(uint32_t id, KittyImage *out);
 
@@ -180,6 +188,7 @@ static void on_focus_leave(GtkEventControllerFocus *f, gpointer data) {
   (void)f;
   (void)data;
   if (im) gtk_im_context_focus_out(im);
+  memset(key_down, 0, sizeof key_down); /* no key stays down while the panel is not focused */
 }
 
 // Box-drawing lines (U+2500..U+253C, light weight) are drawn as geometry, not from the font, as Ghostty does:
@@ -740,76 +749,86 @@ static void pass_to_app(guint keyval, GdkModifierType state) {
   app_eval(script);
 }
 
-static void send(const char *bytes, size_t n) { tc_write((const uint8_t *)bytes, n); }
+// GTK modifier state to libghostty's mods (defined with the mouse code below).
+static uint16_t gh_mods(GdkModifierType state);
+
+
+// What the keyboard layout makes of a key with the modifiers held (GDK translates the hardware keycode in the group
+// the event used, so a second layout works): the codepoint of the key without shift, the text it makes with the
+// modifiers, and the modifiers that text used up (libghostty's bits).
+static void key_meaning(GtkEventController *ctl, guint keycode, GdkModifierType state, uint32_t *unshifted,
+                        uint32_t *text, uint16_t *consumed) {
+  GdkDisplay *display = gtk_widget_get_display(area);
+  GdkEvent *ev = gtk_event_controller_get_current_event(ctl);
+  int group = ev ? (int)gdk_key_event_get_layout(ev) : 0; /* the layout group the key event used */
+  guint keyval = 0;
+  int effective_group = 0, level = 0;
+  gdk_display_translate_key(display, keycode, state & ~(GDK_SHIFT_MASK | GDK_LOCK_MASK), group, &keyval,
+                            &effective_group, &level, NULL);
+  *unshifted = gdk_keyval_to_unicode(keyval);
+  GdkModifierType used = 0;
+  keyval = 0;
+  gdk_display_translate_key(display, keycode, state, group, &keyval, &effective_group, &level, &used);
+  *text = gdk_keyval_to_unicode(keyval);
+  *consumed = gh_mods(used & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK));
+}
+
+// A key of the user goes to the program. libghostty encodes it from the physical key and the terminal's modes (the
+// legacy bytes, xterm's modifyOtherKeys, or the kitty keyboard protocol, which Herdr turns on). Returns TRUE when
+// bytes went to the program.
+static gboolean terminal_key(GtkEventController *ctl, int action, guint keycode, GdkModifierType state) {
+  uint32_t unshifted = 0, text = 0;
+  uint16_t consumed = 0;
+  key_meaning(ctl, keycode, state, &unshifted, &text, &consumed);
+  char utf8[8] = "";
+  size_t n = 0;
+  // A control character is not text: Ctrl+A is the key A with Ctrl, which libghostty encodes itself.
+  if (text >= 0x20 && text != 0x7f && !(state & GDK_CONTROL_MASK)) n = (size_t)g_unichar_to_utf8(text, utf8);
+  return tc_key((uint32_t)(keycode - 8), action, gh_mods(state), consumed, utf8, n, unshifted) ? TRUE : FALSE;
+}
+
+// Ctrl+Shift+V: the clipboard's text goes to the program, as a terminal's paste does (the program gets it framed when it
+// asked for bracketed paste, as herdr and shells do).
+static void on_paste_read(GObject *source, GAsyncResult *res, gpointer data) {
+  (void)data;
+  GError *err = NULL;
+  char *text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, &err);
+  if (text) {
+    tc_paste(text, strlen(text));
+    g_free(text);
+  }
+  if (err) g_error_free(err);
+}
+
+static gboolean is_paste_key(guint keyval, GdkModifierType state) {
+  const GdkModifierType need = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
+  if ((state & need) != need || (state & GDK_ALT_MASK)) return FALSE;
+  return keyval == GDK_KEY_v || keyval == GDK_KEY_V;
+}
 
 static gboolean on_key(GtkEventControllerKey *k, guint keyval, guint keycode, GdkModifierType state, gpointer data) {
-  (void)k;
-  (void)keycode;
   (void)data;
   if (is_app_key(keyval, state)) {
     pass_to_app(keyval, state);
     return TRUE;
   }
-  // Arrows with Alt or Ctrl, as xterm sends them: ESC [1;<m>X with m = 1 + shift + 2*alt + 4*ctrl.
-  // Readline binds these to word moves (Alt/Ctrl+arrow), and Herdr reads Alt+Shift+arrow from them.
-  if ((keyval == GDK_KEY_Left || keyval == GDK_KEY_Right || keyval == GDK_KEY_Up || keyval == GDK_KEY_Down) &&
-      (state & (GDK_CONTROL_MASK | GDK_ALT_MASK))) {
-    const int mods = ((state & GDK_SHIFT_MASK) ? 1 : 0) | ((state & GDK_ALT_MASK) ? 2 : 0) | ((state & GDK_CONTROL_MASK) ? 4 : 0);
-    const char final = keyval == GDK_KEY_Left ? 'D' : keyval == GDK_KEY_Right ? 'C' : keyval == GDK_KEY_Up ? 'A' : 'B';
-    char seq[16];
-    snprintf(seq, sizeof seq, "\x1b[1;%d%c", mods + 1, final);
-    send(seq, strlen(seq));
+  if (is_paste_key(keyval, state)) {
+    GtkWidget *area = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(k));
+    gdk_clipboard_read_text_async(gtk_widget_get_clipboard(area), NULL, on_paste_read, NULL);
     return TRUE;
   }
-  const char *seq = NULL;
-  switch (keyval) {
-    case GDK_KEY_Return:
-    case GDK_KEY_KP_Enter: seq = "\r"; break;
-    case GDK_KEY_BackSpace: seq = "\x7f"; break;
-    case GDK_KEY_Tab: seq = "\t"; break;
-    case GDK_KEY_ISO_Left_Tab: seq = "\x1b[Z"; break;
-    case GDK_KEY_Escape: seq = "\x1b"; break;
-    case GDK_KEY_Up: seq = "\x1b[A"; break;
-    case GDK_KEY_Down: seq = "\x1b[B"; break;
-    case GDK_KEY_Right: seq = "\x1b[C"; break;
-    case GDK_KEY_Left: seq = "\x1b[D"; break;
-    case GDK_KEY_Home: seq = "\x1b[H"; break;
-    case GDK_KEY_End: seq = "\x1b[F"; break;
-    case GDK_KEY_Page_Up: seq = "\x1b[5~"; break;
-    case GDK_KEY_Page_Down: seq = "\x1b[6~"; break;
-    case GDK_KEY_Insert: seq = "\x1b[2~"; break;
-    case GDK_KEY_Delete: seq = "\x1b[3~"; break;
-    default: break;
-  }
-  if (seq) {
-    // Alt before a special key is ESC in front of it: Alt+Backspace is ESC DEL (delete the word, in readline)
-    if (state & GDK_ALT_MASK) send("\x1b", 1);
-    send(seq, strlen(seq));
-    return TRUE;
-  }
-  gunichar u = gdk_keyval_to_unicode(keyval);
-  if (!u) return FALSE;
-  char out[8];
-  size_t n = 0;
-  if ((state & GDK_CONTROL_MASK) && u < 128) {
-    if (u >= 'a' && u <= 'z') u = u - 'a' + 1;
-    else if (u >= 'A' && u <= 'Z') u = u - 'A' + 1;
-    else if (u == ' ' || u == '@') u = 0;
-    else if (u >= '[' && u <= '_') u = u - '@';
-    else return FALSE;
-    out[n++] = (char)u;
-  } else {
-    n = g_unichar_to_utf8(u, out);
-  }
-  if (state & GDK_ALT_MASK) {
-    char alt[10];
-    alt[0] = '\x1b';
-    memcpy(alt + 1, out, n);
-    send(alt, n + 1);
-  } else {
-    send(out, n);
-  }
-  return TRUE;
+  if (keycode < 8 || keycode >= 256) return FALSE;
+  int action = key_down[keycode] ? 2 : 1; // a repeat of a key still down, else a press
+  key_down[keycode] = 1;
+  return terminal_key(GTK_EVENT_CONTROLLER(k), action, keycode, state);
+}
+
+static void on_key_released(GtkEventControllerKey *k, guint keyval, guint keycode, GdkModifierType state, gpointer data) {
+  (void)keyval;
+  (void)data;
+  if (keycode < 8 || keycode >= 256 || !key_down[keycode]) return; // an app key's release never reaches the program
+  key_down[keycode] = 0;
+  terminal_key(GTK_EVENT_CONTROLLER(k), 0, keycode, state);
 }
 
 // The mouse reports are encoded by libghostty (termcore.zig's tc_mouse): the program's own mode and coordinate
@@ -860,6 +879,47 @@ static void send_mouse(int action, int button, GdkModifierType state, double x, 
   tc_mouse(action, button, gh_mods(state), button != 0, (float)x, (float)y, (uint32_t)gtk_widget_get_width(area), (uint32_t)gtk_widget_get_height(area));
 }
 
+/* ---- links: a click on a web address opens it in the app's browser panel ---- */
+
+static void app_open_url(const char *url) {
+  if (host && host->abi >= 3 && host->app_open_url) host->app_open_url(url);
+}
+
+// A character a web address can hold: printable ASCII, and none of the marks that end one in running text.
+static int url_char(uint32_t cp) {
+  return cp > 0x20 && cp < 0x7f && !strchr("\"'<>()[]{}`\\|^", (int)cp);
+}
+
+// The http(s) address under the cell (col, row) of the visible screen, copied into `out`. 0 when there is none.
+// An address that wraps to the next line is not found: only the cells of one row are read.
+static int url_at(int col, int row, char *out, size_t cap) {
+  TcFrame f;
+  tc_snapshot(&f);
+  if (col < 0 || row < 0 || col >= f.cols || row >= f.rows) return 0;
+  const TcCell *line = f.cells + (size_t)row * f.cols;
+  if (!url_char(line[col].cp)) return 0; // the click is on a space or a mark: no address there
+  int left = col, right = col;
+  while (left > 0 && url_char(line[left - 1].cp)) left--;
+  while (right + 1 < f.cols && url_char(line[right + 1].cp)) right++;
+  size_t len = (size_t)(right - left + 1);
+  char token[2048];
+  if (len >= sizeof token) return 0;
+  for (size_t i = 0; i < len; i++) token[i] = (char)line[left + i].cp;
+  token[len] = 0;
+  // the address starts at its scheme: "see:https://..." and "(https://...)" both give the address
+  char *start = strstr(token, "https://");
+  if (!start) start = strstr(token, "http://");
+  if (!start) return 0;
+  size_t n = strlen(start);
+  while (n > 0 && strchr(".,;:!?", start[n - 1])) n--;
+  size_t scheme_len = (size_t)(strstr(start, "://") - start) + 3;
+  if (n <= scheme_len) return 0; // nothing after the scheme
+  if (n + 1 > cap) return 0;
+  memcpy(out, start, n);
+  out[n] = 0;
+  return 1;
+}
+
 static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
   (void)n;
   (void)data;
@@ -868,6 +928,14 @@ static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d
   ptr_y = y;
   int button = gh_button(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)));
   if (!button) return;
+  // a plain left click on an address opens it, and the click does not go on to the program (it may be a mouse UI)
+  GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g));
+  char url[2048];
+  if (button == 1 && !(state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_ALT_MASK)) &&
+      url_at((int)(x / cell_w), (int)(y / cell_h), url, sizeof url)) {
+    app_open_url(url);
+    return;
+  }
   pressed_button = button;
   send_mouse(0, button, gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g)), x, y);
 }
@@ -909,18 +977,59 @@ static void herdr_config_for_child(void) {
   if (access(cfg, R_OK) == 0) tc_set_herdr_config(strdup(cfg));
 }
 
+/* The herdr to run as the panel's default: the one bundled in bin/, else one on PATH. Returns 0 when there is none,
+ * so the panel falls back to the user's shell. `out` is "herdr" for the PATH case, which the child's execvp finds. */
+static int default_herdr(char *out, size_t cap) {
+  Dl_info info;
+  if (dladdr((void *)vibe_plugin_init, &info) && info.dli_fname) {
+    char lib[4096];
+    if (realpath(info.dli_fname, lib)) {
+      char *slash = strrchr(lib, '/');
+      if (slash) {
+        *slash = 0; // .../bin
+        char bundled[4096];
+        if (strlen(lib) + sizeof "/herdr" <= sizeof bundled) {
+          snprintf(bundled, sizeof bundled, "%s/herdr", lib);
+          if (access(bundled, X_OK) == 0 && strlen(bundled) < cap) {
+            snprintf(out, cap, "%s", bundled);
+            return 1;
+          }
+        }
+      }
+    }
+  }
+  const char *path = getenv("PATH");
+  if (!path) return 0;
+  char *copy = strdup(path);
+  if (!copy) return 0;
+  int found = 0;
+  for (char *dir = strtok(copy, ":"); dir && !found; dir = strtok(NULL, ":")) {
+    char candidate[4096];
+    if (snprintf(candidate, sizeof candidate, "%s/herdr", *dir ? dir : ".") >= (int)sizeof candidate) continue;
+    if (access(candidate, X_OK) == 0) found = 1;
+  }
+  free(copy);
+  if (found) snprintf(out, cap, "herdr");
+  return found;
+}
+
 /* ---- the API the app calls (termpane.zig) ---- */
 
 int vibe_panel_open(char **argv) {
   if (area) return 0;
   overlay = app_overlay();
   if (!overlay) return -1;
-  // no command (the plugin's default): the user's shell
-  char *shell_argv[2] = {NULL, NULL};
+  // no command (the plugin's default): herdr, the workspace manager, when it is found; else the user's shell
+  char *default_argv[2] = {NULL, NULL};
+  char herdr_cmd[4096];
   if (!argv || !argv[0]) {
-    const char *shell = getenv("SHELL");
-    shell_argv[0] = (char *)(shell && *shell ? shell : "/bin/sh");
-    argv = shell_argv;
+    if (default_herdr(herdr_cmd, sizeof herdr_cmd)) {
+      default_argv[0] = herdr_cmd;
+    } else {
+      const char *shell = getenv("SHELL");
+      default_argv[0] = (char *)(shell && *shell ? shell : "/bin/sh");
+    }
+    argv = default_argv;
   }
   int n = 0;
   while (argv[n]) n++;
@@ -951,6 +1060,7 @@ int vibe_panel_open(char **argv) {
   GtkEventController *key = gtk_event_controller_key_new();
   gtk_event_controller_key_set_im_context(GTK_EVENT_CONTROLLER_KEY(key), im);
   g_signal_connect(key, "key-pressed", G_CALLBACK(on_key), NULL);
+  g_signal_connect(key, "key-released", G_CALLBACK(on_key_released), NULL);
   gtk_widget_add_controller(area, key);
 
   GtkEventController *focus = gtk_event_controller_focus_new();

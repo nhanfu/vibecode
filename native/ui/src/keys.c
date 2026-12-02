@@ -26,17 +26,20 @@ static char g_pending[96]; /* the first press of a chord, canonical, or "" */
 
 /* The built-in rules. Later rules win over earlier ones, and the user's file comes after all of these. */
 static const struct { const char *key, *command, *when; } DEFAULTS[] = {
-    {"ctrl+shift+r", "reloadApp", ""},
+    {"ctrl+shift+p", "commandPalette", ""},
+    {"ctrl+shift+r", "noop", ""}, /* the focused panel takes it (the browser: reload without cache); reloadApp is in the palette */
     {"ctrl+shift+escape", "processTree", ""},
     {"f5", "noop", ""},
     {"ctrl+r", "noop", "!terminalFocus"},
     {"ctrl+k ctrl+t", "theme", ""},
+    {"ctrl+k ctrl+p", "toggleMenu", ""},
     {"ctrl+k ctrl+s", "keyboardShortcuts", ""},
     {"ctrl+shift+x", "viewPlugins", ""},
     {"f11", "fullscreen", ""},
-    {"escape", "fullscreen", "fullscreenOn"},
-    {"ctrl+shift+left", "miniAppPrev", ""},
-    {"ctrl+shift+right", "miniAppNext", ""},
+    {"alt+shift+left", "miniAppPrev", ""},
+    {"alt+shift+right", "miniAppNext", ""},
+    {"ctrl+k ctrl+d", "agentPane:claude", ""},
+    {"ctrl+k ctrl+v", "agentPaneDown:claude", ""},
     {"ctrl+k ctrl+l", "movePanelLeft", ""},
     {"ctrl+k ctrl+r", "movePanelRight", ""},
 };
@@ -334,6 +337,12 @@ KeyResult keys_press(int ctrl, int shift, int alt, const char *keyname, const Ke
     snprintf(name, sizeof name, "%s", keyname ? keyname : "");
     for (char *c = name; *c; c++) *c = (char)tolower((unsigned char)*c);
     if (!*name) return KEY_NONE;
+    /* a modifier on its own is not a key press: it must not end a chord that waits for its second key */
+    static const char *const MODIFIERS[] = {"control_l", "control_r", "shift_l", "shift_r", "alt_l", "alt_r",
+                                            "super_l", "super_r", "meta_l", "meta_r", "iso_level3_shift"};
+    for (size_t i = 0; i < sizeof MODIFIERS / sizeof MODIFIERS[0]; i++) {
+        if (!strcmp(name, MODIFIERS[i])) return KEY_NONE;
+    }
     char press[80];
     snprintf(press, sizeof press, "%s%s%s%s", ctrl ? "ctrl+" : "", shift ? "shift+" : "", alt ? "alt+" : "", alias(name));
 
@@ -428,27 +437,17 @@ int keys_parse_file(const char *text, KeyEntry *out, int max) {
     return n;
 }
 
-static void append_json_string(GString *out, const char *s) {
-    g_string_append_c(out, '"');
-    for (const char *p = s; *p; p++) {
-        if (*p == '"' || *p == '\\') g_string_append_printf(out, "\\%c", *p);
-        else if (*p == '\n') g_string_append(out, "\\n");
-        else g_string_append_c(out, *p);
-    }
-    g_string_append_c(out, '"');
-}
-
 /* The rules as keybindings.json text (plain JSON, one rule per line). Free with g_free. */
 char *keys_format_file(const KeyEntry *entries, int count) {
     GString *out = g_string_new("[\n");
     for (int i = 0; i < count; i++) {
         g_string_append(out, "  { \"key\": ");
-        append_json_string(out, entries[i].key);
+        json_append_string(out, entries[i].key);
         g_string_append(out, ", \"command\": ");
-        append_json_string(out, entries[i].command);
+        json_append_string(out, entries[i].command);
         if (entries[i].when[0]) {
             g_string_append(out, ", \"when\": ");
-            append_json_string(out, entries[i].when);
+            json_append_string(out, entries[i].when);
         }
         g_string_append(out, i + 1 < count ? " },\n" : " }\n");
     }
@@ -460,6 +459,13 @@ char *keys_format_file(const KeyEntry *entries, int count) {
 int keys_check_key(const char *text) {
     char key[96];
     return canon_key(text, key, sizeof key);
+}
+
+/* 1 when two key texts name the same key or chord ("Ctrl+Shift+P" and "ctrl+shift+p"), else 0. */
+int keys_same_key(const char *a, const char *b) {
+    char ca[96], cb[96];
+    if (!canon_key(a, ca, sizeof ca) || !canon_key(b, cb, sizeof cb)) return 0;
+    return !strcmp(ca, cb);
 }
 
 /* 1 when a `when` clause reads (an empty one always does), else 0. */

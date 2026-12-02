@@ -108,13 +108,13 @@ shopt -s nullglob
 engines=(src/engine_cef*.cc)
 shopt -u nullglob
 if ((${#engines[@]})); then
-  SOURCES=(src/plugin.c src/store.c "${engines[@]}")
+  SOURCES=(src/plugin.c src/pages.c src/dialogs.c src/tabshape.c src/control.c src/store.c src/engine_shims.cc src/engine_input.cc src/engine_view_client.cc "${engines[@]}")
 else
   echo "warning: no src/engine_cef*.cc yet; linking src/engine_stub.c (no page engine, no helper)" >&2
-  SOURCES=(src/plugin.c src/store.c src/engine_stub.c)
+  SOURCES=(src/plugin.c src/pages.c src/dialogs.c src/tabshape.c src/control.c src/store.c src/engine_stub.c)
 fi
 if [[ -f src/blocker.c ]]; then
-  SOURCES+=(src/blocker.c)
+  SOURCES+=(src/blocker.c src/blocker_glob.c src/blocker_parse.c)
 else
   echo "warning: src/blocker.c missing; building without the blocker" >&2
 fi
@@ -124,7 +124,7 @@ for src in "${SOURCES[@]}"; do compile "$src"; done
 # 4. The CEF subprocess executable: the helper's main plus the engine, linked to CEF. $ORIGIN finds libcef.so in bin/.
 if ((${#engines[@]})); then
   echo "Building bin/vibe-browser-helper"
-  g++ -std=c++20 -O2 -Wall -Wextra -Isrc -isystem "$CEF_DIR" $PKG_CFLAGS src/engine_helper.cc "${engines[@]}" \
+  g++ -std=c++20 -O2 -Wall -Wextra -Isrc -isystem "$CEF_DIR" $PKG_CFLAGS src/engine_helper.cc src/engine_shims.cc src/engine_input.cc src/engine_view_client.cc "${engines[@]}" \
     -o bin/vibe-browser-helper '-Wl,-rpath,$ORIGIN' "$CEF_WRAPPER" -L"$CEF_DIR/Release" -Wl,--no-as-needed -Wl,-rpath-link,"$CEF_DIR/Release" -lcef \
     -Wl,--as-needed $PKG_LIBS -lpthread
 else

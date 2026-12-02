@@ -53,6 +53,8 @@ int keys_parse_file(const char *text, KeyEntry *out, int max);
 char *keys_format_file(const KeyEntry *entries, int count);
 /* 1 when the key text is a key or chord that can be read; 1 when a `when` clause reads (empty reads). */
 int keys_check_key(const char *text);
+/* 1 when two key texts name the same key or chord, whatever their spelling. */
+int keys_same_key(const char *a, const char *b);
 int keys_check_when(const char *text);
 /* Every rule in force, defaults and the user's: how many, and rule i (user is 1 when it came from the file). */
 int keys_rule_count(void);

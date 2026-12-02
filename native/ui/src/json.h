@@ -5,6 +5,8 @@
 
 #include <stddef.h>
 
+typedef struct _GString GString;
+
 typedef enum { J_NULL, J_BOOL, J_NUMBER, J_STRING, J_ARRAY, J_OBJECT } JType;
 
 typedef struct JVal {
@@ -27,5 +29,7 @@ int json_bool(const JVal *object, const char *key, int fallback);
 double json_num(const JVal *object, const char *key, double fallback);
 /* The array of values (count in *n), or NULL. */
 const JVal *json_arr(const JVal *object, const char *key, size_t *n);
+/* Appends s to out as a JSON string, quotes included: quotes, backslashes and control characters are escaped. */
+void json_append_string(GString *out, const char *s);
 
 #endif
