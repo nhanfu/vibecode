@@ -52,14 +52,20 @@ pub fn build(b: *std.Build) void {
     });
     win_mod.addImport("ui_bridge", win_bridge);
     win_mod.addIncludePath(b.path("include"));
-    win_mod.addCSourceFiles(.{ .root = b.path("ui/win"), .files = &.{"win_ui.c"}, .flags = &.{ "-std=c11", "-Wall" } });
+    win_mod.addIncludePath(b.path("third_party/webview2/compat"));
+    win_mod.addIncludePath(b.path("third_party/webview2/include"));
+    win_mod.addCSourceFiles(.{ .root = b.path("ui/win"), .files = &.{ "win_ui.c", "win_webview.c" }, .flags = &.{ "-std=c11", "-Wall", "-Wno-unknown-pragmas" } });
     win_mod.linkSystemLibrary("user32", .{});
     win_mod.linkSystemLibrary("gdi32", .{});
     win_mod.linkSystemLibrary("comctl32", .{});
     const win_exe = b.addExecutable(.{ .name = "vibe-ui", .root_module = win_mod });
     win_exe.subsystem = .windows;
     const win_install = b.addInstallArtifact(win_exe, .{ .dest_dir = .{ .override = .{ .custom = "win" } } });
-    b.step("win-ui", "The Windows shell: zig-out/win/vibe-ui.exe (x86_64 Windows)").dependOn(&win_install.step);
+    // the WebView2 loader is loaded from the app's folder at run time
+    const win_loader = b.addInstallFile(b.path("third_party/webview2/WebView2Loader.dll"), "win/WebView2Loader.dll");
+    const win_step = b.step("win-ui", "The Windows shell: zig-out/win/vibe-ui.exe (x86_64 Windows)");
+    win_step.dependOn(&win_install.step);
+    win_step.dependOn(&win_loader.step);
 
     // The command layer as a static library for iOS (arm64). The iOS app links zig-out/lib/libvibe_core.a and calls
     // the C API in include/vibe_core.h. Nothing is started or loaded at run time on iOS (see platform/process.zig).
