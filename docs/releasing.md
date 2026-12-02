@@ -49,3 +49,12 @@ the next run starts from the same registry.
 curl -fsSL https://github.com/nhanfu/vibecode/releases/latest/download/install.sh | sh          # prod
 curl -fsSL https://github.com/nhanfu/vibecode/releases/latest/download/install.sh | sh -s -- --beta  # the newest beta
 ```
+
+Windows (PowerShell) installs the Windows shell from the same release, with its SHA-256 checked. It has no plugins yet:
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command "irm https://github.com/nhanfu/vibecode/releases/latest/download/install.ps1 | iex"
+powershell -ExecutionPolicy Bypass -File install.ps1 -Beta   # the newest beta (from a downloaded install.ps1)
+```
+
+It goes to `%LOCALAPPDATA%\Programs\VIBE CODE` with a Start menu shortcut. Close the app before running it again.

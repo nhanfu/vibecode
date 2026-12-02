@@ -91,6 +91,7 @@ if [ "$PLUGINS_ONLY" -eq 0 ]; then
     APP_LINE="$(awk '
       function val(line, s) { s = line; sub(/^[^:]*: "/, "", s); sub(/",?$/, "", s); return s }
       /^  "app": \{/ { inapp = 1; next }
+      /^  \}/ { inapp = 0 }
       inapp && /^ *"url": "/ { url = val($0) }
       inapp && /^ *"sha256": "/ { sha = val($0) }
       inapp && /^ *"version": "/ { ver = val($0) }

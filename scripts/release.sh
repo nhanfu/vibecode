@@ -23,9 +23,11 @@
 # Every release also gets plugins/index.json (the registry) and scripts/install.sh, so the installer's URLs work.
 # plugins/index.json changes in this checkout: commit it with the tag's commit.
 #
-# Outputs (gitignored): dist/vibe-code-linux-x64.tar.gz and dist/plugins/<id>-<version>-linux-x64.tar.gz
+# Outputs (gitignored): dist/vibe-code-linux-x64.tar.gz, dist/vibe-code-windows-x64.zip and
+# dist/plugins/<id>-<version>-linux-x64.tar.gz
 #
-# Needs: zig 0.16, gcc, pkg-config, gtk4, webkitgtk-6.0 (app); tar, python3; gh, logged in (publishing).
+# Needs: zig 0.16, gcc, pkg-config, gtk4, webkitgtk-6.0 (Linux app); tar, python3; gh, logged in (publishing).
+# The Windows shell needs only zig 0.16 (it is cross-compiled).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -94,10 +96,29 @@ build_app() {
   sha256sum "$DIST/$name.tar.gz"
 }
 
-# The app's archive goes into the release, and the index's "app" entry points at it.
+# The Windows shell: vibe-ui.exe and WebView2Loader.dll, cross-compiled here (no Windows machine needed). It has no
+# plugins yet (they are built for Linux), so its archive is the shell alone; it is listed as the index's "app_windows".
+build_app_windows() {
+  local out="$DIST/vibe-code-windows-x64" zip="$DIST/vibe-code-windows-x64.zip"
+  log "building the Windows shell into $out"
+  rm -rf "$out" "$zip"
+  (cd "$NATIVE" && zig build win-ui -Doptimize=ReleaseFast -p "$out")
+  python3 - "$out/win" "$zip" <<'PY'
+import os, sys, zipfile
+src, dst = sys.argv[1:3]
+with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+    for name in ("vibe-ui.exe", "WebView2Loader.dll"):
+        z.write(os.path.join(src, name), name)
+PY
+  log "app (Windows): $zip"
+  sha256sum "$zip"
+}
+
+# The app's archives go into the release: the index's "app" entry (Linux) and "app_windows" point at them.
 add_app() {
-  local version archive sha url base
+  local version archive sha url base zip wsha wurl
   build_app
+  build_app_windows
   version="$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' "$NATIVE/build.zig.zon" | head -1)"
   base="${TAG%-beta.*}"
   if [ "$PUBLISH" -eq 1 ] && [ "$base" != "v$version" ]; then
@@ -106,15 +127,19 @@ add_app() {
   archive="$DIST/vibe-code-linux-x64.tar.gz"
   sha="$(sha256sum "$archive" | cut -d' ' -f1)"
   url="https://github.com/$REPO/releases/download/$TAG/vibe-code-linux-x64.tar.gz"
+  zip="$DIST/vibe-code-windows-x64.zip"
+  wsha="$(sha256sum "$zip" | cut -d' ' -f1)"
+  wurl="https://github.com/$REPO/releases/download/$TAG/vibe-code-windows-x64.zip"
   if [ "$PUBLISH" -eq 1 ]; then
-    python3 - "$PLUGINS/index.json" "$version" "$url" "$sha" <<'PY'
+    python3 - "$PLUGINS/index.json" "$version" "$url" "$sha" "$wurl" "$wsha" <<'PY'
 import json, sys
-path, version, url, sha = sys.argv[1:5]
+path, version, url, sha, wurl, wsha = sys.argv[1:7]
 index = json.load(open(path))
 index["app"] = {"version": version, "url": url, "sha256": sha}
+index["app_windows"] = {"version": version, "url": wurl, "sha256": wsha}
 open(path, "w").write(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
 PY
-    UPLOADS+=("$archive")
+    UPLOADS+=("$archive" "$zip")
   fi
 }
 
@@ -283,10 +308,10 @@ publish_release() {
     [ "$(prerelease)" -eq 1 ] && flags+=(--prerelease)
     log "creating release $TAG"
     gh release create "$TAG" -R "$REPO" --title "VIBE CODE $TAG" "${flags[@]}" \
-      --notes "VIBE CODE $TAG for Linux x86-64: the app, the plugins that changed, the registry (index.json) and the installer (install.sh)."
+      --notes "VIBE CODE $TAG: the app for Linux x86-64 and Windows x86-64, the plugins that changed (Linux), the registry (index.json) and the installers (install.sh, install.ps1)."
   fi
-  log "uploading ${#UPLOADS[@]} archive(s), index.json and install.sh to $TAG"
-  gh release upload "$TAG" "${UPLOADS[@]}" "$PLUGINS/index.json" "$ROOT/scripts/install.sh" -R "$REPO" --clobber
+  log "uploading ${#UPLOADS[@]} archive(s), index.json, install.sh and install.ps1 to $TAG"
+  gh release upload "$TAG" "${UPLOADS[@]}" "$PLUGINS/index.json" "$ROOT/scripts/install.sh" "$ROOT/scripts/install.ps1" -R "$REPO" --clobber
 }
 
 # ---------------------------------------------------------------- run
