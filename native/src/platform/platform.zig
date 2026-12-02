@@ -2,7 +2,8 @@
 //! asks for processes, memory and a few facts by these names; it never reads /proc or calls a platform API itself.
 //!
 //!   linux.zig        /proc, the process group, the page size
-//!   unsupported.zig  every other system for now: the calls fail with error.Unsupported (see the TODO there)
+//!   windows.zig      Toolhelp, process handles, GlobalMemoryStatusEx
+//!   unsupported.zig  macOS for now: the calls fail with error.Unsupported (see the TODO there)
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
@@ -19,6 +20,7 @@ pub const Error = types.Error;
 
 const impl = switch (builtin.os.tag) {
     .linux => @import("linux.zig"),
+    .windows => @import("windows.zig"),
     else => @import("unsupported.zig"),
 };
 

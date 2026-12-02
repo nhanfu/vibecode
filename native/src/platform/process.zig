@@ -71,11 +71,11 @@ pub fn read(io: std.Io, file: std.Io.File, buffer: []u8) usize {
 }
 
 test "a child's output is read from its pipe, then the stream ends" {
-    if (windows) return error.SkipZigTest;
     const io = std.testing.io;
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
-    var child = try spawn(io, &.{ "/bin/sh", "-c", "echo hello" }, ".", &env);
+    const argv: []const []const u8 = if (windows) &.{ "cmd", "/c", "echo hello" } else &.{ "/bin/sh", "-c", "echo hello" };
+    var child = try spawn(io, argv, ".", &env);
     var buffer: [64]u8 = undefined;
     var got: std.ArrayList(u8) = .empty;
     defer got.deinit(std.testing.allocator);
@@ -84,20 +84,21 @@ test "a child's output is read from its pipe, then the stream ends" {
         if (n == 0) break;
         try got.appendSlice(std.testing.allocator, buffer[0..n]);
     }
-    try std.testing.expectEqualStrings("hello\n", got.items);
+    try std.testing.expectEqualStrings("hello", std.mem.trim(u8, got.items, " \r\n"));
     _ = try child.wait(io);
 }
 
 test "killing a child stops it and its group" {
-    if (windows) return error.SkipZigTest;
     const io = std.testing.io;
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
-    var child = try spawn(io, &.{ "/bin/sleep", "30" }, ".", &env);
+    // a child that runs for about 30 seconds: `ping` waits between its packets on Windows
+    const argv: []const []const u8 = if (windows) &.{ "ping", "-n", "30", "127.0.0.1" } else &.{ "/bin/sleep", "30" };
+    var child = try spawn(io, argv, ".", &env);
     kill(child.id.?);
-    const term = try child.wait(io);
-    switch (term) {
-        .signal => {},
-        else => return error.TestUnexpectedResult,
+    // killed: a signal on POSIX, a non-zero exit code on Windows (TerminateProcess)
+    switch (try child.wait(io)) {
+        .exited => |code| try std.testing.expect(code != 0),
+        else => {},
     }
 }
