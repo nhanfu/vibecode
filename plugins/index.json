@@ -45,12 +45,12 @@
         {
           "id": "adblock",
           "name": "Ad blocker",
-          "version": "0.1.0",
+          "version": "0.1.1",
           "description": "Ad and tracker blocking for the Browser: EasyList, EasyPrivacy and uBlock Origin filters, converted to WebKit rules (data only, no program)",
           "license": "GPL-3.0 and CC BY-SA 3.0 (the filter lists, see README.md)",
           "homepage": "https://easylist.to",
-          "url": "https://github.com/nhanfu/vibecode/releases/download/adblock-v0.1.0/adblock-0.1.0-linux-x64.tar.gz",
-          "sha256": "0c6c6b9e0322b8203286588dafdc6cb866fd7f5acd7b703ff4f0c3211a3fe7e8",
+          "url": "https://github.com/nhanfu/vibecode/releases/download/adblock-v0.1.1/adblock-0.1.1-linux-x64.tar.gz",
+          "sha256": "a4376ea2a426598b776366fb2a71fcb9ca01f3b08ee5db329d403ded0aa967b0",
           "minAppVersion": "0.2.0",
           "platforms": [
             "linux"
