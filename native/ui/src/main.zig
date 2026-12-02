@@ -11,6 +11,7 @@ comptime {
 extern fn vibe_ui_main(argc: c_int, argv: ?[*][*:0]u8) c_int;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
+    bridge.setEnviron(init.environ);
     // `vibe-ui --install-plugins`: the shell installs the plugins of its registry, then exits (no window)
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip();

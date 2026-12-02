@@ -42,6 +42,11 @@ export fn vibe_ui_init() void {
     cmd.gpa = std.heap.c_allocator;
 }
 
+/// The app's environment, as the process started with it. The entry point calls this first.
+pub fn setEnviron(environ: std.process.Environ) void {
+    cmd.environ = environ;
+}
+
 /// `vibe-ui --install-plugins`: installs the registry's plugins without a window. Returns the exit code (0 when all
 /// installed, 1 when one failed).
 pub fn installPluginsCli() u8 {

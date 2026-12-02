@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const cmd = @import("root.zig");
+const platform = @import("../platform/platform.zig");
 const plugins = @import("plugins.zig");
 const registry = @import("registry.zig");
 const settings = @import("settings.zig");
@@ -72,7 +73,7 @@ pub fn openUrlInPanel(id: []const u8, url: [*:0]const u8) c_int {
 }
 
 const Loaded = struct {
-    lib: std.DynLib,
+    lib: platform.dynlib.Library,
     open: OpenFn,
     frame: FrameFn,
 };
@@ -104,7 +105,7 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
     const path = (try plugins.nativeLibrary(a, id)) orelse return error.NotNative;
     const abi = (try plugins.nativeAbi(a, id)) orelse return error.NotNative;
     const path_z = try a.dupeSentinel(u8, path, 0);
-    var lib = try std.DynLib.open(path_z);
+    var lib = try platform.dynlib.Library.open(path_z);
     errdefer lib.close();
     const init = lib.lookup(InitFn, "vibe_plugin_init") orelse return error.MissingSymbol;
     const open_fn = lib.lookup(OpenFn, "vibe_panel_open") orelse return error.MissingSymbol;

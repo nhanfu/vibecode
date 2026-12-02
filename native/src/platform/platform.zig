@@ -7,6 +7,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
 
+/// Starting, reading and stopping child processes (sidecars).
+pub const process = @import("process.zig");
+/// Loading the libraries of native plugins.
+pub const dynlib = @import("dynlib.zig");
+
 pub const Proc = types.Proc;
 pub const Detail = types.Detail;
 pub const max_processes = types.max_processes;

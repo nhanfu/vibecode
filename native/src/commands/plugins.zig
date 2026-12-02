@@ -11,17 +11,10 @@
 //! opens them); the MCP servers plugins bring are not handed to chats yet.
 
 const std = @import("std");
-const linux = std.os.linux;
 const cmd = @import("root.zig");
 const platform = @import("../platform/platform.zig");
 
 const Allocator = std.mem.Allocator;
-
-extern "c" fn fork() c_int;
-extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
-extern "c" fn setsid() c_int;
-extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
-extern "c" fn close(fd: c_int) c_int;
 
 /// The app's version, for `minAppVersion` checks (src-tauri/Cargo.toml).
 const app_version = "0.2.0";
@@ -378,6 +371,9 @@ const Running = struct {
     port: u16,
     token: []const u8,
     pid: c_int,
+    /// the child's identity for killing it (its pid on POSIX, its handle on Windows)
+    child: platform.process.Id,
+    /// set by the waiter thread when the sidecar exits
     exited: ?u32 = null,
 };
 
@@ -418,15 +414,15 @@ fn logLine(id: []const u8, line: []const u8) void {
 
 /// Copies a sidecar's output (one of its pipes) into its log until the pipe closes.
 /// `id` is owned by the thread: it outlives the request that started the sidecar, and is freed here.
-fn pump(id: []const u8, fd: c_int) void {
+fn pump(id: []const u8, file: std.Io.File) void {
     defer cmd.gpa.free(id);
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(cmd.gpa);
     var buffer: [4096]u8 = undefined;
     while (true) {
-        const n = std.c.read(fd, &buffer, buffer.len);
-        if (n <= 0) break;
-        pending.appendSlice(cmd.gpa, buffer[0..@intCast(n)]) catch break;
+        const n = platform.process.read(cmd.io, file, &buffer);
+        if (n == 0) break;
+        pending.appendSlice(cmd.gpa, buffer[0..n]) catch break;
         while (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl| {
             logLine(id, pending.items[0..nl]);
             const rest = pending.items[nl + 1 ..];
@@ -435,7 +431,7 @@ fn pump(id: []const u8, fd: c_int) void {
         }
     }
     if (pending.items.len > 0) logLine(id, pending.items);
-    _ = close(fd);
+    file.close(cmd.io);
 }
 
 fn stateKnown(id: []const u8) ?Running {
@@ -476,24 +472,28 @@ pub fn sidecarPids(a: Allocator) ![]SidecarPid {
     return out;
 }
 
-fn killGroup(pid: c_int) void {
-    _ = std.c.kill(-pid, .KILL);
-    _ = std.c.kill(pid, .KILL);
-}
-
-/// Reaps a sidecar that already exited; returns its status when it did.
-fn reapExited(id: []const u8) ?u32 {
+/// Waits for a sidecar to exit on its own thread, then records its exit code for the plugin (if it is still
+/// running). The thread owns the child: it frees it when the sidecar is gone.
+fn waitExit(child: *std.process.Child, pid: c_int) void {
+    defer cmd.gpa.destroy(child);
+    const term = child.wait(cmd.io) catch return;
+    const code: u32 = switch (term) {
+        .exited => |c| c,
+        else => 1,
+    };
     state_mutex.lockUncancelable(cmd.io);
     defer state_mutex.unlock(cmd.io);
     for (running.items) |*r| {
-        if (!std.mem.eql(u8, r.id, id)) continue;
-        if (r.exited) |code| return code;
-        var status: c_int = 0;
-        const rc = std.c.waitpid(r.pid, &status, std.c.W.NOHANG);
-        if (rc == r.pid) {
-            r.exited = @intCast(status);
-            return r.exited;
-        }
+        if (r.pid == pid) r.exited = code;
+    }
+}
+
+/// The exit code of a sidecar that has exited (its waiter recorded it); null while it runs.
+fn reapExited(id: []const u8) ?u32 {
+    state_mutex.lockUncancelable(cmd.io);
+    defer state_mutex.unlock(cmd.io);
+    for (running.items) |r| {
+        if (std.mem.eql(u8, r.id, id)) return r.exited;
     }
     return null;
 }
@@ -503,9 +503,7 @@ fn stopSidecar(id: []const u8) bool {
     const removed = removeRunning(id);
     state_mutex.unlock(cmd.io);
     const r = removed orelse return false;
-    killGroup(r.pid);
-    var status: c_int = 0;
-    _ = std.c.waitpid(r.pid, &status, 0);
+    platform.process.kill(r.child);
     removePidfile(id);
     logLine(id, "[stopped]");
     return true;
@@ -541,9 +539,7 @@ pub fn stopAll() void {
     while (running.pop()) |r| stopped.append(cmd.gpa, r) catch {};
     state_mutex.unlock(cmd.io);
     for (stopped.items) |r| {
-        killGroup(r.pid);
-        var status: c_int = 0;
-        _ = std.c.waitpid(r.pid, &status, 0);
+        platform.process.kill(r.child);
         removePidfile(r.id);
     }
 }
@@ -552,6 +548,8 @@ pub fn stopAll() void {
 /// before any start. Its process group is found by the pid in the pidfile, even when the program itself
 /// already exited (its children keep the group). Only when a member still runs the same program.
 pub fn warmUp() void {
+    // without a way to list processes (or with groups Windows does not have) an orphan cannot be found: nothing to do
+    if (!platform.process.can_scan_orphans) return;
     var arena = std.heap.ArenaAllocator.init(cmd.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -573,7 +571,7 @@ pub fn warmUp() void {
             const pid = std.fmt.parseInt(c_int, std.mem.trim(u8, lines.next() orelse continue, " \r"), 10) catch continue;
             const program = lines.next() orelse continue;
             if (!groupRunsProgram(a, pid, program)) continue;
-            killGroup(pid);
+            platform.process.killGroup(pid);
             logLine(p.manifest.id, "[stopped] a sidecar left by the previous run");
         }
     }
@@ -592,28 +590,24 @@ fn groupRunsProgram(a: Allocator, pgid: c_int, program: []const u8) bool {
 }
 
 /// Free localhost port (bound once, then released).
+/// A free port on this machine's loopback: the system picks one, which is then released.
 fn freePort() !u16 {
-    const fd = socket(2, 1, 0);
-    if (fd < 0) return error.SocketFailed;
-    defer _ = close(fd);
-    var addr = std.posix.sockaddr.in{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-    if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) != 0) return error.BindFailed;
-    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    if (std.c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.BindFailed;
-    return std.mem.bigToNative(u16, addr.port);
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(cmd.io, .{});
+    defer server.deinit(cmd.io);
+    return server.socket.address.getPort();
 }
 
 fn portFree(port: u16) bool {
-    const fd = socket(2, 1, 0);
-    if (fd < 0) return false;
-    defer _ = close(fd);
-    var addr = std.posix.sockaddr.in{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-    return std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) == 0;
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    var server = address.listen(cmd.io, .{}) catch return false;
+    server.deinit(cmd.io);
+    return true;
 }
 
 fn randomToken(a: Allocator) ![]const u8 {
     var bytes: [24]u8 = undefined;
-    _ = linux.getrandom(&bytes, bytes.len, 0);
+    try cmd.io.randomSecure(&bytes);
     const out = try a.alloc(u8, bytes.len * 2);
     for (bytes, 0..) |b, i| _ = std.fmt.bufPrint(out[i * 2 .. i * 2 + 2], "{x:0>2}", .{b}) catch unreachable;
     return out;
@@ -660,84 +654,53 @@ fn fill(a: Allocator, text: []const u8, port: u16, token: []const u8, dir: []con
     return std.mem.replaceOwned(u8, a, out, "{data}", data);
 }
 
-fn cString(a: Allocator, text: []const u8) ![:0]const u8 {
-    return a.dupeSentinel(u8, text, 0);
+/// The sidecar's program and its arguments; the arguments are filled with the port, token and dirs.
+fn sidecarArgv(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) ![]const []const u8 {
+    const side = p.manifest.sidecar.?;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(a, program);
+    for (side.args) |arg| try argv.append(a, try fill(a, arg, port, token, p.dir, data));
+    return argv.items;
 }
 
-/// Starts the sidecar's program in its own process group, with its output on two pipes.
-/// The child dies with the app (PR_SET_PDEATHSIG) and cannot outlive a crash of this process.
-/// The program and its arguments, as a NULL-ended C array; the arguments are filled with the port, token and dirs.
-fn sidecarArgv(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) ![*:null]const ?[*:0]const u8 {
+/// The app's environment, with the variables the plugin's manifest sets replaced by their values.
+fn sidecarEnv(a: Allocator, p: Plugin, port: u16, token: []const u8, data: []const u8) !*std.process.Environ.Map {
     const side = p.manifest.sidecar.?;
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    try argv.append(a, (try cString(a, program)).ptr);
-    for (side.args) |arg| try argv.append(a, (try cString(a, try fill(a, arg, port, token, p.dir, data))).ptr);
-    try argv.append(a, null);
-    return @ptrCast((try argv.toOwnedSlice(a)).ptr);
-}
-
-/// The app's environment, minus the variables the plugin's manifest sets, plus those it sets (as NULL-ended C array).
-fn sidecarEnv(a: Allocator, p: Plugin, port: u16, token: []const u8, data: []const u8) ![*:null]const ?[*:0]const u8 {
-    const side = p.manifest.sidecar.?;
-    var envp: std.ArrayList(?[*:0]const u8) = .empty;
-    const env = std.c.environ;
-    var i: usize = 0;
-    while (env[i]) |entry| : (i += 1) {
-        const text = std.mem.span(entry);
-        var skip = false;
-        if (side.env == .object) {
-            for (side.env.object.keys()) |k| {
-                if (std.mem.startsWith(u8, text, k) and text.len > k.len and text[k.len] == '=') skip = true;
-            }
-        }
-        if (!skip) try envp.append(a, (try a.dupeSentinel(u8, text, 0)).ptr);
-    }
+    const map = try a.create(std.process.Environ.Map);
+    map.* = try std.process.Environ.createMap(cmd.environ, a);
     if (side.env == .object) {
         for (side.env.object.keys(), side.env.object.values()) |k, v| {
             if (v != .string) continue;
-            const value = try fill(a, v.string, port, token, p.dir, data);
-            try envp.append(a, (try cString(a, try std.fmt.allocPrint(a, "{s}={s}", .{ k, value }))).ptr);
+            try map.put(k, try fill(a, v.string, port, token, p.dir, data));
         }
     }
-    try envp.append(a, null);
-    return @ptrCast((try envp.toOwnedSlice(a)).ptr);
+    return map;
 }
 
-fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) !c_int {
-    const argv_z = try sidecarArgv(a, p, program, port, token, data);
-    const envp_z = try sidecarEnv(a, p, port, token, data);
-    var out_pipe: [2]c_int = undefined;
-    var err_pipe: [2]c_int = undefined;
-    if (std.c.pipe(&out_pipe) != 0 or std.c.pipe(&err_pipe) != 0) return error.PipeFailed;
-    const dir_z = try cString(a, p.dir);
-    const program_z = try cString(a, program);
-    const pid = fork();
-    if (pid < 0) return error.ForkFailed;
-    if (pid > 0) {
-        const pidfile = try std.fmt.allocPrint(a, "{s}/sidecar-{d}.pid", .{ data, platform.selfPid() });
-        const text = try std.fmt.allocPrint(a, "{d}\n{s}", .{ pid, program });
-        std.Io.Dir.cwd().writeFile(cmd.io, .{ .sub_path = pidfile, .data = text }) catch {};
-    }
-    if (pid == 0) {
-        _ = std.c.setpgid(0, 0);
-        _ = linux.prctl(1, 9, 0, 0, 0); // PR_SET_PDEATHSIG, SIGKILL
-        _ = std.c.dup2(out_pipe[1], 1);
-        _ = std.c.dup2(err_pipe[1], 2);
-        _ = std.c.chdir(dir_z.ptr);
-        _ = std.c.execve(program_z.ptr, @ptrCast(argv_z), @ptrCast(envp_z));
-        std.c._exit(127);
-    }
-    _ = close(out_pipe[1]);
-    _ = close(err_pipe[1]);
-    try pumpOutput(p.manifest.id, out_pipe[0]);
-    try pumpOutput(p.manifest.id, err_pipe[0]);
-    return pid;
+/// A started sidecar: its pid (for the pidfile), its identity for killing it, and the child (its waiter owns it).
+const Spawned = struct { pid: c_int, id: platform.process.Id, child: *std.process.Child };
+
+/// Starts the sidecar's program in its own process group, with its output on two pipes read into its log.
+fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) !Spawned {
+    const argv = try sidecarArgv(a, p, program, port, token, data);
+    const env = try sidecarEnv(a, p, port, token, data);
+    const child = try platform.process.spawn(cmd.io, argv, p.dir, env);
+    const id = child.id.?;
+    const pid: c_int = @intCast(platform.process.pidOf(id));
+    const pidfile = try std.fmt.allocPrint(a, "{s}/sidecar-{d}.pid", .{ data, platform.selfPid() });
+    const text = try std.fmt.allocPrint(a, "{d}\n{s}", .{ pid, program });
+    std.Io.Dir.cwd().writeFile(cmd.io, .{ .sub_path = pidfile, .data = text }) catch {};
+    const box = try cmd.gpa.create(std.process.Child);
+    box.* = child;
+    try pumpOutput(p.manifest.id, child.stdout.?);
+    try pumpOutput(p.manifest.id, child.stderr.?);
+    return .{ .pid = pid, .id = id, .child = box };
 }
 
 /// Reads one of a sidecar's output pipes on its own thread, into the plugin's log.
-fn pumpOutput(id: []const u8, fd: c_int) !void {
+fn pumpOutput(id: []const u8, file: std.Io.File) !void {
     const owned = try cmd.gpa.dupe(u8, id);
-    const thread = try std.Thread.spawn(.{}, pump, .{ owned, fd });
+    const thread = try std.Thread.spawn(.{}, pump, .{ owned, file });
     thread.detach();
 }
 
@@ -783,11 +746,14 @@ fn ensure(a: Allocator, p: Plugin) !struct { port: u16, token: []const u8 } {
     try std.Io.Dir.cwd().createDirPath(cmd.io, data);
     const ep = try endpoint(a, data);
     logLine(p.manifest.id, try std.fmt.allocPrint(a, "[start] {s} on port {d}", .{ program, ep.port }));
-    const pid = try spawnSidecar(a, p, program, ep.port, ep.token, data);
+    const spawned = try spawnSidecar(a, p, program, ep.port, ep.token, data);
 
     state_mutex.lockUncancelable(cmd.io);
-    try running.append(cmd.gpa, .{ .id = try cmd.gpa.dupe(u8, p.manifest.id), .port = ep.port, .token = try cmd.gpa.dupe(u8, ep.token), .pid = pid });
+    try running.append(cmd.gpa, .{ .id = try cmd.gpa.dupe(u8, p.manifest.id), .port = ep.port, .token = try cmd.gpa.dupe(u8, ep.token), .pid = spawned.pid, .child = spawned.id });
     state_mutex.unlock(cmd.io);
+    // the waiter starts once the sidecar is listed, so its exit is never missed
+    const waiter = try std.Thread.spawn(.{}, waitExit, .{ spawned.child, spawned.pid });
+    waiter.detach();
 
     var attempt: usize = 0;
     while (attempt < 100) : (attempt += 1) {

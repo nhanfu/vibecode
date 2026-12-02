@@ -12,6 +12,8 @@ pub const Command = struct {
 
 pub var io: std.Io = undefined;
 pub var gpa: std.mem.Allocator = undefined;
+/// The app's environment, from the process start (set by the entry point before anything runs).
+pub var environ: std.process.Environ = .empty;
 
 /// Decodes the request payload into `T`, with strings allocated in `a` (the handler's arena).
 pub fn args(comptime T: type, a: std.mem.Allocator, invocation: Invocation) !T {

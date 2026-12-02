@@ -1,6 +1,7 @@
 //! Small app-level commands: settings, opening a link in the desktop's browser, relaunching the app.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const cmd = @import("root.zig");
 const settings = @import("settings.zig");
 const native_plugins = @import("native_plugins.zig");
@@ -52,7 +53,9 @@ pub fn appRelaunch(_: cmd.Invocation, output: []u8) ![]const u8 {
     defer arena.deinit();
     const a = arena.allocator();
     const exe = std.process.executablePathAlloc(cmd.io, a) catch |err| return cmd.fail(output, @errorName(err));
-    _ = std.process.spawn(cmd.io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 1; exec \"$0\"", exe } }) catch |err| return cmd.fail(output, @errorName(err));
+    // POSIX: a shell waits a second, so the old window is gone before the new one starts; Windows starts it directly
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{exe} else &.{ "/bin/sh", "-c", "sleep 1; exec \"$0\"", exe };
+    _ = std.process.spawn(cmd.io, .{ .argv = argv }) catch |err| return cmd.fail(output, @errorName(err));
     std.process.exit(0);
 }
 
