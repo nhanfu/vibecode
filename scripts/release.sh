@@ -84,7 +84,10 @@ build_app() {
   log "building the app $version (ReleaseFast) into $out"
   (cd "$NATIVE" && zig build test >/dev/null)
   rm -rf "$out"
-  (cd "$NATIVE" && zig build -Doptimize=ReleaseFast -p "$out")
+  # A portable CPU level, not the build machine's: the default is "native", and a binary built on a CI runner can use
+  # instructions that a user's CPU lacks (it died with "Illegal instruction"). x86_64_v2: SSE4.2 and POPCNT, any x86-64
+  # CPU since 2009.
+  (cd "$NATIVE" && zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v2 -p "$out")
   cp "$ROOT/resources/icon.png" "$out/vibe-code.png"
   tar -czf "$DIST/$name.tar.gz" -C "$out" bin vibe-code.png
   log "app: $DIST/$name.tar.gz"
