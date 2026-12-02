@@ -220,6 +220,8 @@ publish_plugin() {
   fi
 
   update_index "$id" "$url" "$sha"
+  # the registry is a release asset too: the app reads releases/latest/download/index.json
+  gh release upload "$tag" "$PLUGINS/index.json" -R "$REPO" --clobber
 }
 
 # Adds or replaces the plugin's entry in plugins/index.json (the registry the app's Browse list reads). A plugin with a

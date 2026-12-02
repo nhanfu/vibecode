@@ -26,7 +26,8 @@ extern "c" fn close(fd: c_int) c_int;
 const app_version = "0.2.0";
 const max_download_bytes: u64 = 600 * 1024 * 1024;
 const log_lines_kept: usize = 1000;
-const default_registry = "https://raw.githubusercontent.com/nhanfu/vibecode/master/plugins/index.json";
+/// The registry rides on the newest release: scripts/release.sh uploads plugins/index.json to every release it makes.
+const default_registry = "https://github.com/nhanfu/vibecode/releases/latest/download/index.json";
 
 const PanelSpec = struct {
     title: []const u8,

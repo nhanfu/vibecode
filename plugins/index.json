@@ -57,6 +57,20 @@
           ]
         }
       ]
+    },
+    {
+      "id": "ghostty",
+      "name": "Ghostty terminal",
+      "version": "0.1.0",
+      "description": "A terminal in a panel: the user's shell on a PTY, drawn with the Ghostty engine (libghostty-vt, MIT), with kitty graphics",
+      "license": "MIT",
+      "homepage": "https://github.com/ghostty-org/ghostty",
+      "url": "https://github.com/nhanfu/vibecode/releases/download/ghostty-v0.1.0/ghostty-0.1.0-linux-x64.tar.gz",
+      "sha256": "9042838de35f85775122df569eda3086a44c7e335bd5b88805f4e44a13c3c54b",
+      "minAppVersion": "0.2.0",
+      "platforms": [
+        "linux"
+      ]
     }
   ]
 }
