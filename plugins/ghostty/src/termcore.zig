@@ -2,13 +2,8 @@
 //! snapshot of the visible cells for the GTK side (main.c) to draw. No GTK here.
 
 const std = @import("std");
+const pty = @import("pty.zig");
 const c = @cImport({
-    @cInclude("pty.h");
-    @cInclude("sys/ioctl.h");
-    @cInclude("unistd.h");
-    @cInclude("stdlib.h");
-    @cInclude("string.h");
-    @cInclude("errno.h");
     @cInclude("ghostty/vt.h");
 });
 
@@ -39,7 +34,6 @@ var term: c.GhosttyTerminal = null;
 var render: c.GhosttyRenderState = null;
 var row_iter: c.GhosttyRenderStateRowIterator = null;
 var row_cells: c.GhosttyRenderStateRowCells = null;
-var master: c_int = -1;
 var cols: u16 = 0;
 var rows: u16 = 0;
 var cell_buf: []TcCell = &.{};
@@ -51,8 +45,6 @@ var cell_h_px: u32 = 0;
 var child_config: ?[*:0]const u8 = null;
 // the placement iterator, made once and refilled each frame
 var placement_iter: c.GhosttyKittyGraphicsPlacementIterator = null;
-
-extern var environ: [*c][*c]u8;
 
 // PNG decoding for kitty graphics, done by the panel (plugin.c with gdk-pixbuf): RGBA8 pixels, malloc'd.
 extern fn vibe_png_decode(data: [*c]const u8, len: usize, width: *u32, height: *u32) ?[*]u8;
@@ -92,28 +84,6 @@ fn resetCellBuffer() void {
     cell_buf = allocator.alloc(TcCell, @as(usize, cols) * rows) catch @panic("out of memory");
 }
 
-/// Drops every HERDR_* variable: inside a herdr pane they would make herdr refuse to start as a new instance.
-fn unsetHerdrEnv() void {
-    while (true) {
-        var found: ?[]const u8 = null;
-        var i: usize = 0;
-        while (environ[i] != null) : (i += 1) {
-            const entry = std.mem.span(environ[i]);
-            if (std.mem.startsWith(u8, entry, "HERDR_")) {
-                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse entry.len;
-                found = entry[0..eq];
-                break;
-            }
-        }
-        const name = found orelse return;
-        var buf: [256]u8 = undefined;
-        if (name.len >= buf.len) return;
-        @memcpy(buf[0..name.len], name);
-        buf[name.len] = 0;
-        _ = c.unsetenv(&buf);
-    }
-}
-
 /// Starts `argv` (NULL-terminated) on a new PTY of the given size. Returns 0 on success.
 pub export fn tc_start(cols_in: u16, rows_in: u16, argv: [*c][*c]u8) c_int {
     cols = cols_in;
@@ -140,44 +110,35 @@ pub export fn tc_start(cols_in: u16, rows_in: u16, argv: [*c][*c]u8) c_int {
     _ = c.ghostty_render_state_row_cells_new(null, &row_cells);
     resetCellBuffer();
 
-    var ws: c.struct_winsize = .{ .ws_row = rows, .ws_col = cols, .ws_xpixel = 0, .ws_ypixel = 0 };
-    const pid = c.forkpty(&master, null, null, &ws);
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        _ = c.setenv("TERM", "xterm-256color", 1);
-        unsetHerdrEnv();
-        // after the unset: it drops every HERDR_* variable, this one is the panel's own
-        if (child_config) |path| _ = c.setenv("HERDR_CONFIG_PATH", path, 1);
-        // the program starts in the home folder, as the herdr panel did
-        if (c.getenv("HOME")) |home| _ = c.chdir(home);
-        _ = c.execvp(argv[0], argv);
-        c._exit(127);
-    }
+    pty.start(cols, rows, argv, child_config) catch return -1;
     return 0;
 }
 
-/// The PTY's master side: the GTK main loop watches it for output.
+/// The PTY's master side: the GTK main loop watches it for output (-1 on Windows: see tc_set_notify).
 pub export fn tc_fd() c_int {
-    return master;
+    return pty.watchFd();
+}
+
+/// Windows: the function the reader thread calls when the child wrote something (from any thread: it should only post
+/// a message). Not needed on POSIX, where the GTK loop watches tc_fd.
+pub export fn tc_set_notify(f: ?*const fn () callconv(.c) void) void {
+    pty.setNotify(f);
 }
 
 /// Reads what the child wrote and feeds it to the terminal. Returns 1 when data came, 0 when nothing,
 /// -1 when the child has gone (its PTY closed).
 pub export fn tc_pump() c_int {
     var buf: [65536]u8 = undefined;
-    const n = c.read(master, &buf, buf.len);
+    const n = pty.poll(&buf);
     if (n > 0) {
         c.ghostty_terminal_vt_write(term, &buf, @intCast(n));
         return 1;
     }
-    if (n == 0) {
+    if (n < 0) {
         exited = true;
         return -1;
     }
-    const err = std.c._errno().*;
-    if (err == c.EAGAIN or err == c.EINTR) return 0;
-    exited = true;
-    return -1;
+    return 0;
 }
 
 pub export fn tc_exited() c_int {
@@ -186,20 +147,15 @@ pub export fn tc_exited() c_int {
 
 /// Bytes typed by the user go to the child; typing returns the view to the bottom, as terminals do.
 pub export fn tc_write(data: [*c]const u8, len: usize) void {
-    if (master < 0 or len == 0) return;
-    var off: usize = 0;
-    while (off < len) {
-        const n = c.write(master, data + off, len - off);
-        if (n <= 0) return;
-        off += @intCast(n);
-    }
+    if (len == 0) return;
+    pty.write(data[0..len]);
 }
 
 /// Pastes text into the program the way the terminal's paste does: framed in bracketed paste markers when the program
 /// asked for them (mode 2004), newlines turned into carriage returns otherwise, and the bytes that could inject
 /// commands removed. The text is changed in place (the caller owns it).
 pub export fn tc_paste(text: [*c]u8, len: usize) void {
-    if (master < 0 or len == 0) return;
+    if (!pty.isOpen() or len == 0) return;
     var mode = c.GhosttyTerminalModeConfig{ .mode = c.ghostty_mode_new(2004, false), .value = false };
     _ = c.ghostty_terminal_get(term, c.GHOSTTY_TERMINAL_DATA_MODE, &mode);
     const cap = len + 16; // the markers add 12 bytes; nothing else grows
@@ -226,13 +182,7 @@ pub export fn tc_resize(cols_in: u16, rows_in: u16) void {
     cols = cols_in;
     rows = rows_in;
     _ = c.ghostty_terminal_resize(term, cols, rows, cell_w_px, cell_h_px);
-    var ws: c.struct_winsize = .{
-        .ws_row = rows,
-        .ws_col = cols,
-        .ws_xpixel = @truncate(@as(u32, cols) * cell_w_px),
-        .ws_ypixel = @truncate(@as(u32, rows) * cell_h_px),
-    };
-    _ = c.ioctl(master, c.TIOCSWINSZ, &ws);
+    pty.resize(cols, rows, cell_w_px, cell_h_px);
     resetCellBuffer();
 }
 
@@ -250,7 +200,7 @@ pub export fn tc_scroll(delta: i32) void {
 /// action: 0 press, 1 release, 2 motion. button: 0 none, 1 left, 2 right, 3 middle, 4 wheel up, 5 wheel down.
 /// x, y: pixels from the panel's top-left; width, height: the panel's size in pixels.
 pub export fn tc_mouse(action: c_int, button: c_int, mods: u16, any_held: c_int, x: f32, y: f32, width: u32, height: u32) void {
-    if (term == null or master < 0) return;
+    if (term == null or !pty.isOpen()) return;
     var enc: c.GhosttyMouseEncoder = null;
     if (c.ghostty_mouse_encoder_new(null, &enc) != c.GHOSTTY_SUCCESS) return;
     defer c.ghostty_mouse_encoder_free(enc);
@@ -400,7 +350,7 @@ var key_event: c.GhosttyKeyEvent = null;
 /// modifier bits (shift 1, ctrl 2, alt 4, super 8) and the ones the text already used; utf8: the text the key makes
 /// (empty for none); unshifted: its codepoint without shift. Returns 1 when bytes went to the program, else 0.
 pub export fn tc_key(evdev: u32, action: c_int, mods: u16, consumed: u16, utf8: [*c]const u8, utf8_len: usize, unshifted: u32) c_int {
-    if (term == null or master < 0) return 0;
+    if (term == null or !pty.isOpen()) return 0;
     const key = keyFromEvdev(evdev) orelse return 0;
     if (key_encoder == null and c.ghostty_key_encoder_new(null, &key_encoder) != c.GHOSTTY_SUCCESS) return 0;
     if (key_event == null and c.ghostty_key_event_new(null, &key_event) != c.GHOSTTY_SUCCESS) return 0;

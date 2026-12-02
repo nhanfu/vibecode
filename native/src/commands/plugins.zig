@@ -11,6 +11,7 @@
 //! opens them); the MCP servers plugins bring are not handed to chats yet.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const cmd = @import("root.zig");
 const platform = @import("../platform/platform.zig");
 
@@ -52,6 +53,8 @@ const Sidecar = struct {
 /// path inside the plugin folder; `command` is the program its panel runs (empty: the user's shell).
 const NativeSpec = struct {
     library: []const u8,
+    /// the library on Windows, when it differs (a .dll); empty: `library` is used there too
+    library_windows: []const u8 = "",
     command: []const []const u8 = &.{},
     /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir), 3 (adds app_open_url), 4 (adds app_command). Older plugins keep working.
     abi: u32 = 1,
@@ -103,12 +106,28 @@ fn newer(a: []const u8, b: []const u8) bool {
     }
 }
 
+/// The platform names a plugin lists in plugin.json ("platforms") for this system; empty when there is none to match.
+fn systemName() []const u8 {
+    return switch (builtin.os.tag) {
+        .linux => "linux",
+        .windows => "windows",
+        else => "",
+    };
+}
+
 fn onThisSystem(platforms: []const []const u8) bool {
     if (platforms.len == 0) return true;
+    const this = systemName();
     for (platforms) |p| {
-        if (std.ascii.eqlIgnoreCase(p, "linux")) return true;
+        if (this.len > 0 and std.ascii.eqlIgnoreCase(p, this)) return true;
     }
     return false;
+}
+
+/// The native library for this system: the Windows one on Windows when the plugin names it.
+fn libraryFor(native: NativeSpec) []const u8 {
+    if (builtin.os.tag == .windows and native.library_windows.len > 0) return native.library_windows;
+    return native.library;
 }
 
 fn fileExists(path: []const u8) bool {
@@ -172,7 +191,7 @@ pub fn nativePlugins(a: Allocator) ![]const Plugin {
 pub fn nativeLibrary(a: Allocator, id: []const u8) !?[]const u8 {
     const p = (try find(a, id)) orelse return null;
     const native = p.manifest.native orelse return null;
-    return try std.fs.path.join(a, &.{ p.dir, native.library });
+    return try std.fs.path.join(a, &.{ p.dir, libraryFor(native) });
 }
 
 /// The native ABI version the plugin declares in plugin.json (null when it is not native).
@@ -197,7 +216,7 @@ fn dirExists(path: []const u8) bool {
 /// Why it cannot run here (null: ready).
 fn problem(a: Allocator, p: Plugin) !?[]const u8 {
     const m = p.manifest;
-    if (!onThisSystem(m.platforms)) return try std.fmt.allocPrint(a, "no build for linux", .{});
+    if (!onThisSystem(m.platforms)) return try std.fmt.allocPrint(a, "no build for {s}", .{@tagName(builtin.os.tag)});
     if (m.minAppVersion.len > 0 and newer(m.minAppVersion, app_version)) {
         return try std.fmt.allocPrint(a, "needs app {s} or newer (this is {s})", .{ m.minAppVersion, app_version });
     }
@@ -206,8 +225,8 @@ fn problem(a: Allocator, p: Plugin) !?[]const u8 {
     }
     if (m.native) |native| {
         if (native.abi < 1 or native.abi > 4) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1 to 4)", .{native.abi});
-        if (native.library.len == 0) return "its native library is not named";
-        if (!fileExists(try std.fs.path.join(a, &.{ p.dir, native.library }))) return "its native library is missing (not built)";
+        if (libraryFor(native).len == 0) return "its native library is not named";
+        if (!fileExists(try std.fs.path.join(a, &.{ p.dir, libraryFor(native) }))) return "its native library is missing (not built)";
     }
     return null;
 }

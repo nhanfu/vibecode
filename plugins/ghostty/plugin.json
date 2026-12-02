@@ -11,11 +11,13 @@
   },
   "native": {
     "library": "bin/libvibe-terminal.so",
+    "library_windows": "bin/vibe-terminal.dll",
     "command": [],
     "abi": 3
   },
   "minAppVersion": "0.2.0",
   "platforms": [
-    "linux"
+    "linux",
+    "windows"
   ]
 }

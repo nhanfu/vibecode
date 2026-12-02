@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,7 @@ static char g_panel_ids[MAX_PANELS][64];
 static char g_panel_titles[MAX_PANELS][128];
 static int g_panel_kinds[MAX_PANELS];
 static wchar_t g_stats_text[256];
+static int g_native_shown = -1; /* the native panel placed on the window (its index), or -1 */
 
 /* UTF-8 to a wide string in `out` (cut to `cap` characters). */
 static void to_wide(const char *utf8, wchar_t *out, int cap) {
@@ -104,12 +106,28 @@ static void refresh_stats(void) {
     show_status();
 }
 
-/* The web view takes the right part of the window, between the list and the status bar. */
+/* The window is the overlay native panels are children of (ABI: app_overlay). */
+static void *win_overlay(void) { return g_window; }
+
+/* A link a native panel clicks (a terminal's web address) opens in the default browser. */
+static void open_link(const char *url) {
+    wchar_t wide[2048];
+    to_wide(url, wide, 2048);
+    ShellExecuteW(g_window, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
+}
+
+/* The right part of the window, between the list and the status bar: where the chosen panel is shown. */
 static void layout(int width, int height) {
     MoveWindow(g_panels_list, 0, 0, LIST_WIDTH, height - STATUS_HEIGHT, TRUE);
     MoveWindow(g_status, 0, height - STATUS_HEIGHT, width, STATUS_HEIGHT, TRUE);
     RECT view = {LIST_WIDTH, 0, width, height - STATUS_HEIGHT};
     webview_place(view);
+    if (g_native_shown >= 0) vibe_plugin_native_frame(g_panel_ids[g_native_shown], LIST_WIDTH, 0, width - LIST_WIDTH, height - STATUS_HEIGHT, 1);
+}
+
+static void hide_native(void) {
+    if (g_native_shown >= 0) vibe_plugin_native_frame(g_panel_ids[g_native_shown], 0, 0, 0, 0, 0);
+    g_native_shown = -1;
 }
 
 /* Runs on a worker thread: asks the command layer for the panel's page (it may start the plugin's sidecar, which
@@ -127,14 +145,17 @@ static DWORD WINAPI page_worker(LPVOID arg) {
     return 0;
 }
 
-/* The panel chosen in the list: its page is shown, or a note says why it is not (native panels come later). */
+/* The panel chosen in the list: a web panel's page is shown in the web view, a native panel is placed on the window
+ * (the plugin draws it), and a panel that cannot open says why in the status bar. */
 static void select_panel(int index) {
     g_selected = index;
+    hide_native();
     if (index < 0 || index >= g_panel_count) {
         webview_hide();
         return;
     }
     if (g_panel_kinds[index] == 2) {
+        webview_hide();
         HANDLE thread = CreateThread(NULL, 0, page_worker, (LPVOID)(INT_PTR)index, 0, NULL);
         if (thread) CloseHandle(thread);
         return;
@@ -143,8 +164,16 @@ static void select_panel(int index) {
     wchar_t note[256];
     wchar_t title[160];
     to_wide(g_panel_titles[index], title, 160);
-    _snwprintf(note, 256, L"%s: native panels are not in the Windows shell yet", title);
-    SetWindowTextW(g_status, note);
+    if (vibe_plugin_native_open(g_panel_ids[index]) != 0) {
+        _snwprintf(note, 256, L"%s: the panel could not open on this system", title);
+        SetWindowTextW(g_status, note);
+        return;
+    }
+    g_native_shown = index;
+    RECT rc;
+    GetClientRect(g_window, &rc);
+    layout(rc.right - rc.left, rc.bottom - rc.top);
+    show_status();
 }
 
 /* The worker's answer: navigate when it is an address, else show the reason in the status bar. */
@@ -221,14 +250,24 @@ static int create_window(HINSTANCE instance) {
 }
 
 /* The shell's entry point. Returns the process exit code. */
-int vibe_win_main(int smoke) {
+int vibe_win_main(int smoke, const char *panel) {
     HINSTANCE instance = GetModuleHandleW(NULL);
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     vibe_ui_init();
+    vibe_ui_set_host(win_overlay, NULL);
+    vibe_ui_set_url_opener(open_link);
     if (create_window(instance) != 0) return 1;
     ShowWindow(g_window, SW_SHOW);
     UpdateWindow(g_window);
+    if (panel && panel[0]) {
+        for (int i = 0; i < g_panel_count; i++) {
+            if (strcmp(g_panel_ids[i], panel) != 0) continue;
+            SendMessageW(g_panels_list, LB_SETCURSEL, (WPARAM)i, 0);
+            select_panel(i);
+            break;
+        }
+    }
 
     if (smoke) {
         DWORD start = GetTickCount();

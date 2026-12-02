@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// A command's request: the JSON payload the caller passes (`null` when there is none).
 pub const Request = struct { payload: []const u8 = "null" };
@@ -30,8 +31,13 @@ pub fn json(output: []u8, value: anytype) ![]const u8 {
 }
 
 /// `<config>/TINJS Studio`, the folder the Tauri build used: `$STUDIO_USER_DATA`, else `$XDG_CONFIG_HOME` or `~/.config`.
+/// On Windows: `%LOCALAPPDATA%\TINJS Studio` (the program's own data, not roamed).
 pub fn userData(buffer: []u8) ![]const u8 {
     if (std.c.getenv("STUDIO_USER_DATA")) |raw| return std.mem.span(raw);
+    if (builtin.os.tag == .windows) {
+        const local = std.mem.span(std.c.getenv("LOCALAPPDATA") orelse return error.NoHome);
+        return std.fmt.bufPrint(buffer[0 .. buffer.len / 2], "{s}\\TINJS Studio", .{local});
+    }
     const base = if (std.c.getenv("XDG_CONFIG_HOME")) |raw|
         std.mem.span(raw)
     else blk: {

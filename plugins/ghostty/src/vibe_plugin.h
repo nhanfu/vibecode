@@ -9,6 +9,13 @@
 
 #define VIBE_NATIVE_ABI 3
 
+/* The entry points are exported from the library: on Windows the DLL's exports, elsewhere nothing to mark. */
+#ifdef _WIN32
+#define VIBE_API __declspec(dllexport)
+#else
+#define VIBE_API
+#endif
+
 typedef struct vibe_host {
   int abi;                                 /* the version this table was made for */
   void *(*app_overlay)(void);              /* the app window's GtkOverlay (a GtkWidget *) */
@@ -18,11 +25,11 @@ typedef struct vibe_host {
 } vibe_host;
 
 /* Called once, before anything else. Returns 0 on success. */
-int vibe_plugin_init(const vibe_host *host);
+VIBE_API int vibe_plugin_init(const vibe_host *host);
 /* Creates the panel's widget (hidden) and records the command to run in it; NULL-terminated argv, an empty
    command runs the user's shell. A second call keeps the first panel. Returns 0 on success. */
-int vibe_panel_open(char **argv);
+VIBE_API int vibe_panel_open(char **argv);
 /* Places the panel over the window at (x, y) with the size, in CSS pixels; hidden when not visible. */
-void vibe_panel_frame(double x, double y, double width, double height, int visible);
+VIBE_API void vibe_panel_frame(double x, double y, double width, double height, int visible);
 
 #endif

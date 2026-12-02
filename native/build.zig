@@ -58,6 +58,7 @@ pub fn build(b: *std.Build) void {
     win_mod.linkSystemLibrary("user32", .{});
     win_mod.linkSystemLibrary("gdi32", .{});
     win_mod.linkSystemLibrary("comctl32", .{});
+    win_mod.linkSystemLibrary("shell32", .{});
     const win_exe = b.addExecutable(.{ .name = "vibe-ui", .root_module = win_mod });
     win_exe.subsystem = .windows;
     const win_install = b.addInstallArtifact(win_exe, .{ .dest_dir = .{ .override = .{ .custom = "win" } } });
