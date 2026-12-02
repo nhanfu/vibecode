@@ -1,0 +1,59 @@
+# Checks the command layer on the three main systems: Linux, Windows and macOS. Runs on pushes to develop and master,
+# on pull requests, and as the first job of the release workflow (a tag is not published when this fails).
+#
+# What each system gets:
+#   Linux    the unit tests, the GTK app built (zig build), the cross-checks for Windows, macOS and iOS
+#   Windows  the unit tests (the process tests skip here until the Windows process table is written)
+#   macOS    the unit tests, and the iOS static library (zig build ios-core)
+name: ci
+
+on:
+  push:
+    branches: [develop, master]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Unit tests of the command layer
+        working-directory: native
+        run: zig build test
+
+      - name: Linux - build the GTK app
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc binutils pkg-config libgtk-4-dev libwebkitgtk-6.0-dev
+          cd native && zig build -Doptimize=ReleaseFast
+
+      - name: Linux - cross-check the core for Windows, macOS and iOS
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: native
+        run: |
+          zig build-lib src/ui_bridge.zig -target x86_64-windows -lc -fno-emit-bin
+          zig build-lib src/ui_bridge.zig -target aarch64-macos -lc -fno-emit-bin
+          zig build ios-core
+
+      - name: macOS - iOS static library
+        if: matrix.os == 'macos-latest'
+        working-directory: native
+        run: zig build ios-core

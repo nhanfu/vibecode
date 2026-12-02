@@ -11,7 +11,12 @@ permissions:
   contents: write
 
 jobs:
+  # Linux, Windows and macOS must pass (see ci.yml) before a tag is built and published
+  check:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: check
     # The browser's CEF runtime is built against glibc 2.43 (Ubuntu 26.04); the hosted ubuntu-24.04 runner has 2.39.
     # So the job runs inside the 26.04 image, on the runner host.
     runs-on: ubuntu-24.04
