@@ -213,10 +213,6 @@ const char* kCopyFrameScript =
     "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')){if(a.type==='password')return '';"
     "t=a.value.substring(a.selectionStart,a.selectionEnd);}else t=String(window.getSelection());"
     "return t?f+t:'';})()";
-const char* kCutScript =
-    "(function(){var a=document.activeElement;"
-    "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')){a.setRangeText('',a.selectionStart,a.selectionEnd,'end');"
-    "a.dispatchEvent(new Event('input',{bubbles:true}));return 1;}document.execCommand('delete');return 1;})()";
 
 // A copy asks every frame of the page: a selection can sit in an iframe, which the main frame's script cannot see.
 // The frame that has the focus (where the user selected) gives its text; a frame without the focus only when none
@@ -226,7 +222,17 @@ struct CopyJob {
   int waiting;
   bool done;
   char* fallback;
+  EngineView* view;
+  bool cut;  // a cut: once the text is copied, the page's own Delete removes the selection
 };
+
+// The selection is removed the way the user removes it: a Delete key press, which every editor handles (a field, a web
+// app's editor, one inside a shadow root). It is sent only after the copy has read the selection.
+void delete_selection(EngineView* v) {
+  if (g_live_views.count(v) == 0) return;
+  send_raw_key(v, GDK_KEY_Delete, 119, 0, true);
+  send_raw_key(v, GDK_KEY_Delete, 119, 0, false);
+}
 
 void on_copy_frame(void* user, const char* result, const char* error) {
   CopyJob* job = static_cast<CopyJob*>(user);
@@ -234,12 +240,16 @@ void on_copy_frame(void* user, const char* result, const char* error) {
     if (result[0] == 'F') {
       gdk_clipboard_set_text(job->clipboard, result + 1);
       job->done = true;
+      if (job->cut) delete_selection(job->view);
     } else if (!job->fallback) {
       job->fallback = g_strdup(result + 1);
     }
   }
   if (--job->waiting == 0) {
-    if (!job->done && job->fallback) gdk_clipboard_set_text(job->clipboard, job->fallback);
+    if (!job->done && job->fallback) {
+      gdk_clipboard_set_text(job->clipboard, job->fallback);
+      if (job->cut) delete_selection(job->view);
+    }
     g_free(job->fallback);
     g_object_unref(job->clipboard);
     delete job;
@@ -333,13 +343,12 @@ void clipboard_copy(EngineView* v, bool cut) {
     if (frame && frame->IsValid()) frames.push_back(frame);
   }
   if (!frames.empty()) {
-    CopyJob* job = new CopyJob{gtk_widget_get_clipboard(v->widget), static_cast<int>(frames.size()), false, nullptr};
+    CopyJob* job = new CopyJob{gtk_widget_get_clipboard(v->widget), static_cast<int>(frames.size()), false, nullptr, v, cut};
     g_object_ref(job->clipboard);
     for (CefRefPtr<CefFrame> frame : frames) {
       run_in_frame(v, frame, kCopyFrameScript, on_copy_frame, job);
     }
   }
-  if (cut) run_in_main(v, kCutScript, on_ignore_done, nullptr); // runs after the copy: the page keeps the order
 }
 
 // The views that exist now. A paste read is answered later, and its view may have been closed by then.
@@ -357,11 +366,18 @@ void on_paste_read(GObject* source, GAsyncResult* res, gpointer user) {
     g_free(text);
     return;
   }
+  // The focused element, looked into shadow roots (a web app's editor often sits in one: its host has the focus, not the
+  // editor). A field gets the text directly; an editor gets a paste event carrying it, which the editor reads as a paste
+  // (rich editors take it from there), and the text is inserted when the editor does not take the event itself.
   std::string script =
       "(function(t){var a=document.activeElement;"
-      "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')){var s=a.selectionStart,e=a.selectionEnd;"
+      "while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;"
+      "if(!a)return 0;"
+      "if(a.tagName==='INPUT'||a.tagName==='TEXTAREA'){var s=a.selectionStart,e=a.selectionEnd;"
       "a.setRangeText(t,s,e,'end');a.dispatchEvent(new Event('input',{bubbles:true}));return 1;}"
-      "if(a&&a.isContentEditable){document.execCommand('insertText',false,t);return 1;}return 0;})(" +
+      "if(a.isContentEditable){var dt=new DataTransfer();dt.setData('text/plain',t);"
+      "var ev=new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true});a.dispatchEvent(ev);"
+      "if(!ev.defaultPrevented)document.execCommand('insertText',false,t);return 1;}return 0;})(" +
       js_literal(text) + ")";
   g_free(text);
   run_in_main(v, script, on_ignore_done, nullptr);
