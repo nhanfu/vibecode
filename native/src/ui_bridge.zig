@@ -42,6 +42,17 @@ export fn vibe_ui_init() void {
     cmd.gpa = std.heap.c_allocator;
 }
 
+/// `vibe-ui --install-plugins`: installs the registry's plugins without a window. Returns the exit code (0 when all
+/// installed, 1 when one failed).
+pub fn installPluginsCli() u8 {
+    vibe_ui_init();
+    const failed = plugins.installFromRegistry(cmd.gpa) catch {
+        std.debug.print("install: could not install the plugins\n", .{});
+        return 1;
+    };
+    return if (failed == 0) 0 else 1;
+}
+
 fn copyTo(dst: []u8, src: []const u8) void {
     const n = @min(src.len, dst.len - 1);
     @memcpy(dst[0..n], src[0..n]);

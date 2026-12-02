@@ -1309,6 +1309,11 @@ const RegistryEntry = struct {
 };
 
 fn registryUrl(a: Allocator) ![]const u8 {
+    // VIBE_REGISTRY: another registry for this run (the installer's --beta uses the newest beta's index.json)
+    if (std.c.getenv("VIBE_REGISTRY")) |raw| {
+        const value = std.mem.trim(u8, std.mem.span(raw), " \t");
+        if (value.len > 0) return a.dupe(u8, value);
+    }
     const p = loadPrefs();
     if (prefsObject(p).get("registry")) |value| {
         if (value == .string and std.mem.trim(u8, value.string, " \t").len > 0) return a.dupe(u8, value.string);
@@ -1350,6 +1355,37 @@ pub fn registry(_: cmd.Invocation, output: []u8) ![]const u8 {
         }
     }
     return cmd.json(output, .{ .url = url, .entries = entries.items });
+}
+
+/// The shell's `--install-plugins`, run without a window: every plugin of the registry that fits this system is
+/// downloaded, checked against its sha256 and installed (the same `plugin_install` as the Plugins panel). Prints one
+/// line per plugin on stderr. Returns how many failed.
+pub fn installFromRegistry(a: Allocator) !u8 {
+    var answer_buf: [1024 * 1024]u8 = undefined;
+    const answer = try registry(.{ .request = .{ .payload = "{}" } }, &answer_buf);
+    const Listing = struct {
+        entries: []const struct { entry: RegistryEntry, compatible: bool } = &.{},
+        url: []const u8 = "",
+    };
+    const listing = std.json.parseFromSliceLeaky(Listing, a, answer, .{ .ignore_unknown_fields = true }) catch {
+        std.debug.print("install: the registry answer is not readable\n", .{});
+        return 1;
+    };
+    var failed: u8 = 0;
+    for (listing.entries) |item| {
+        const e = item.entry;
+        if (!item.compatible or e.url.len == 0) continue;
+        const payload = try std.json.Stringify.valueAlloc(a, .{ .source = e.url, .sha256 = e.sha256 }, .{});
+        var out: [4096]u8 = undefined;
+        const reply = try install(.{ .request = .{ .payload = payload } }, &out);
+        if (std.mem.indexOf(u8, reply, "\"__error\"") != null) {
+            failed += 1;
+            std.debug.print("install: {s} {s} failed: {s}\n", .{ e.id, e.version, reply });
+        } else {
+            std.debug.print("install: {s} {s} ok\n", .{ e.id, e.version });
+        }
+    }
+    return failed;
 }
 
 /// `{ set? }`: the registry address in use. A set value changes it; an empty one goes back to the default.
