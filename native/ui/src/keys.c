@@ -26,11 +26,8 @@ static char g_pending[96]; /* the first press of a chord, canonical, or "" */
 
 /* The built-in rules. Later rules win over earlier ones, and the user's file comes after all of these. */
 static const struct { const char *key, *command, *when; } DEFAULTS[] = {
-    {"ctrl+shift+p", "commandPalette", ""},
-    {"ctrl+shift+r", "noop", ""}, /* the focused panel takes it (the browser: reload without cache); reloadApp is in the palette */
+    {"ctrl+k ctrl+k", "commandPalette", ""},
     {"ctrl+shift+escape", "processTree", ""},
-    {"f5", "noop", ""},
-    {"ctrl+r", "noop", "!terminalFocus"},
     {"ctrl+k ctrl+t", "theme", ""},
     {"ctrl+k ctrl+p", "toggleMenu", ""},
     {"ctrl+k ctrl+s", "keyboardShortcuts", ""},

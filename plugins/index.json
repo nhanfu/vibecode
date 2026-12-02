@@ -27,6 +27,36 @@
       "platforms": [
         "linux"
       ]
+    },
+    {
+      "id": "browser",
+      "name": "Browser",
+      "version": "0.2.0",
+      "description": "Web browser in a panel, drawn by Chromium (CEF) off-screen into the app: tabs, history, bookmarks, ad and tracker blocking, private tabs, downloads",
+      "license": "MIT",
+      "homepage": "https://bitbucket.org/chromiumembedded/cef",
+      "url": "https://github.com/nhanfu/vibecode/releases/download/browser-v0.2.0/browser-0.2.0-linux-x64.tar.gz",
+      "sha256": "1a9f8e5c30b959aa4a7a546da001913a7594640b93b49b15b505e492bf4eee4c",
+      "minAppVersion": "0.2.0",
+      "platforms": [
+        "linux"
+      ],
+      "plugins": [
+        {
+          "id": "adblock",
+          "name": "Ad blocker",
+          "version": "0.1.0",
+          "description": "Ad and tracker blocking for the Browser: EasyList, EasyPrivacy and uBlock Origin filters, converted to WebKit rules (data only, no program)",
+          "license": "GPL-3.0 and CC BY-SA 3.0 (the filter lists, see README.md)",
+          "homepage": "https://easylist.to",
+          "url": "https://github.com/nhanfu/vibecode/releases/download/adblock-v0.1.0/adblock-0.1.0-linux-x64.tar.gz",
+          "sha256": "0c6c6b9e0322b8203286588dafdc6cb866fd7f5acd7b703ff4f0c3211a3fe7e8",
+          "minAppVersion": "0.2.0",
+          "platforms": [
+            "linux"
+          ]
+        }
+      ]
     }
   ]
 }

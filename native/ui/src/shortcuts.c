@@ -488,6 +488,7 @@ static Row *make_row(GtkWidget *grid, int top, const char *command, const char *
 
     r->view[COL_CMD] = cell(command, 0, FALSE, FALSE);
     r->view[COL_KEY] = cell(key, KEY_W, TRUE, FALSE);
+    gtk_widget_add_css_class(gtk_widget_get_first_child(r->view[COL_KEY]), "keycap"); /* drawn as a key cap */
     r->view[COL_WHEN] = cell(when, 0, FALSE, TRUE);
     r->view[COL_SOURCE] = cell(adding ? "new" : (user ? "user" : "default"), SRC_W, FALSE, TRUE);
     r->view[COL_ACT] = actions;
@@ -510,11 +511,17 @@ static Row *make_row(GtkWidget *grid, int top, const char *command, const char *
     return r;
 }
 
+/* What a `when` clause can read: the tooltip of the When column title (the editor has no line for it). */
+#define WHEN_HELP "when: a condition for the key, e.g. terminalFocus or !textInputFocus. Names: terminalFocus, " \
+    "textInputFocus, fullscreenOn, floating, <panel>Shown, <panel>Pinned. Operators: ! && || == != and brackets."
+
 /* The column titles, on the grid's first line. */
 static void header_row(GtkWidget *grid) {
     gtk_grid_attach(GTK_GRID(grid), cell("Command", 0, FALSE, TRUE), COL_CMD, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), cell("Keybinding", KEY_W, FALSE, TRUE), COL_KEY, 0, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid), cell("When", 0, FALSE, TRUE), COL_WHEN, 0, 1, 1);
+    GtkWidget *when = cell("When", 0, FALSE, TRUE);
+    gtk_widget_set_tooltip_text(when, WHEN_HELP);
+    gtk_grid_attach(GTK_GRID(grid), when, COL_WHEN, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), cell("Source", SRC_W, FALSE, TRUE), COL_SOURCE, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), gtk_label_new(""), COL_ACT, 0, 1, 1);
 }
@@ -610,39 +617,17 @@ static void on_save(GtkButton *b, gpointer data) {
 
 GtkWidget *shortcuts_widget(void) {
     if (g_root) return g_root;
-    g_root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    g_root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 
+    /* one toolbar, as in VS Code's editor: the search, then the actions */
+    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     g_search = gtk_search_entry_new();
-    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(g_search), "Search shortcuts");
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(g_search), "Type to search in keybindings");
     gtk_widget_set_hexpand(g_search, TRUE);
     g_signal_connect(g_search, "search-changed", G_CALLBACK(on_query_changed), NULL);
-    gtk_box_append(GTK_BOX(g_root), g_search);
-
-    GtkWidget *help = gtk_label_new(
-        "when: a condition for the key, e.g. terminalFocus or !textInputFocus. Names: terminalFocus, textInputFocus, "
-        "fullscreenOn, floating, <panel>Shown, <panel>Pinned. Operators: ! && || == != and brackets.");
-    gtk_label_set_wrap(GTK_LABEL(help), TRUE);
-    gtk_label_set_max_width_chars(GTK_LABEL(help), 44);
-    gtk_label_set_xalign(GTK_LABEL(help), 0.0f);
-    gtk_widget_add_css_class(help, "dim-label");
-    gtk_box_append(GTK_BOX(g_root), help);
-
-    /* the rules (and their column titles) are one grid, so every column lines up; the settings page scrolls as a whole */
-    g_rows = gtk_grid_new();
-    gtk_grid_set_column_spacing(GTK_GRID(g_rows), 8);
-    gtk_grid_set_row_spacing(GTK_GRID(g_rows), 4);
-    gtk_box_append(GTK_BOX(g_root), g_rows);
-
-    GtkWidget *foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    g_status = gtk_label_new("");
-    gtk_label_set_xalign(GTK_LABEL(g_status), 0.0f);
-    gtk_label_set_ellipsize(GTK_LABEL(g_status), PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(GTK_LABEL(g_status), 30);
-    gtk_label_set_single_line_mode(GTK_LABEL(g_status), TRUE);
-    gtk_widget_set_hexpand(g_status, TRUE);
-    gtk_widget_add_css_class(g_status, "dim-label");
+    gtk_box_append(GTK_BOX(bar), g_search);
     static const char *const add_icons[] = {"list-add-symbolic", "add"};
-    GtkWidget *add = icon_button(add_icons, 2, "Add a shortcut");
+    GtkWidget *add = icon_button(add_icons, 2, "Add Keybinding");
     g_signal_connect(add, "clicked", G_CALLBACK(on_add), NULL);
     static const char *const revert_icons[] = {"document-revert-symbolic", "view-refresh-symbolic"};
     GtkWidget *revert = icon_button(revert_icons, 2, "Revert to keybindings.json");
@@ -651,11 +636,24 @@ GtkWidget *shortcuts_widget(void) {
     g_save_button = icon_button(save_icons, 2, "Save to keybindings.json");
     gtk_widget_set_sensitive(g_save_button, FALSE);
     g_signal_connect(g_save_button, "clicked", G_CALLBACK(on_save), NULL);
-    gtk_box_append(GTK_BOX(foot), g_status);
-    gtk_box_append(GTK_BOX(foot), add);
-    gtk_box_append(GTK_BOX(foot), revert);
-    gtk_box_append(GTK_BOX(foot), g_save_button);
-    gtk_box_append(GTK_BOX(g_root), foot);
+    gtk_box_append(GTK_BOX(bar), add);
+    gtk_box_append(GTK_BOX(bar), revert);
+    gtk_box_append(GTK_BOX(bar), g_save_button);
+    gtk_box_append(GTK_BOX(g_root), bar);
+
+    /* the rules (and their column titles) are one grid, so every column lines up; the settings page scrolls as a whole */
+    g_rows = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(g_rows), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(g_rows), 4);
+    gtk_box_append(GTK_BOX(g_root), g_rows);
+
+    g_status = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(g_status), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(g_status), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_status), 40);
+    gtk_label_set_single_line_mode(GTK_LABEL(g_status), TRUE);
+    gtk_widget_add_css_class(g_status, "dim-label");
+    gtk_box_append(GTK_BOX(g_root), g_status);
     return g_root;
 }
 

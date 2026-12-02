@@ -49,9 +49,10 @@ Known gaps against Brave:
 
 ## Filter lists
 
-`filters/` holds the converted lists (`tools/convert-filters.py`) and `lists.txt` naming the parts. WebKit compiles
+The converted lists are in the adblock plugin (`plugins/adblock/filters/`, made by `plugins/adblock/tools/filtergen.zig`),
+next to this plugin, and `lists.txt` names the parts. WebKit compiles
 each part once (about 2 seconds per 50,000 rules) and caches it in the plugin's data folder (about 60 MB in total).
-Later starts load the cache in about 1 ms. Sources and licenses: `filters/README.md`.
+Later starts load the cache in about 1 ms. Sources and licenses: `plugins/adblock/README.md`.
 
 ## Control CLI
 
@@ -103,7 +104,7 @@ tabs newtab privatetab select closetab zoom find bookmark history site`.
 `src/plugin.c` no longer uses WebKit or JavaScriptCore. Every page call goes through `src/engine.h`; the tab
 strip, toolbar, menus, look, control socket and internal pages are unchanged. `src/engine_stub.c` is the placeholder
 engine for builds without `src/engine_cef*.cc`: its views are empty, `engine_init` succeeds, and eval and
-screenshot fail at once. Ad blocking is `blocker_load(<plugin>/filters)` plus `engine_set_block_filter`; the per-site
+screenshot fail at once. Ad blocking is `blocker_load(<plugins>/adblock/filters)` plus `engine_set_block_filter`; the per-site
 ads switch is checked by the filter only after a rule matches. Element hiding and JavaScript switches are applied
 per site by `tab_apply_site` before each navigation, and only sent to the engine when they change.
 
@@ -133,7 +134,7 @@ Not provided by the engine contract yet (left out, or handled as noted):
 
 The panel now renders with Chromium (CEF 144), off-screen, into a GTK4 drawing area. The WebKit engine is gone from
 the plugin. Contract: `src/engine.h`; implementation `src/engine_cef.cc`; helper `src/engine_helper.cc`; blocker
-`src/blocker.c` (reads the same filters/ lists); UI `src/plugin.c` (Chrome-style look unchanged).
+`src/blocker.c` (reads the same adblock lists); UI `src/plugin.c` (Chrome-style look unchanged).
 
 Verified in the integrated plugin (real app on Wayland, and Xvfb with the same code):
 - navigation, title, address, `browser-ctl` state/text/eval/screenshot; eval 1+41 = 42
@@ -157,5 +158,5 @@ the real app, popups such as select menus (not painted), find-clear callbacks.
 Known issues:
 - A utility child reports "stack smashing detected" during a download; the download completes.
 - A GTK critical about widget unparenting appears at exit; origin not isolated.
-- Converter bug (tools/convert-filters.py): path rules with options keep the options as text and never match
+- Converter bug (the Python converter, now plugins/adblock/tools/filtergen.zig): path rules with options keep the options as text and never match
   (about 1,700 rules). Needs the original source lists to regenerate.

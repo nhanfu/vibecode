@@ -1,0 +1,13 @@
+{
+  "id": "adblock",
+  "name": "Ad blocker",
+  "version": "0.1.0",
+  "description": "Ad and tracker blocking for the Browser: EasyList, EasyPrivacy and uBlock Origin filters, converted to WebKit rules (data only, no program)",
+  "license": "GPL-3.0 and CC BY-SA 3.0 (the filter lists, see README.md)",
+  "homepage": "https://easylist.to",
+  "parent": "browser",
+  "minAppVersion": "0.2.0",
+  "platforms": [
+    "linux"
+  ]
+}

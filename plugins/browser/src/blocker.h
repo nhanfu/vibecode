@@ -1,6 +1,6 @@
 /*
- * Request blocking for the Browser plugin, from the converted filter lists (filters/NAME.json, WebKit content-rule
- * format, see tools/convert-filters.py). The blocker reads the rules once and answers each request quickly.
+ * Request blocking for the Browser plugin, from the converted filter lists (adblock plugin's filters/NAME.json, WebKit
+ * content-rule format, see plugins/adblock/tools/filtergen.zig). The blocker reads the rules once and answers each request quickly.
  * Called from the GTK main thread only.
  */
 #ifndef VIBE_BLOCKER_H

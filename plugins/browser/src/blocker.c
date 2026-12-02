@@ -1,7 +1,7 @@
 #include "blocker_internal.h"
 
 /*
- * blocker.c: request blocking from the WebKit content-rule files in filters/ (see blocker.h).
+ * blocker.c: request blocking from the WebKit content-rule files of the adblock plugin's filters/ (see blocker.h).
  *
  * The JSON is read directly by a small parser for this shape (no DOM, no allocation per rule). Each url-filter is
  * compiled into tokens: literal bytes (lowercase), TK_STAR for ".*", TK_SEP for "[^a-zA-Z0-9_.%-]", and a flag for

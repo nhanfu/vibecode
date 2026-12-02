@@ -108,10 +108,10 @@ shopt -s nullglob
 engines=(src/engine_cef*.cc)
 shopt -u nullglob
 if ((${#engines[@]})); then
-  SOURCES=(src/plugin.c src/pages.c src/dialogs.c src/tabshape.c src/control.c src/store.c src/engine_shims.cc src/engine_input.cc src/engine_view_client.cc "${engines[@]}")
+  SOURCES=(src/plugin.c src/pages.c src/dialogs.c src/tabshape.c src/control.c src/store.c src/json_lite.c src/plugins_panel.c src/engine_shims.cc src/engine_input.cc src/engine_view_client.cc "${engines[@]}")
 else
   echo "warning: no src/engine_cef*.cc yet; linking src/engine_stub.c (no page engine, no helper)" >&2
-  SOURCES=(src/plugin.c src/pages.c src/dialogs.c src/tabshape.c src/control.c src/store.c src/engine_stub.c)
+  SOURCES=(src/plugin.c src/pages.c src/dialogs.c src/tabshape.c src/control.c src/store.c src/json_lite.c src/plugins_panel.c src/engine_stub.c)
 fi
 if [[ -f src/blocker.c ]]; then
   SOURCES+=(src/blocker.c src/blocker_glob.c src/blocker_parse.c)

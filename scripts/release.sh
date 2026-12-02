@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the whole VIBE CODE release: the app, then every plugin (dbx, vscode, ghostty, browser), and
+# Builds the whole VIBE CODE release: the app, then every plugin (dbx, vscode, ghostty, browser, adblock), and
 # publishes the plugin archives to GitHub releases (nhanfu/vibecode).
 #
 #   scripts/release.sh
@@ -12,6 +12,7 @@
 #   --no-publish  build and package only: no GitHub release, no plugins/index.json change
 #   --replace     upload over the asset of a release that already exists (same tag and version).
 #                 Without it, a version whose release tag is taken is bumped (patch) in plugin.json first.
+#   --only ID     build and publish that one plugin only (no app build, no other plugins)
 #
 # Outputs (gitignored):
 #   dist/vibe-code-linux-x64.tar.gz      the app: bin/vibe-ui, built with ReleaseFast, no plugins
@@ -29,20 +30,24 @@ PLUGINS="$ROOT/plugins"
 NATIVE="$ROOT/native"
 DIST="$ROOT/dist"
 REPO="nhanfu/vibecode"
-PLUGIN_IDS=(dbx vscode ghostty browser)
+PLUGIN_IDS=(dbx vscode ghostty browser adblock)
 
 BUILD=0
 PUBLISH=1
 REPLACE=0
+ONLY=""
 
-for arg in "$@"; do
-  case "$arg" in
+while [ $# -gt 0 ]; do
+  case "$1" in
     --build) BUILD=1 ;;
     --no-publish) PUBLISH=0 ;;
     --replace) REPLACE=1 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
-    *) echo "unknown argument: $arg (the script builds everything; flags: --build --no-publish --replace)" >&2; exit 2 ;;
+    --only) [ $# -ge 2 ] || { echo "--only needs a plugin id" >&2; exit 2; }; ONLY="$2"; shift ;;
+    --only=*) ONLY="${1#--only=}" ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1 (the script builds everything; flags: --build --no-publish --replace --only ID)" >&2; exit 2 ;;
   esac
+  shift
 done
 
 log() { echo "==> $*" >&2; }
@@ -79,7 +84,9 @@ pack_args() {
             -C "$NATIVE/vendor/libghostty-vt" LICENSE) ;;
     browser)
       ARGS=(-C "$PLUGINS/browser" plugin.json bin) ;;
-    *) die "no plugin named '$1' (dbx, vscode, ghostty, browser)" ;;
+    adblock)
+      ARGS=(-C "$PLUGINS/adblock" plugin.json README.md filters) ;;
+    *) die "no plugin named '$1' (dbx, vscode, ghostty, browser, adblock)" ;;
   esac
 }
 
@@ -212,39 +219,70 @@ publish_plugin() {
   update_index "$id" "$url" "$sha"
 }
 
-# Adds or replaces the plugin's entry in plugins/index.json (the registry the app's Browse list reads).
+# Adds or replaces the plugin's entry in plugins/index.json (the registry the app's Browse list reads). A plugin with a
+# "parent" in its plugin.json is listed under the parent's "plugins" (nested); the parent is kept as a placeholder
+# (no url) when it has not been published, so its nested plugins can be offered before it is.
 update_index() {
-  python3 - "$PLUGINS/index.json" "$PLUGINS/$1/plugin.json" "$2" "$3" <<'PY'
-import json, sys
-index_path, manifest_path, url, sha = sys.argv[1:5]
+  python3 - "$PLUGINS/index.json" "$PLUGINS/$1/plugin.json" "$2" "$3" "$PLUGINS" <<'PY'
+import json, os, sys
+index_path, manifest_path, url, sha, plugins_dir = sys.argv[1:6]
 manifest = json.load(open(manifest_path))
 index = json.load(open(index_path))
-entry = {
-    "id": manifest["id"],
-    "name": manifest["name"],
-    "version": manifest["version"],
-    "description": manifest["description"],
-    "license": manifest.get("license", ""),
-    "homepage": manifest.get("homepage", ""),
-    "url": url,
-    "sha256": sha,
-    "minAppVersion": manifest.get("minAppVersion", "0.2.0"),
-    "platforms": ["linux"],  # the archives are built for linux x86-64 only
-}
-plugins = index["plugins"]
-for i, p in enumerate(plugins):
-    if p["id"] == entry["id"]:
-        plugins[i] = entry
-        break
-else:
+
+def entry_of(m, url, sha):
+    return {
+        "id": m["id"],
+        "name": m["name"],
+        "version": m["version"],
+        "description": m["description"],
+        "license": m.get("license", ""),
+        "homepage": m.get("homepage", ""),
+        "url": url,
+        "sha256": sha,
+        "minAppVersion": m.get("minAppVersion", "0.2.0"),
+        "platforms": ["linux"],  # the archives are built for linux x86-64 only
+    }
+
+def put(plugins, entry):
+    # keeps what the entry nests (its "plugins") when the entry is replaced
+    for i, p in enumerate(plugins):
+        if p["id"] == entry["id"]:
+            if "plugins" in p and "plugins" not in entry:
+                entry["plugins"] = p["plugins"]
+            plugins[i] = entry
+            return
     plugins.append(entry)
+
+parent = manifest.get("parent")
+entry = entry_of(manifest, url, sha)
+top = index["plugins"]
+if parent:
+    # the nested plugin leaves the top level (where an older index may have it)
+    top[:] = [p for p in top if p["id"] != entry["id"]]
+    holder = next((p for p in top if p["id"] == parent), None)
+    if holder is None:
+        parent_manifest = json.load(open(os.path.join(plugins_dir, parent, "plugin.json")))
+        holder = entry_of(parent_manifest, "", "")
+        holder["plugins"] = []
+        top.append(holder)
+    holder.setdefault("plugins", [])
+    put(holder["plugins"], entry)
+    where = parent + " > " + entry["id"]
+else:
+    put(top, entry)
+    where = entry["id"]
 open(index_path, "w").write(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
-print("    plugins/index.json:", entry["id"], entry["version"])
+print("    plugins/index.json:", where, entry["version"])
 PY
 }
 
 # ---------------------------------------------------------------- run
-build_app
+if [ -n "$ONLY" ]; then
+  case " ${PLUGIN_IDS[*]} " in *" $ONLY "*) ;; *) die "no plugin named '$ONLY' (${PLUGIN_IDS[*]})" ;; esac
+  PLUGIN_IDS=("$ONLY")
+else
+  build_app
+fi
 for id in "${PLUGIN_IDS[@]}"; do
   if [ "$id" = dbx ] && [ "$BUILD" -eq 0 ]; then
     fetch_prebuilt "$id"   # DBX is upstream's code: its published archive is used; --build builds it from source

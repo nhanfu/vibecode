@@ -10,7 +10,9 @@
 #ifndef VIBE_PLUGIN_H
 #define VIBE_PLUGIN_H
 
-#define VIBE_NATIVE_ABI 2
+#include <stddef.h>
+
+#define VIBE_NATIVE_ABI 4
 
 typedef struct vibe_host {
   int abi;                                 /* the version this table was made for */
@@ -18,6 +20,12 @@ typedef struct vibe_host {
   void (*app_eval)(const char *script);    /* runs a script in the app window's page */
   /* ABI 2: this plugin's private data folder (<userData>/plugin-data/<id>), NUL-terminated, already created. */
   const char *data_dir;
+  /* ABI 3: opens a link in the app's browser panel (a new tab). */
+  void (*app_open_url)(const char *url);
+  /* ABI 4: runs an app command by name (plugin_list, plugin_set, plugin_registry, ...) with a JSON payload. Writes the
+   * JSON answer to out (cap bytes) and returns its length, or -1 (the reason is in out). Commands that wait on the
+   * network block: call them off the GTK thread. */
+  long (*app_command)(const char *name, const char *payload, char *out, size_t cap);
 } vibe_host;
 
 /* Called once, before anything else. Returns 0 on success. */
