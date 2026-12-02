@@ -15,7 +15,7 @@
 #   VIBE_INDEX_URL    the registry (default: the newest prod release's index.json; --beta: the newest beta's)
 #
 # The registry lists the app and each plugin with its sha256; every archive is checked before it is unpacked.
-# Needs curl, tar, sha256sum and python3.
+# Needs curl, tar, sha256sum and awk (no python).
 set -eu
 
 PREFIX="${PREFIX:-$HOME/.local}"
@@ -38,7 +38,7 @@ done
 log() { echo "==> $*"; }
 die() { echo "install: $*" >&2; exit 1; }
 
-for tool in curl tar sha256sum python3; do
+for tool in curl tar sha256sum awk; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is needed"
 done
 
@@ -48,15 +48,14 @@ trap 'rm -rf "$TMP"' EXIT
 if [ -n "${VIBE_INDEX_URL:-}" ]; then
   INDEX_URL="$VIBE_INDEX_URL"
 elif [ "$BETA" -eq 1 ]; then
-  # the newest prerelease whose tag is a beta (v<X.Y.Z>-beta.<N>)
+  # the newest prerelease whose tag is a beta (v<X.Y.Z>-beta.<N>); the API lists the newest first, and its
+  # fields come in the order tag_name, then prerelease
   curl -fsSL "https://api.github.com/repos/nhanfu/vibecode/releases?per_page=30" -o "$TMP/releases.json" \
     || die "could not list the releases"
-  BETA_TAG="$(python3 -I -c '
-import json, sys
-for r in json.load(open(sys.argv[1])):
-    if r.get("prerelease") and "-beta." in r.get("tag_name", ""):
-        print(r["tag_name"]); break
-' "$TMP/releases.json")"
+  BETA_TAG="$(awk -F'"' '
+    /"tag_name":/ { tag = $4 }
+    /"prerelease": true/ { if (tag ~ /-beta\./) { print tag; exit } }
+  ' "$TMP/releases.json")"
   [ -n "$BETA_TAG" ] || die "no beta release yet"
   INDEX_URL="https://github.com/nhanfu/vibecode/releases/download/$BETA_TAG/index.json"
   log "beta $BETA_TAG"
@@ -77,20 +76,23 @@ download() {
 download "$INDEX_URL" "" "$TMP/index.json"
 
 # One line per item: "plugin ID URL SHA256 VERSION" or "app vibe-code URL SHA256 VERSION". A placeholder parent (no
-# url) is skipped; nested plugins are listed too.
-python3 -I - "$TMP/index.json" > "$TMP/items" <<'PY'
-import json, sys
-index = json.load(open(sys.argv[1]))
-def walk(entries):
-    for e in entries:
-        if e.get("url"):
-            print("plugin", e["id"], e["url"], e.get("sha256", ""), e.get("version", ""))
-        walk(e.get("plugins", []))
-walk(index.get("plugins", []))
-app = index.get("app")
-if app and app.get("url"):
-    print("app", "vibe-code", app["url"], app.get("sha256", ""), app.get("version", ""))
-PY
+# url) is skipped; nested plugins are listed too. The index is written by scripts/release.sh (json.dump, indent 2), so
+# its lines are "key": "value" and each entry lists id, version, url, sha256 in that order.
+awk '
+  function val(line, s) { s = line; sub(/^[^:]*: "/, "", s); sub(/",?$/, "", s); return s }
+  /^  "app": \{/ { inapp = 1; next }
+  /^ *"id": "/ { if (!inapp) { id = val($0); ver = ""; url = "" }; next }
+  /^ *"version": "/ { ver = val($0); next }
+  /^ *"url": "/ { url = val($0); next }
+  /^ *"sha256": "/ {
+    sha = val($0)
+    if (url == "") next
+    if (inapp) print "app", "vibe-code", url, sha, ver
+    else print "plugin", id, url, sha, ver
+    next
+  }
+' "$TMP/index.json" > "$TMP/items"
+[ -s "$TMP/items" ] || die "the registry lists nothing to install"
 
 # ---------------------------------------------------------------- the app
 if [ "$PLUGINS_ONLY" -eq 0 ]; then
