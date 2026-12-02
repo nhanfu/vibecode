@@ -72,5 +72,10 @@
         "linux"
       ]
     }
-  ]
+  ],
+  "app": {
+    "version": "0.2.0",
+    "url": "https://github.com/nhanfu/vibecode/releases/download/v0.2.0/vibe-code-linux-x64.tar.gz",
+    "sha256": "7d464f681f7ee52ff0593073e5efd37845ef3819c971c916ffd6196f42b0d435"
+  }
 }
