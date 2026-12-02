@@ -265,7 +265,6 @@ static GtkTreeViewColumn *text_column(const char *title, int col, gboolean right
 
 enum { PAGE_PLUGINS, PAGE_SHORTCUTS, PAGE_PROCESSES };
 
-static void open_plugins(void);
 static void rebuild_tree(void);
 static void shell_run(const char *name, const char *payload, ManagerDone done, void *user);
 static void on_plugins_changed(void *user);
@@ -274,6 +273,8 @@ static GtkWidget *g_gear;           // the settings button in the title bar
 static GtkWidget *g_settings_tab[3]; // the page icons, in a vertical strip beside the pages
 static GtkWidget *g_settings_pop;   // the dropdown under it
 static GtkWidget *g_settings_root;  // its content: the strip and the panel
+static GtkWidget *g_settings_strip; // the strip of section icons
+static int g_settings_solo = -1;    // the one section shown (it was opened by a key), or -1 for all of them
 static GtkWidget *g_settings_scroll; /* the one scrolled panel of the settings */
 static GtkWidget *g_sections;       /* its column of sections */
 static GtkWidget *g_section[3];
@@ -367,13 +368,36 @@ static GtkWidget *settings_tab(int page, const char *icon, const char *tip) {
     return btn;
 }
 
-// One section of the settings: its title, then its content.
-static GtkWidget *settings_section(int page, const char *title, GtkWidget *content) {
+static void open_keybindings_file(void);
+
+static void on_open_keybindings_clicked(GtkButton *b, gpointer data) {
+    (void)b; (void)data;
+    open_keybindings_file();
+}
+
+// The button beside a section's title that opens its file (the keybindings.json of the shortcuts).
+static GtkWidget *section_file_button(const char *tip) {
+    GtkWidget *b = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(b), icon_image("file-text", 16));
+    gtk_widget_add_css_class(b, "stack-btn");
+    gtk_widget_add_css_class(b, "flat");
+    gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(b, tip);
+    g_signal_connect(b, "clicked", G_CALLBACK(on_open_keybindings_clicked), NULL);
+    return b;
+}
+
+// One section of the settings: its title (with an optional button at its right), then its content.
+static GtkWidget *settings_section(int page, const char *title, GtkWidget *content, GtkWidget *action) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    GtkWidget *head = gtk_label_new(title);
-    gtk_label_set_xalign(GTK_LABEL(head), 0.0f);
-    gtk_widget_add_css_class(head, "title-4");
+    GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_set_margin_top(head, 6);
+    GtkWidget *label = gtk_label_new(title);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_widget_add_css_class(label, "title-4");
+    gtk_widget_set_hexpand(label, TRUE);
+    gtk_box_append(GTK_BOX(head), label);
+    if (action) gtk_box_append(GTK_BOX(head), action);
     gtk_box_append(GTK_BOX(box), head);
     gtk_box_append(GTK_BOX(box), content);
     g_section[page] = box;
@@ -436,9 +460,10 @@ static GtkWidget *build_settings_strip(void) {
 static GtkWidget *build_settings_scroll(void) {
     g_sections = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
     gtk_widget_set_margin_end(g_sections, 8);
-    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PLUGINS, "Plugins", manager_widget()));
-    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_SHORTCUTS, "Keyboard shortcuts", shortcuts_widget()));
-    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PROCESSES, "Processes", build_processes_page()));
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PLUGINS, "Plugins", manager_widget(), NULL));
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_SHORTCUTS, "Keyboard shortcuts", shortcuts_widget(),
+                                                         section_file_button("Open keybindings.json")));
+    gtk_box_append(GTK_BOX(g_sections), settings_section(PAGE_PROCESSES, "Processes", build_processes_page(), NULL));
 
     g_settings_scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(g_settings_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
@@ -470,7 +495,8 @@ static void build_settings(void) {
     gtk_widget_set_margin_top(root, 10);
     gtk_widget_set_margin_bottom(root, 10);
 
-    gtk_box_append(GTK_BOX(root), build_settings_strip());
+    g_settings_strip = build_settings_strip();
+    gtk_box_append(GTK_BOX(root), g_settings_strip);
     gtk_box_append(GTK_BOX(root), build_settings_scroll());
     gtk_popover_set_child(GTK_POPOVER(g_settings_pop), root);
 }
@@ -526,14 +552,27 @@ static gboolean scroll_when_mapped(gpointer data) {
 }
 
 static void open_settings(int page);
+static void open_settings_only(int page);
+
+// Shows every section with the strip, or only the one section (no strip) when it is opened by a key.
+static void apply_settings_layout(void) {
+    for (int i = 0; i < 3; i++) gtk_widget_set_visible(g_section[i], g_settings_solo < 0 || g_settings_solo == i);
+    gtk_widget_set_visible(g_settings_strip, g_settings_solo < 0);
+}
 
 // Opens the dropdown with its sections refreshed; the page asked for is scrolled to.
-static void open_settings(int page) {
+static void show_settings(int page, int solo) {
     refresh_sections();
+    g_settings_solo = solo ? page : -1;
+    apply_settings_layout();
     place_settings();
     gtk_popover_popup(GTK_POPOVER(g_settings_pop));
     g_idle_add(scroll_when_mapped, GINT_TO_POINTER(page));
 }
+
+static void open_settings(int page) { show_settings(page, 0); }
+// A section opened by a key: only that section is in the dropdown.
+static void open_settings_only(int page) { show_settings(page, 1); }
 
 static void on_gear_clicked(GtkButton *b, gpointer data) {
     (void)b; (void)data;
@@ -621,6 +660,8 @@ static void install_css(void) {
         ".settings-tabs .stack-btn { min-height: 40px; min-width: 40px; padding: 0; }"
         ".stack-btn.on { background-color: alpha(@theme_fg_color, 0.12); color: @theme_fg_color; }"
         ".res-text { font-size: 12px; font-variant-numeric: tabular-nums; }"
+        /* a shortcut's key, drawn as a key cap (as VS Code draws them) */
+        ".keycap { font-family: monospace; padding: 1px 6px; border-radius: 4px; border: 1px solid alpha(@theme_fg_color, 0.25); background-color: alpha(@theme_fg_color, 0.06); }"
         ".float-btn { min-width: 16px; min-height: 16px; padding: 0; border: none; border-radius: 0; box-shadow: none; background: none; opacity: 0.75; outline: none; }"
         ".float-btn:hover, .float-btn:checked { opacity: 1; background: none; }"
         ".float-btn:focus, .float-btn:focus-visible, .float-btn:active { outline: none; box-shadow: none; background: none; }"
@@ -667,7 +708,6 @@ static void on_menu_revealed(GObject *obj, GParamSpec *spec, gpointer data) {
     }
 }
 
-static void open_plugins(void);
 static void open_settings(int page);
 static void rebuild_tree(void);
 
@@ -1255,10 +1295,6 @@ static void on_plugins_changed(void *user) {
     reload_panels();
 }
 
-static void open_plugins(void) {
-    open_settings(PAGE_PLUGINS);
-}
-
 
 // ---- keys ----
 
@@ -1529,12 +1565,12 @@ static void cmd_panel_prev(void) { cycle_panel(-1); }
 static void cmd_panel_next(void) { cycle_panel(1); }
 static void cmd_move_left(void) { move_panel(-1); }
 static void cmd_move_right(void) { move_panel(1); }
-static void cmd_plugins(void) { open_plugins(); }
-static void cmd_shortcuts(void) { open_keybindings_file(); }
+static void cmd_plugins(void) { open_settings_only(PAGE_PLUGINS); }
+static void cmd_shortcuts(void) { open_settings_only(PAGE_SHORTCUTS); }
 /* the Settings panel hangs under the gear, which is in the menu card: the card is opened first so the gear shows */
 static void cmd_processes(void) {
     gtk_revealer_set_reveal_child(GTK_REVEALER(g_menu_reveal), TRUE);
-    open_settings(PAGE_PROCESSES);
+    open_settings_only(PAGE_PROCESSES);
 }
 static void cmd_claude_right(void) { open_agent_pane("claude", "right"); }
 /* The floating logo's button: opens and closes the menu bar (the sliding card), as a click on the logo does. */
@@ -1601,8 +1637,7 @@ static gboolean on_main_key(GtkEventControllerKey *c, guint key, guint code, Gdk
                              keyname ? keyname : "", &ctx, command, sizeof command);
     if (r == KEY_PENDING) return TRUE;
     if (r == KEY_NONE) return FALSE;
-    /* the key goes on to the focused panel: passToTerminal, and noop (a key the app leaves to the panel, as Ctrl+R
-     * reloads the page of the browser) */
+    /* the key goes on to the focused panel: passToTerminal, and noop (a key a user rule leaves to the panel) */
     if (!strcmp(command, "passToTerminal") || !strcmp(command, "noop")) return FALSE;
     run_command(command);
     return TRUE;

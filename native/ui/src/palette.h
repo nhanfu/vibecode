@@ -1,4 +1,4 @@
-/* The command palette (Ctrl+Shift+P, as in VS Code): a box over the app where every command of the shell is found by
+/* The command palette (Ctrl+K Ctrl+K): a box over the app where every command of the shell is found by
  * typing part of its name, and Enter runs it. It belongs to the app, not to a panel: any module may add commands. */
 #ifndef VIBE_PALETTE_H
 #define VIBE_PALETTE_H

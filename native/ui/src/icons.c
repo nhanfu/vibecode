@@ -39,6 +39,7 @@ static const IconDef ICONS[] = {
 
     /* the settings' sections: plugins (the puzzle), keyboard shortcuts, processes (activity) */
     {"keyboard", SVG_OPEN "<rect x='2' y='6' width='20' height='12' rx='2'/><path d='M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10'/>" SVG_CLOSE},
+    {"file-text", SVG_OPEN "<path d='M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z'/><path d='M14 2v4a2 2 0 0 0 2 2h4'/><path d='M8 13h8M8 17h8'/>" SVG_CLOSE},
     {"activity", SVG_OPEN "<path d='M22 12h-4l-3 9L9 3l-3 9H2'/>" SVG_CLOSE},
 };
 

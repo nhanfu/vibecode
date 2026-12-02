@@ -606,10 +606,11 @@ char *page_html(const char *name, const char *query) {
       : g_strcmp0(name, "history") == 0 ? "History"
       : g_strcmp0(name, "bookmarks") == 0 ? "Bookmarks"
       : g_strcmp0(name, "settings") == 0 ? "Settings"
+      : g_strcmp0(name, "plugins") == 0 ? "Plugins"
       : g_strcmp0(name, "downloads") == 0 ? "Downloads"
       : g_strcmp0(name, "tls") == 0 ? "Privacy error" : "Browser";
   const char *wrap = g_strcmp0(name, "newtab") == 0 ? "wrap ntp"
-      : g_strcmp0(name, "settings") == 0 || g_strcmp0(name, "history") == 0 || g_strcmp0(name, "downloads") == 0 ? "wrap wide" : "wrap";
+      : g_strcmp0(name, "settings") == 0 || g_strcmp0(name, "history") == 0 || g_strcmp0(name, "downloads") == 0 || g_strcmp0(name, "plugins") == 0 ? "wrap wide" : "wrap";
   g_string_append(o, "<script>(function(){var m=matchMedia('(prefers-color-scheme: dark)');function a(){document.documentElement.setAttribute('data-theme',m.matches?'dark':'light')}a();m.addEventListener('change',a)})()</script>"); /* the tab's own theme, when it has one */
   g_string_append_printf(o, "<title>%s</title><style>%s</style></head><body><div class='%s'>", title_text, PAGE_STYLE, wrap);
 
@@ -618,6 +619,7 @@ char *page_html(const char *name, const char *query) {
   else if (g_strcmp0(name, "history") == 0) page_history(o, query);
   else if (g_strcmp0(name, "bookmarks") == 0) page_bookmarks(o, query);
   else if (g_strcmp0(name, "settings") == 0) page_settings(o, query);
+  else if (g_strcmp0(name, "plugins") == 0) page_plugins(o, query);
   else if (g_strcmp0(name, "tls") == 0) page_tls(o, query);
   else {
   g_string_append(o, "<h1>Page not found</h1>");

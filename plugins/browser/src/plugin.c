@@ -26,7 +26,7 @@ Tab *cur = NULL;
 GQueue closed = G_QUEUE_INIT;
 gboolean strip_busy = FALSE;
 
-/* Element hiding, shared by every tab: filters/cosmetic-generic.css, and filters/cosmetic-domains.tsv
+/* Element hiding, shared by every tab: the adblock plugin's cosmetic-generic.css, and cosmetic-domains.tsv
  * (domain -> CSS rules, looked up per host). */
 char *generic_css = NULL;
 GHashTable *cosmetic_table = NULL;
@@ -294,11 +294,51 @@ char *css_for_host(const char *host) {
   return g_string_free(out, FALSE);
 }
 
-void load_cosmetic(void) {
-  char *root = plugin_root();
-  if (!root) return;
-  char *css_path = g_build_filename(root, "filters", "cosmetic-generic.css", NULL);
-  char *table_path = g_build_filename(root, "filters", "cosmetic-domains.tsv", NULL);
+/* The filter lists are the adblock plugin's filters/ folder. It is looked for where the app looks for plugins: the
+ * user's folder first (<userData>/plugins/adblock, where the Plugins page installs it), then next to this plugin's
+ * folder. The browser works without it, with no blocking. Returns the folder (free it), or NULL when the plugin is not
+ * installed or is off. */
+static gboolean has_lists(const char *dir) {
+  char *probe = g_build_filename(dir, "lists.txt", NULL);
+  gboolean found = g_file_test(probe, G_FILE_TEST_IS_REGULAR);
+  g_free(probe);
+  return found;
+}
+
+char *adblock_filters_dir(void) {
+  char *dir = NULL;
+  const char *data = browser_data_dir(); /* <userData>/plugin-data/browser */
+  if (data) {
+    char *plugin_data = g_path_get_dirname(data);
+    char *user_data = g_path_get_dirname(plugin_data);
+    char *candidate = g_build_filename(user_data, "plugins", "adblock", "filters", NULL);
+    if (has_lists(candidate)) dir = candidate;
+    else g_free(candidate);
+    g_free(plugin_data);
+    g_free(user_data);
+  }
+  if (!dir) {
+    char *root = plugin_root();
+    if (root) {
+      char *plugins = g_path_get_dirname(root);
+      char *candidate = g_build_filename(plugins, "adblock", "filters", NULL);
+      if (has_lists(candidate)) dir = candidate;
+      else g_free(candidate);
+      g_free(plugins);
+      g_free(root);
+    }
+  }
+  if (!dir || !adblock_enabled()) {
+    g_free(dir);
+    return NULL;
+  }
+  return dir;
+}
+
+/* Loads the element hiding from the folder's cosmetic lists. */
+static void load_cosmetic_from(const char *dir) {
+  char *css_path = g_build_filename(dir, "cosmetic-generic.css", NULL);
+  char *table_path = g_build_filename(dir, "cosmetic-domains.tsv", NULL);
   char *table = NULL;
   if (!g_file_get_contents(css_path, &generic_css, NULL, NULL)) generic_css = NULL;
   if (g_file_get_contents(table_path, &table, NULL, NULL)) {
@@ -315,17 +355,46 @@ void load_cosmetic(void) {
   g_free(css_path);
   g_free(table_path);
   g_free(table);
-  g_free(root);
 }
 
-/* The request blocker reads the rule files of filters/ once; the engine asks it for each request. */
+static void unload_cosmetic(void) {
+  g_free(generic_css);
+  generic_css = NULL;
+  if (cosmetic_table) g_hash_table_unref(cosmetic_table);
+  cosmetic_table = NULL;
+}
+
+void load_cosmetic(void) {
+  char *dir = adblock_filters_dir();
+  if (dir) load_cosmetic_from(dir);
+  g_free(dir);
+}
+
+/* The request blocker reads the rule files of the adblock plugin once; the engine asks it for each request. Without
+ * the plugin (or with it disabled) the blocker stays unloaded and lets every request through. */
 void blocklist_start(void) {
-  char *root = plugin_root();
-  char *dir = root ? g_build_filename(root, "filters", NULL) : NULL;
-  g_free(root);
-  if (!dir || blocker_load(dir) < 0) fprintf(stderr, "browser: no filter lists (%s)\n", dir ? dir : "?");
+  char *dir = adblock_filters_dir();
+  if (!dir) fprintf(stderr, "browser: the adblock plugin is not installed or is off: no ad blocking\n");
+  else if (blocker_load(dir) < 0) fprintf(stderr, "browser: no filter lists (%s)\n", dir);
   g_free(dir);
   engine_set_block_filter(on_block, NULL);
+}
+
+/* After the plugins changed: the ad blocker and its element hiding are unloaded, then loaded again from the adblock
+ * plugin when it is installed and on. The request blocker is locked against the engine's requests while it changes. */
+void blocklist_restart(void) {
+  g_mutex_lock(&block_mu);
+  blocker_load(NULL);
+  g_mutex_unlock(&block_mu);
+  unload_cosmetic();
+  char *dir = adblock_filters_dir();
+  if (dir) {
+    g_mutex_lock(&block_mu);
+    blocker_load(dir);
+    g_mutex_unlock(&block_mu);
+    load_cosmetic_from(dir);
+  }
+  g_free(dir);
 }
 
 /* ---- tabs ---- */
@@ -498,7 +567,9 @@ gboolean on_nav(void *user, EngineView *v, const char *uri, gboolean user_gestur
     const char *val = p ? g_hash_table_lookup(p, "value") : NULL;
     const char *then = p ? g_hash_table_lookup(p, "then") : NULL;
     const char *url = p ? g_hash_table_lookup(p, "url") : NULL;
-    if (g_strcmp0(act, "clear-history") == 0) {
+    if (act && g_str_has_prefix(act, "plugin-")) {
+      plugins_action(act, p); /* the Plugins page: switch, remove, install, check */
+    } else if (g_strcmp0(act, "clear-history") == 0) {
       history_clear();
     } else if (g_strcmp0(act, "engine") == 0 && val) {
       setting_set_string("search-engine", val);
@@ -1443,6 +1514,7 @@ void menu_act(GtkButton *b, gpointer d) {
     case ACT_DOWNLOADS: open_internal("downloads"); break;
     case ACT_BOOKMARKS: open_internal("bookmarks"); break;
     case ACT_SETTINGS: open_internal("settings"); break;
+    case ACT_PLUGINS: open_internal("plugins"); break;
     case ACT_FIND: find_show(TRUE); break;
     case ACT_PRINT: print_page(cur); break;
     case ACT_REOPEN: reopen_closed(); break;
@@ -2102,6 +2174,7 @@ static void build_popovers(GtkWidget *menu_btn) {
   gtk_box_append(GTK_BOX(menu_box), menu_sep());
   gtk_box_append(GTK_BOX(menu_box), zoom_row());
   gtk_box_append(GTK_BOX(menu_box), menu_sep());
+  gtk_box_append(GTK_BOX(menu_box), menu_item("Plugins", "", "application-x-addon-symbolic", ACT_PLUGINS));
   gtk_box_append(GTK_BOX(menu_box), menu_item("Settings", "", "emblem-system-symbolic", ACT_SETTINGS));
   gtk_popover_set_child(GTK_POPOVER(menu_pop), menu_box);
   g_signal_connect(menu_pop, "show", G_CALLBACK(on_menu_show), NULL);

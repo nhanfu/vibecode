@@ -58,7 +58,7 @@ const Sidecar = struct {
 const NativeSpec = struct {
     library: []const u8,
     command: []const []const u8 = &.{},
-    /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir), 3 (adds app_open_url). Older plugins keep working.
+    /// The ABI the plugin was built for: 1 (ghostty) or 2 (adds data_dir), 3 (adds app_open_url), 4 (adds app_command). Older plugins keep working.
     abi: u32 = 1,
 };
 
@@ -75,6 +75,8 @@ pub const Manifest = struct {
     description: []const u8 = "",
     license: []const u8 = "",
     homepage: []const u8 = "",
+    /// the plugin belongs to another plugin (its id): it is managed from that plugin's panel ("browser")
+    parent: []const u8 = "",
     panel: ?PanelSpec = null,
     sidecar: ?Sidecar = null,
     native: ?NativeSpec = null,
@@ -208,7 +210,7 @@ fn problem(a: Allocator, p: Plugin) !?[]const u8 {
         if (try programPath(a, p.dir, side.command) == null) return "its program is missing (not built or installed)";
     }
     if (m.native) |native| {
-        if (native.abi < 1 or native.abi > 3) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1, 2 or 3)", .{native.abi});
+        if (native.abi < 1 or native.abi > 4) return try std.fmt.allocPrint(a, "its native ABI {d} is not supported (1 to 4)", .{native.abi});
         if (native.library.len == 0) return "its native library is not named";
         if (!fileExists(try std.fs.path.join(a, &.{ p.dir, native.library }))) return "its native library is missing (not built)";
     }
@@ -823,6 +825,7 @@ const PluginInfo = struct {
     description: []const u8,
     license: []const u8,
     homepage: []const u8,
+    parent: []const u8,
     panel: ?PanelSpec,
     available: bool,
     mcp: bool,
@@ -880,6 +883,7 @@ fn info(a: Allocator, p: Plugin) !PluginInfo {
         .description = p.manifest.description,
         .license = p.manifest.license,
         .homepage = p.manifest.homepage,
+        .parent = p.manifest.parent,
         .panel = p.manifest.panel,
         .available = issue == null,
         .mcp = p.manifest.mcp != null,
@@ -1286,6 +1290,8 @@ fn dropLogs(id: []const u8) void {
 
 // ---------------- registry ----------------
 
+/// An entry of index.json. A plugin can list the plugins that belong to it under `plugins` (nested): those are
+/// offered with `parent` set to its id. A parent with no `url` is only a placeholder for its nested plugins.
 const RegistryEntry = struct {
     id: []const u8,
     name: []const u8,
@@ -1293,10 +1299,12 @@ const RegistryEntry = struct {
     description: []const u8 = "",
     license: []const u8 = "",
     homepage: []const u8 = "",
-    url: []const u8,
+    url: []const u8 = "",
     sha256: ?[]const u8 = null,
     min_app_version: []const u8 = "",
     platforms: []const []const u8 = &.{},
+    parent: []const u8 = "",
+    plugins: []const RegistryEntry = &.{},
 };
 
 fn registryUrl(a: Allocator) ![]const u8 {
@@ -1305,6 +1313,11 @@ fn registryUrl(a: Allocator) ![]const u8 {
         if (value == .string and std.mem.trim(u8, value.string, " \t").len > 0) return a.dupe(u8, value.string);
     }
     return a.dupe(u8, default_registry);
+}
+
+fn appendListed(a: Allocator, entries: anytype, e: RegistryEntry) !void {
+    const compatible = onThisSystem(e.platforms) and (e.min_app_version.len == 0 or !newer(e.min_app_version, app_version));
+    try entries.append(a, .{ .entry = e, .compatible = compatible });
 }
 
 /// `{}`: the plugins on offer, from the registry's index.json.
@@ -1323,11 +1336,17 @@ pub fn registry(_: cmd.Invocation, output: []u8) ![]const u8 {
     const file = std.json.parseFromSliceLeaky(File, a, result.stdout, .{ .ignore_unknown_fields = true }) catch
         return cmd.fail(output, "the registry is not a valid index.json");
 
+    // the plugins on offer, nested ones after their parent; a placeholder parent (no url) is not offered itself
     var entries: std.ArrayList(struct { entry: RegistryEntry, compatible: bool }) = .empty;
     for (file.plugins) |e| {
         if (!validId(e.id)) continue;
-        const compatible = onThisSystem(e.platforms) and (e.min_app_version.len == 0 or !newer(e.min_app_version, app_version));
-        try entries.append(a, .{ .entry = e, .compatible = compatible });
+        if (e.url.len > 0) try appendListed(a, &entries, e);
+        for (e.plugins) |child| {
+            if (!validId(child.id) or child.url.len == 0) continue;
+            var nested = child;
+            nested.parent = e.id;
+            try appendListed(a, &entries, nested);
+        }
     }
     return cmd.json(output, .{ .url = url, .entries = entries.items });
 }

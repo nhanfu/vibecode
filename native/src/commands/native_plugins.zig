@@ -7,6 +7,7 @@
 const std = @import("std");
 const cmd = @import("root.zig");
 const plugins = @import("plugins.zig");
+const registry = @import("registry.zig");
 const settings = @import("settings.zig");
 
 const Host = extern struct {
@@ -17,6 +18,8 @@ const Host = extern struct {
     data_dir: [*c]const u8,
     // ABI 3 (appended): opens a link in the app's browser panel.
     app_open_url: *const fn ([*c]const u8) callconv(.c) void,
+    // ABI 4 (appended): runs an app command by name (the Plugins panel's, e.g. plugin_list) with a JSON payload.
+    app_command: *const fn ([*c]const u8, [*c]const u8, [*]u8, usize) callconv(.c) c_long,
 };
 
 const InitFn = *const fn (*const Host) callconv(.c) c_int;
@@ -44,6 +47,17 @@ fn evalForPlugin(script: [*c]const u8) callconv(.c) void {
 
 /// The shell's opener for a link (native/ui shows the browser panel with it). Set by the shell before any plugin loads.
 pub var shell_open_url: ?*const fn ([*c]const u8) callconv(.c) void = null;
+
+/// The app command `name` with `payload`: its JSON answer is written to `out` and its length returned, or -1 (the
+/// reason is in `out` when the command has one). Commands that wait on the network block: a plugin calls them off
+/// the GTK thread.
+fn commandForPlugin(name: [*c]const u8, payload: [*c]const u8, out: [*]u8, cap: usize) callconv(.c) c_long {
+    const command = registry.find(std.mem.span(name)) orelse return -1;
+    const invocation = cmd.Invocation{ .request = .{ .payload = std.mem.span(payload) } };
+    const answer = command.run(invocation, out[0..cap]) catch return -1;
+    if (answer.ptr != out) std.mem.copyForwards(u8, out[0..answer.len], answer);
+    return @intCast(answer.len);
+}
 
 fn openUrlForPlugin(url: [*c]const u8) callconv(.c) void {
     if (shell_open_url) |f| f(url);
@@ -105,6 +119,7 @@ fn load(a: std.mem.Allocator, id: []const u8) !*Loaded {
         .app_eval = &evalForPlugin,
         .data_dir = data_dir.ptr,
         .app_open_url = &openUrlForPlugin,
+        .app_command = &commandForPlugin,
     };
     if (init(host) != 0) return error.InitFailed;
     // The theme comes before the panel opens, so the panel starts in the app's colours.
