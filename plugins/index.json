@@ -31,12 +31,12 @@
     {
       "id": "browser",
       "name": "Browser",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "description": "Web browser in a panel, drawn by Chromium (CEF) off-screen into the app: tabs, history, bookmarks, ad and tracker blocking, private tabs, downloads",
       "license": "MIT",
       "homepage": "https://bitbucket.org/chromiumembedded/cef",
-      "url": "https://github.com/nhanfu/vibecode/releases/download/browser-v0.2.0/browser-0.2.0-linux-x64.tar.gz",
-      "sha256": "1a9f8e5c30b959aa4a7a546da001913a7594640b93b49b15b505e492bf4eee4c",
+      "url": "https://github.com/nhanfu/vibecode/releases/download/browser-v0.2.1/browser-0.2.1-linux-x64.tar.gz",
+      "sha256": "fcdde12621555735567a6bb60d9d3cc71f1a25dcbedcfdf98d00e8ca54846886",
       "minAppVersion": "0.2.0",
       "platforms": [
         "linux"

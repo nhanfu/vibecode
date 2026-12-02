@@ -1,7 +1,7 @@
 {
   "id": "browser",
   "name": "Browser",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Web browser in a panel, drawn by Chromium (CEF) off-screen into the app: tabs, history, bookmarks, ad and tracker blocking, private tabs, downloads",
   "license": "MIT",
   "homepage": "https://bitbucket.org/chromiumembedded/cef",
