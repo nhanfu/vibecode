@@ -682,6 +682,7 @@ const Spawned = struct { pid: c_int, id: platform.process.Id, child: *std.proces
 
 /// Starts the sidecar's program in its own process group, with its output on two pipes read into its log.
 fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) !Spawned {
+    if (!platform.process.can_spawn) return error.OperationNotSupported;
     const argv = try sidecarArgv(a, p, program, port, token, data);
     const env = try sidecarEnv(a, p, port, token, data);
     const child = try platform.process.spawn(cmd.io, argv, p.dir, env);

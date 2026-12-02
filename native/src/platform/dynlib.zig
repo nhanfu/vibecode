@@ -3,7 +3,22 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const Library = if (builtin.os.tag == .windows) WindowsLibrary else std.DynLib;
+/// iOS loads no libraries at run time: a native plugin is linked into the app (see `zig build ios-core`).
+pub const Library = switch (builtin.os.tag) {
+    .windows => WindowsLibrary,
+    .ios => UnsupportedLibrary,
+    else => std.DynLib,
+};
+
+const UnsupportedLibrary = struct {
+    pub fn open(_: []const u8) !UnsupportedLibrary {
+        return error.OperationNotSupported;
+    }
+    pub fn close(_: *UnsupportedLibrary) void {}
+    pub fn lookup(_: *UnsupportedLibrary, comptime T: type, _: [:0]const u8) ?T {
+        return null;
+    }
+};
 
 const WindowsLibrary = struct {
     handle: *anyopaque,

@@ -34,4 +34,24 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = bridge_mod });
     b.step("test", "Unit tests of the command layer").dependOn(&b.addRunArtifact(tests).step);
+
+    // The command layer as a static library for iOS (arm64). The iOS app links zig-out/lib/libvibe_core.a and calls
+    // the C API in include/vibe_core.h. Nothing is started or loaded at run time on iOS (see platform/process.zig).
+    // Not part of the default step: `zig build ios-core`.
+    const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
+    const core_ios = b.addLibrary(.{
+        .name = "vibe_core",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ui_bridge.zig"),
+            .target = ios_target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+    const install_core = b.addInstallArtifact(core_ios, .{});
+    const install_header = b.addInstallFileWithDir(b.path("include/vibe_core.h"), .header, "vibe_core.h");
+    const ios_step = b.step("ios-core", "The command layer as libvibe_core.a for iOS (arm64), with its C header");
+    ios_step.dependOn(&install_core.step);
+    ios_step.dependOn(&install_header.step);
 }

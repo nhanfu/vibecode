@@ -15,6 +15,9 @@ pub const Child = std.process.Child;
 /// POSIX: the pid, which is also the process group. Windows: the process handle.
 pub const Id = Child.Id;
 
+/// Whether this system lets the app start other programs. iOS does not: a sidecar cannot run there.
+pub const can_spawn = builtin.os.tag != .ios;
+
 /// Whether orphaned sidecars can be found by their group (their pid is the group id). Only Linux lists processes.
 pub const can_scan_orphans = builtin.os.tag == .linux;
 
@@ -25,6 +28,7 @@ extern "kernel32" fn GetProcessId(handle: std.os.windows.HANDLE) callconv(.winap
 
 /// Starts `argv` in `cwd` with `env`, its stdout and stderr on pipes (stdin is closed), in a new process group on POSIX.
 pub fn spawn(io: std.Io, argv: []const []const u8, cwd: []const u8, env: *const std.process.Environ.Map) std.process.SpawnError!Child {
+    if (!can_spawn) return error.OperationNotSupported;
     return std.process.spawn(io, .{
         .argv = argv,
         .cwd = .{ .path = cwd },
