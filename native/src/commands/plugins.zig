@@ -1363,6 +1363,11 @@ pub fn registry(_: cmd.Invocation, output: []u8) ![]const u8 {
 pub fn installFromRegistry(a: Allocator) !u8 {
     var answer_buf: [1024 * 1024]u8 = undefined;
     const answer = try registry(.{ .request = .{ .payload = "{}" } }, &answer_buf);
+    // a failed registry read is an {"__error": "..."} answer, which parses as an empty listing: say so, and fail
+    if (std.mem.indexOf(u8, answer, "\"__error\"") != null) {
+        std.debug.print("install: {s}\n", .{answer});
+        return 1;
+    }
     const Listing = struct {
         entries: []const struct { entry: RegistryEntry, compatible: bool } = &.{},
         url: []const u8 = "",
