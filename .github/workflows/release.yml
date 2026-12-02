@@ -16,6 +16,9 @@ jobs:
     # So the job runs inside the 26.04 image, on the runner host.
     runs-on: ubuntu-24.04
     container: ubuntu:26.04
+    defaults:
+      run:
+        shell: bash   # the scripts use bash arrays; the container's default shell is sh
     steps:
       - name: Git, for checkout
         run: |
