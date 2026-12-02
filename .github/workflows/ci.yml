@@ -2,7 +2,8 @@
 # on pull requests, and as the first job of the release workflow (a tag is not published when this fails).
 #
 # What each system gets:
-#   Linux    the unit tests, the GTK app built (zig build), the cross-checks for Windows, macOS and iOS
+#   Linux    the unit tests, the GTK app built (zig build), the cross-checks for Windows, macOS and iOS, the terminal
+#            plugin's DLL for Windows (plugins/ghostty/build-windows.sh)
 #   Windows  the unit tests (the process tests skip here until the Windows process table is written)
 #   macOS    the unit tests, and the iOS static library (zig build ios-core)
 name: ci
@@ -52,6 +53,12 @@ jobs:
           zig build-lib src/ui_bridge.zig -target x86_64-windows -lc -fno-emit-bin
           zig build-lib src/ui_bridge.zig -target aarch64-macos -lc -fno-emit-bin
           zig build ios-core
+
+      - name: Linux - the terminal plugin for Windows (ghostty's DLL)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          git submodule update --init --depth 1 native/vendor/libghostty-vt
+          plugins/ghostty/build-windows.sh
 
       - name: Windows - build the shell and open its window (smoke test)
         if: matrix.os == 'windows-latest'
