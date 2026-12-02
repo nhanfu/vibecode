@@ -373,6 +373,8 @@ const Running = struct {
     pid: c_int,
     /// the child's identity for killing it (its pid on POSIX, its handle on Windows)
     child: platform.process.Id,
+    /// the job the sidecar runs in (Windows); released when the entry goes
+    job: platform.process.Job,
     /// set by the waiter thread when the sidecar exits
     exited: ?u32 = null,
 };
@@ -451,8 +453,10 @@ fn removeRunning(id: []const u8) ?Running {
 /// Drops a plugin's entry from the running list, under the state lock (its process is already gone or handled).
 fn forgetRunning(id: []const u8) void {
     state_mutex.lockUncancelable(cmd.io);
-    _ = removeRunning(id);
+    const removed = removeRunning(id);
     state_mutex.unlock(cmd.io);
+    // what is left of the sidecar (its job, on Windows) goes with the entry
+    if (removed) |r| platform.process.release(r.job);
 }
 
 /// Waits between two health probes of a starting sidecar.
@@ -503,7 +507,8 @@ fn stopSidecar(id: []const u8) bool {
     const removed = removeRunning(id);
     state_mutex.unlock(cmd.io);
     const r = removed orelse return false;
-    platform.process.kill(r.child);
+    platform.process.kill(r.child, r.job);
+    platform.process.release(r.job);
     removePidfile(id);
     logLine(id, "[stopped]");
     return true;
@@ -539,7 +544,8 @@ pub fn stopAll() void {
     while (running.pop()) |r| stopped.append(cmd.gpa, r) catch {};
     state_mutex.unlock(cmd.io);
     for (stopped.items) |r| {
-        platform.process.kill(r.child);
+        platform.process.kill(r.child, r.job);
+        platform.process.release(r.job);
         removePidfile(r.id);
     }
 }
@@ -678,14 +684,16 @@ fn sidecarEnv(a: Allocator, p: Plugin, port: u16, token: []const u8, data: []con
 }
 
 /// A started sidecar: its pid (for the pidfile), its identity for killing it, and the child (its waiter owns it).
-const Spawned = struct { pid: c_int, id: platform.process.Id, child: *std.process.Child };
+const Spawned = struct { pid: c_int, id: platform.process.Id, job: platform.process.Job, child: *std.process.Child };
 
-/// Starts the sidecar's program in its own process group, with its output on two pipes read into its log.
+/// Starts the sidecar's program in its own process group (its job on Windows), with its output on two pipes read into
+/// its log.
 fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: []const u8, data: []const u8) !Spawned {
     if (!platform.process.can_spawn) return error.OperationNotSupported;
     const argv = try sidecarArgv(a, p, program, port, token, data);
     const env = try sidecarEnv(a, p, port, token, data);
-    const child = try platform.process.spawn(cmd.io, argv, p.dir, env);
+    const started = try platform.process.spawn(cmd.io, argv, p.dir, env);
+    const child = started.child;
     const id = child.id.?;
     const pid: c_int = @intCast(platform.process.pidOf(id));
     const pidfile = try std.fmt.allocPrint(a, "{s}/sidecar-{d}.pid", .{ data, platform.selfPid() });
@@ -695,7 +703,7 @@ fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: 
     box.* = child;
     try pumpOutput(p.manifest.id, child.stdout.?);
     try pumpOutput(p.manifest.id, child.stderr.?);
-    return .{ .pid = pid, .id = id, .child = box };
+    return .{ .pid = pid, .id = id, .job = started.job, .child = box };
 }
 
 /// Reads one of a sidecar's output pipes on its own thread, into the plugin's log.
@@ -750,7 +758,7 @@ fn ensure(a: Allocator, p: Plugin) !struct { port: u16, token: []const u8 } {
     const spawned = try spawnSidecar(a, p, program, ep.port, ep.token, data);
 
     state_mutex.lockUncancelable(cmd.io);
-    try running.append(cmd.gpa, .{ .id = try cmd.gpa.dupe(u8, p.manifest.id), .port = ep.port, .token = try cmd.gpa.dupe(u8, ep.token), .pid = spawned.pid, .child = spawned.id });
+    try running.append(cmd.gpa, .{ .id = try cmd.gpa.dupe(u8, p.manifest.id), .port = ep.port, .token = try cmd.gpa.dupe(u8, ep.token), .pid = spawned.pid, .child = spawned.id, .job = spawned.job });
     state_mutex.unlock(cmd.io);
     // the waiter starts once the sidecar is listed, so its exit is never missed
     const waiter = try std.Thread.spawn(.{}, waitExit, .{ spawned.child, spawned.pid });
