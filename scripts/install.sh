@@ -120,6 +120,29 @@ if [ "$PLUGINS_ONLY" -eq 0 ]; then
   if [ -f "$APP_DIR/vibe-code.png" ]; then cp "$APP_DIR/vibe-code.png" "$PREFIX/share/vibe-code/"; fi
   ln -sf "$PREFIX/share/vibe-code/bin/vibe-ui" "$PREFIX/bin/vibe-ui"
   log "installed the app: $PREFIX/bin/vibe-ui"
+
+  # The launcher and dock icon: the release's icon in the icon theme, and a desktop entry whose name is the app's
+  # GTK application id (vn.tinjs.vibecode.ui), so the window and the launcher share the icon.
+  if [ "$FROM_SOURCE" -eq 1 ]; then ICON_SRC="$ROOT/resources/icon.png"; else ICON_SRC="$APP_DIR/vibe-code.png"; fi
+  if [ -f "$ICON_SRC" ]; then
+    mkdir -p "$PREFIX/share/icons/hicolor/256x256/apps" "$PREFIX/share/applications"
+    cp "$ICON_SRC" "$PREFIX/share/icons/hicolor/256x256/apps/vibe-code.png"
+    cat > "$PREFIX/share/applications/vn.tinjs.vibecode.ui.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=VIBE CODE
+Comment=Plugin workspace: terminal, browser, database and VS Code panels
+Exec=$PREFIX/bin/vibe-ui %U
+Icon=vibe-code
+Terminal=false
+Categories=Development;Network;WebBrowser;
+StartupNotify=true
+StartupWMClass=vibe-ui
+EOF
+    if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true; fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" >/dev/null 2>&1 || true; fi
+    log "installed the launcher icon and desktop entry (vn.tinjs.vibecode.ui.desktop)"
+  fi
 fi
 
 # ---------------------------------------------------------------- the plugins
