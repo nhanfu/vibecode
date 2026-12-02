@@ -5,10 +5,13 @@ it next to its own folder (`<plugins>/adblock/filters/`) and works without it (n
 
 ## Layout
 
-- `filters/NAME-N.json`: network rules in WebKit content-rule format, at most 50,000 rules per file. `lists.txt`
-  names every part, one per line. The Browser's request matcher reads these (`browser/src/blocker.c`).
-- `filters/cosmetic-generic.css`: element hiding for every page (`##selector`).
-- `filters/cosmetic-domains.tsv`: element hiding per domain, `domain<TAB>CSS rules`, looked up by the page's host.
+- `build.sh`: downloads the source lists and runs `tools/filtergen.zig` on them, which writes the files in `filters/`.
+- `filters/` holds the generated files. They are not in git (see `filters/.gitignore`); `build.sh` makes them, and
+  `scripts/release.sh` runs it before packing the plugin.
+  - `filters/NAME-N.json`: network rules in WebKit content-rule format, at most 50,000 rules per file. `lists.txt`
+    names every part, one per line. The Browser's request matcher reads these (`browser/src/blocker.c`).
+  - `filters/cosmetic-generic.css`: element hiding for every page (`##selector`).
+  - `filters/cosmetic-domains.tsv`: element hiding per domain, `domain<TAB>CSS rules`, looked up by the page's host.
 - `tools/filtergen.zig`: converts the source lists into the files above.
 
 ## Sources and licenses
@@ -19,19 +22,19 @@ it next to its own folder (`<plugins>/adblock/filters/`) and works without it (n
 | `easylist-0`, `easylist-1`, and its cosmetic rules | EasyList (https://easylist.to) | GPL-3.0 and CC BY-SA 3.0 |
 | `ublock-0`, and the cosmetic rules of `privacy.txt`, `badware.txt`, `filters.txt` | uBlock Origin `privacy.txt`, `badware.txt`, `filters.txt` (https://github.com/uBlockOrigin/uAssets) | GPL-3.0 |
 
-Downloaded 2026-11-28. Network rules come from the lists' network filters only. Cosmetic filters, scriptlets and the
-options WebKit cannot express are skipped.
+Network rules come from the lists' network filters only. Cosmetic filters, scriptlets and the options WebKit cannot
+express are skipped.
 
-## Regenerate
+## Build
 
-Put the source lists in one folder and run (from this plugin's folder):
+    plugins/adblock/build.sh
 
-    zig run tools/filtergen.zig -- filters filters \
-      "easyprivacy=easyprivacy.txt" "easylist=easylist.txt" "ublock=privacy.txt,badware.txt,filters.txt"
-    zig run tools/filtergen.zig -- cosmetic filters \
-      easylist.txt easyprivacy.txt privacy.txt badware.txt filters.txt
+It downloads the current lists (EasyList and EasyPrivacy from easylist.to, uBlock Origin's lists from uAssets) and
+converts them into `filters/`. The lists change every day, so the output changes with each run. For an offline build,
+put the five files (`easylist.txt`, `easyprivacy.txt`, `privacy.txt`, `badware.txt`, `filters.txt`) in a folder and run
+`VIBE_ADBLOCK_SOURCES=that-folder plugins/adblock/build.sh`.
 
-The Browser reads the new files at its next start.
+The Browser reads the files at its next start. Without them it blocks nothing.
 
 ## Rules the converter follows
 

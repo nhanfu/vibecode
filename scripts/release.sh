@@ -14,6 +14,8 @@
 #                 Without it, a version whose release tag is taken is bumped (patch) in plugin.json first.
 #   --only ID     build and publish that one plugin only (no app build, no other plugins)
 #
+# adblock always runs its build.sh (it downloads the filter lists; they are not in git).
+#
 # Outputs (gitignored):
 #   dist/vibe-code-linux-x64.tar.gz      the app: bin/vibe-ui, built with ReleaseFast, no plugins
 #   dist/plugins/<id>-<version>-linux-x64.tar.gz   one plugin, plugin.json at the archive root
@@ -288,7 +290,8 @@ for id in "${PLUGIN_IDS[@]}"; do
     fetch_prebuilt "$id"   # DBX is upstream's code: its published archive is used; --build builds it from source
     continue
   fi
-  [ "$BUILD" -eq 1 ] && build_plugin "$id"
+  # adblock's lists are not in git: its build.sh downloads and converts them, so it always runs before packing
+  if [ "$BUILD" -eq 1 ] || [ "$id" = adblock ]; then build_plugin "$id"; fi
   publish_plugin "$id"
 done
 log "done"
