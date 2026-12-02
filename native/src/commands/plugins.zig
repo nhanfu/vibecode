@@ -607,7 +607,7 @@ fn portFree(port: u16) bool {
 
 fn randomToken(a: Allocator) ![]const u8 {
     var bytes: [24]u8 = undefined;
-    try cmd.io.randomSecure(&bytes);
+    try platform.randomBytes(cmd.io, &bytes);
     const out = try a.alloc(u8, bytes.len * 2);
     for (bytes, 0..) |b, i| _ = std.fmt.bufPrint(out[i * 2 .. i * 2 + 2], "{x:0>2}", .{b}) catch unreachable;
     return out;

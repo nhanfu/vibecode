@@ -49,6 +49,24 @@ pub fn openUrl(io: std.Io, a: std.mem.Allocator, url: []const u8) Error!void {
     return impl.openUrl(io, a, url);
 }
 
+/// Fills `buf` with cryptographically secure random bytes. Linux uses the getrandom syscall: glibc's arc4random
+/// (used by the std implementation there) needs glibc 2.36, and the shell is kept runnable on glibc 2.34.
+pub fn randomBytes(io: std.Io, buf: []u8) !void {
+    if (builtin.os.tag == .linux) {
+        var done: usize = 0;
+        while (done < buf.len) {
+            const rc = std.os.linux.getrandom(buf[done..].ptr, buf.len - done, 0);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => done += rc,
+                .INTR => continue,
+                else => return error.RandomUnavailable,
+            }
+        }
+        return;
+    }
+    try io.randomSecure(buf);
+}
+
 /// The machine's total memory in bytes (0 when unknown).
 pub fn memTotal(io: std.Io) u64 {
     return impl.memTotal(io);
