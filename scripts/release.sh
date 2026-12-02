@@ -134,6 +134,7 @@ stage_browser() {
     cp -RL "$f" "$stage/bin/"
   done
   cp -L "$src/bin/locales/en-US.pak" "$stage/bin/locales/"
+  cp -RL "$src/icons" "$stage/"   # the GTK icon theme the Browser adds to its search path (plugin.c)
   for f in "$stage"/bin/*.so; do
     objcopy --strip-debug "$f" "$f.tmp" && mv -f "$f.tmp" "$f"
   done
@@ -144,7 +145,7 @@ make_archive() { # id archive
   log "packaging $1: $2"
   if [ "$1" = browser ]; then
     stage_browser
-    tar -czf "$2" -C "$STAGE/browser" plugin.json bin
+    tar -czf "$2" -C "$STAGE/browser" plugin.json bin icons
     rm -rf "$STAGE/browser"
   else
     # -h: the plugin's files are followed if they are links
