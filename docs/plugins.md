@@ -115,7 +115,7 @@ the manager only offers an entry that fits this system.
 
 ## Keys in a plugin's page
 
-A plugin's page is a frame on its own address, so the app's keys (F11, Ctrl+Shift+←/→, Ctrl+Shift+R) do not reach the app while the page has the focus. A page passes them up with the script in `docs/plugin-keys-forward.js` (a `<script>` in the page's HTML). The app accepts these messages only from `http://127.0.0.1:<port>`, the address of a plugin's sidecar. Pages that do not include the script keep those keys to themselves; "Exit full screen" in the app's full-screen mode works without a key.
+A plugin's page is a frame on its own address, so the app's keys (F11, Alt+Shift+←/→, Ctrl+Shift+R) do not reach the app while the page has the focus. A page passes them up with the script in `docs/plugin-keys-forward.js` (a `<script>` in the page's HTML). The app accepts these messages only from `http://127.0.0.1:<port>`, the address of a plugin's sidecar. Pages that do not include the script keep those keys to themselves; "Exit full screen" in the app's full-screen mode works without a key.
 
 ## Not yet
 

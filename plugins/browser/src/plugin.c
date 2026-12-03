@@ -1194,13 +1194,11 @@ void reopen_closed(void) {
   g_free(u);
 }
 
-/* Keys the app uses (F11 full screen, Ctrl+Shift+arrows to move between mini-apps): the page must not take them,
-   * so they are dispatched to the app's page as key events. */
+/* Keys the app uses (F11 full screen): the page must not take them, so they are dispatched to the app's page as key
+   * events. Ctrl+Shift+arrows are not among them: they select text in the page. */
 void pass_to_app(guint keyval, GdkModifierType state) {
-  const char *key = "ArrowRight";
-  const char *code = "ArrowRight";
-  if (keyval == GDK_KEY_F11) { key = "F11"; code = "F11"; }
-  else if (keyval == GDK_KEY_Left) { key = "ArrowLeft"; code = "ArrowLeft"; }
+  const char *key = "F11";
+  const char *code = "F11";
   char script[512];
   snprintf(script, sizeof script,
     "window.dispatchEvent(new KeyboardEvent('keydown',{key:'%s',code:'%s',ctrlKey:%s,shiftKey:%s,altKey:false,metaKey:false,bubbles:true,cancelable:true}));",
@@ -1209,10 +1207,8 @@ void pass_to_app(guint keyval, GdkModifierType state) {
 }
 
 gboolean is_app_key(guint keyval, GdkModifierType state) {
-  if (keyval == GDK_KEY_F11) return TRUE;
-  const GdkModifierType need = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
-  if ((state & need) != need || (state & GDK_ALT_MASK)) return FALSE;
-  return keyval == GDK_KEY_Left || keyval == GDK_KEY_Right;
+  (void)state;
+  return keyval == GDK_KEY_F11;
 }
 
 /* The app learns that the browser has the keyboard, so the mini-app commands act on it. */

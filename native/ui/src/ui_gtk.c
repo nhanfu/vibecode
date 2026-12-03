@@ -1489,7 +1489,7 @@ static void move_panel(int step) {
 }
 
 
-// Ctrl+Shift+←/→: the previous or the next panel, in the title bar's order.
+// Alt+Shift+←/→ (keys.c): the previous or the next panel, in the title bar's order.
 static void cycle_panel(int step) {
     if (g_panel_count == 0) return;
     int i = g_active < 0 ? 0 : g_active;
