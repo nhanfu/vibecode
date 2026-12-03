@@ -13,7 +13,7 @@ pub fn appSettings(_: cmd.Invocation, output: []u8) ![]const u8 {
     return cmd.json(output, settings.get());
 }
 
-const allowed_settings = [_][]const u8{ "theme", "dropOpacity", "dropHeight", "hideOnBlur", "seeThrough", "barOpacity", "panelOrder" };
+const allowed_settings = [_][]const u8{ "theme", "dropOpacity", "dropHeight", "hideOnBlur", "seeThrough", "barOpacity", "panelOrder", "pinnedPanels" };
 
 /// `{ patch }`: only the page-level settings may change through here.
 pub fn appSetSettings(invocation: cmd.Invocation, output: []u8) ![]const u8 {

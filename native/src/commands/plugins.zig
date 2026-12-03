@@ -722,6 +722,10 @@ fn spawnSidecar(a: Allocator, p: Plugin, program: []const u8, port: u16, token: 
     box.* = child;
     try pumpOutput(p.manifest.id, child.stdout.?);
     try pumpOutput(p.manifest.id, child.stderr.?);
+    // The pump threads own both pipes and close them at their end of stream. The waiter must not close them again
+    // (Child.wait closes any pipe still set): a second close hits a descriptor that is already gone.
+    box.stdout = null;
+    box.stderr = null;
     return .{ .pid = pid, .id = id, .job = started.job, .child = box };
 }
 

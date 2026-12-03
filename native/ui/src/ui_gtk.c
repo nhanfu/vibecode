@@ -905,6 +905,38 @@ static GtkWidget *make_split(GtkWidget *start, GtkWidget *end) {
 
 // The shown panes in panel order, joined by splits: the root of the chain, or NULL when none is shown.
 // Joins one shown pane to the chain built so far (user points at the chain's root).
+// The size of each split, by the id of the panel on its right. A relayout builds new splits, so without this a size the
+// user set would be lost on every pin, close, move or plugin change. Only sizes that were laid out (> 0) are kept.
+#define SPLIT_KEYS MAX_PANELS
+static char g_split_id[SPLIT_KEYS][64];
+static int g_split_pos[SPLIT_KEYS];
+static int g_split_n;
+static char g_chain_end_id[MAX_PANELS][64]; // the id of the panel each split in g_chain joins on its right
+
+static void remember_splits(void) {
+    for (int i = 0; i < g_chain_count; i++) {
+        int pos = gtk_paned_get_position(GTK_PANED(g_chain[i]));
+        if (pos <= 0) continue;
+        int k = 0;
+        while (k < g_split_n && strcmp(g_split_id[k], g_chain_end_id[i])) k++;
+        if (k == g_split_n) {
+            if (g_split_n == SPLIT_KEYS) continue;
+            snprintf(g_split_id[k], sizeof g_split_id[k], "%s", g_chain_end_id[i]);
+            g_split_n++;
+        }
+        g_split_pos[k] = pos;
+    }
+}
+
+static void restore_split(GtkWidget *paned, const Panel *right) {
+    for (int k = 0; k < g_split_n; k++) {
+        if (!strcmp(g_split_id[k], right->id)) {
+            gtk_paned_set_position(GTK_PANED(paned), g_split_pos[k]);
+            return;
+        }
+    }
+}
+
 static void join_panel(Panel *p, int index, void *user) {
     GtkWidget **root = user;
     if (!panel_shown(index)) return;
@@ -913,6 +945,8 @@ static void join_panel(Panel *p, int index, void *user) {
         return;
     }
     *root = make_split(*root, p->pane);
+    restore_split(*root, p);
+    snprintf(g_chain_end_id[g_chain_count], sizeof g_chain_end_id[0], "%s", p->id);
     g_chain[g_chain_count++] = *root;
 }
 
@@ -923,12 +957,15 @@ static GtkWidget *build_layout(void) {
 }
 
 static void relayout(void) {
+    remember_splits();
     clear_layout();
     GtkWidget *root = build_layout();
     if (root) {
         gtk_box_append(GTK_BOX(g_content), root);
         gtk_widget_set_visible(g_empty, FALSE);
     } else {
+        /* clear_layout took the hint out of the window with the other children: it goes back in */
+        if (!gtk_widget_get_parent(g_empty)) gtk_box_append(GTK_BOX(g_content), g_empty);
         gtk_widget_set_visible(g_empty, TRUE);
     }
     gtk_widget_set_hexpand(root ? root : g_empty, TRUE);
@@ -1067,11 +1104,27 @@ static void show_panel(int index) {
     relayout();
 }
 
+// Keeps the pinned panels in the app settings (pinnedPanels), so the next start shows them together again.
+static void save_pinned(void) {
+    char payload[4096];
+    size_t len = (size_t)snprintf(payload, sizeof payload, "{\"patch\":{\"pinnedPanels\":[");
+    int first = 1;
+    for (int i = 0; i < g_panel_count && len < sizeof payload - 128; i++) {
+        if (!g_panels[i].pinned) continue;
+        len += (size_t)snprintf(payload + len, sizeof payload - len, "%s\"%s\"", first ? "" : ",", g_panels[i].id);
+        first = 0;
+    }
+    snprintf(payload + len, sizeof payload - len, "]}}");
+    char answer[256];
+    vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
+}
+
 // Shows or hides a panel beside the selected one.
 static void toggle_pin(int index) {
     if (index < 0 || index >= g_panel_count) return;
     g_panels[index].pinned = !g_panels[index].pinned;
     if (g_panels[index].pinned) g_panels[index].closed = 0;
+    save_pinned();
     relayout();
 }
 
@@ -1102,6 +1155,7 @@ static void close_panel(int index) {
     Panel *p = &g_panels[index];
     p->closed = 1;
     p->pinned = 0;
+    save_pinned();
     if (g_active == index) g_active = -1;
     if (p->kind == PANEL_KIND_PAGE) {
         p->gen++;
@@ -1235,6 +1289,24 @@ static GtkWidget *make_panel_tab(int index, const char *title, const char *icon)
     return btn;
 }
 
+// The panels the user pinned last time (pinnedPanels in the app settings) are pinned again.
+static void load_pinned(void) {
+    char out[4096];
+    long n = vibe_cmd("app_settings", "null", out, sizeof out - 1);
+    if (n < 0) return;
+    out[n] = 0;
+    JVal *root = json_parse(out);
+    size_t saved = 0;
+    const JVal *list = json_arr(root, "pinnedPanels", &saved);
+    for (size_t k = 0; list && k < saved; k++) {
+        const JVal *item = json_at(list, k);
+        if (!item || item->type != J_STRING || !item->string) continue;
+        int i = panel_index(item->string);
+        if (i >= 0) g_panels[i].pinned = 1;
+    }
+    json_free(root);
+}
+
 static void load_panels(void) {
     int count = vibe_plugin_panel_count();
     if (count > MAX_PANELS) count = MAX_PANELS;
@@ -1268,10 +1340,26 @@ static void load_panels(void) {
         shown++;
     }
     g_panel_count = shown;
+    load_pinned();
 }
 
-// Drops every panel (its pane, its page, its title bar icon) and builds the list again.
+// Drops every panel (its pane, its page, its title bar icon) and builds the list again. What the user arranged stays:
+// each panel's pins and closes, the shown panel, and the sizes of the splits, matched by panel id.
+typedef struct { char id[64]; int pinned, closed; unsigned gen; } KeptPanel;
+
 static void reload_panels(void) {
+    KeptPanel kept[MAX_PANELS];
+    int kept_n = g_panel_count;
+    char active_id[64] = "";
+    for (int i = 0; i < kept_n; i++) {
+        snprintf(kept[i].id, sizeof kept[i].id, "%s", g_panels[i].id);
+        kept[i].pinned = g_panels[i].pinned;
+        kept[i].closed = g_panels[i].closed;
+        kept[i].gen = g_panels[i].gen;
+    }
+    if (g_active >= 0) snprintf(active_id, sizeof active_id, "%s", g_panels[g_active].id);
+    remember_splits();
+
     each_panel(hide_frame_of, NULL);
     for (int i = 0; i < g_chain_count; i++) {
         gtk_paned_set_start_child(GTK_PANED(g_chain[i]), NULL);
@@ -1287,7 +1375,21 @@ static void reload_panels(void) {
     g_panel_count = 0;
     g_active = -1;
     load_panels();
-    show_panel(g_panel_count > 0 ? 0 : -1);
+    for (int i = 0; i < g_panel_count; i++) {
+        for (int k = 0; k < kept_n; k++) {
+            if (strcmp(kept[k].id, g_panels[i].id)) continue;
+            g_panels[i].pinned = kept[k].pinned;
+            g_panels[i].closed = kept[k].closed;
+            /* a start made before the reload belongs to the old panel: its job no longer matches */
+            g_panels[i].gen = kept[k].gen + 1;
+            break;
+        }
+    }
+    int active = -1;
+    for (int i = 0; active_id[0] && i < g_panel_count; i++) {
+        if (!strcmp(g_panels[i].id, active_id)) active = i;
+    }
+    show_panel(active >= 0 ? active : (g_panel_count > 0 ? 0 : -1));
 }
 
 static void on_plugins_changed(void *user) {
@@ -1569,7 +1671,8 @@ static void cmd_plugins(void) { open_settings_only(PAGE_PLUGINS); }
 static void cmd_shortcuts(void) { open_settings_only(PAGE_SHORTCUTS); }
 /* the Settings panel hangs under the gear, which is in the menu card: the card is opened first so the gear shows */
 static void cmd_processes(void) {
-    gtk_revealer_set_reveal_child(GTK_REVEALER(g_menu_reveal), TRUE);
+    /* through the logo's toggle, so the logo shows the open card and a click on it closes the card */
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_float_handle), TRUE);
     open_settings_only(PAGE_PROCESSES);
 }
 static void cmd_claude_right(void) { open_agent_pane("claude", "right"); }
