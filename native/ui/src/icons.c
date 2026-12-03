@@ -3,13 +3,17 @@
 //
 // Rules for an SVG here:
 //   - a 24 x 24 viewBox, drawn with strokes (stroke-width 2) and no fill, so it matches the others
-//   - stroke='currentColor': it is replaced by ICON_COLOR when the icon is made, so one line changes the color
+//   - stroke='currentColor': it is replaced by the theme's icon color when the icon is made (icon_color)
 //   - a name missing from this table gets the "puzzle" icon (the one for a plugin with no icon of its own)
 #include <string.h>
 #include <gtk/gtk.h>
 #include "icons.h"
 
-#define ICON_COLOR "#8e949c"
+/* Light strokes on the dark theme, dark strokes on the light one: the icons read clearly on both. */
+int vibe_app_prefers_dark(void);
+static const char *icon_color(void) {
+    return vibe_app_prefers_dark() ? "#d3d8e0" : "#3f454e";
+}
 
 #define SVG_OPEN "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>"
 #define SVG_CLOSE "</svg>"
@@ -60,7 +64,7 @@ static char *svg_with_color(const char *svg) {
     const char *p = svg, *hit;
     while ((hit = strstr(p, key)) != NULL) {
         g_string_append_len(out, p, hit - p);
-        g_string_append(out, ICON_COLOR);
+        g_string_append(out, icon_color());
         p = hit + strlen(key);
     }
     g_string_append(out, p);
@@ -92,6 +96,9 @@ GtkWidget *icon_image(const char *name, int size) {
     GtkWidget *img = texture ? gtk_image_new_from_paintable(GDK_PAINTABLE(texture)) : gtk_image_new();
     if (texture) g_object_unref(texture);
     gtk_image_set_pixel_size(GTK_IMAGE(img), size);
+    /* the name and size are kept, so icons_refresh can draw the icon again in the other theme's color */
+    g_object_set_data_full(G_OBJECT(img), "icon-name", g_strdup(name), g_free);
+    g_object_set_data(G_OBJECT(img), "icon-size", GINT_TO_POINTER(size));
     return img;
 }
 
@@ -102,4 +109,13 @@ void icon_set(GtkWidget *image, const char *name, int size) {
         g_object_unref(texture);
     }
     gtk_image_set_pixel_size(GTK_IMAGE(image), size);
+}
+
+/* Draws again every icon under this widget (its children, the popovers too) in the theme's color. */
+void icons_refresh(GtkWidget *root) {
+    for (GtkWidget *child = gtk_widget_get_first_child(root); child; child = gtk_widget_get_next_sibling(child)) {
+        icons_refresh(child);
+    }
+    const char *name = g_object_get_data(G_OBJECT(root), "icon-name");
+    if (GTK_IS_IMAGE(root) && name) icon_set(root, name, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(root), "icon-size")));
 }

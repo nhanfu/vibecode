@@ -35,6 +35,7 @@ static const struct { const char *key, *command, *when; } DEFAULTS[] = {
     {"f11", "fullscreen", ""},
     {"alt+shift+left", "miniAppPrev", ""},
     {"alt+shift+right", "miniAppNext", ""},
+    {"alt+shift+enter", "focusPanel", ""},
     {"ctrl+k ctrl+d", "agentPane:claude", ""},
     {"ctrl+k ctrl+v", "agentPaneDown:claude", ""},
     {"ctrl+k ctrl+l", "movePanelLeft", ""},

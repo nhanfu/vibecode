@@ -68,6 +68,7 @@ static GtkWidget *g_window;
 static GtkWidget *g_cpu_bar, *g_mem_bar, *g_meter_text, *g_popover;
 static GtkWidget *g_menu_reveal; // the menu bar: slides out to the left of the logo (status, panels, theme, settings)
 static GtkWidget *g_float_handle; // the logo button: the only place a drag starts, and the menu bar's toggle
+static GtkWidget *g_float_group;  // the menu bar and the logo
 static int g_menu_open;      // the menu card is shown: the figures are read for it
 static double g_cpu_pct, g_mem_pct;  // the two meter values, 0..100
 static GtkWidget *g_tree_view;
@@ -520,7 +521,7 @@ static void build_settings(void) {
 static void place_settings(void) {
     graphene_point_t zero = GRAPHENE_POINT_INIT(0, 0);
     graphene_point_t gear_at = GRAPHENE_POINT_INIT(0, 0);
-    gtk_widget_compute_point(g_gear, g_window, &zero, &gear_at);
+    (void)gtk_widget_compute_point(g_gear, g_window, &zero, &gear_at);
     int win_w = gtk_widget_get_width(g_window), win_h = gtk_widget_get_height(g_window);
     int gear_w = gtk_widget_get_width(g_gear);
     int gear_bottom = (int)gear_at.y + gtk_widget_get_height(g_gear);
@@ -756,6 +757,8 @@ typedef struct {
 static Panel g_panels[MAX_PANELS];
 static int g_panel_count;
 static int g_active = -1;      // the panel chosen last (shown even when not pinned)
+static int g_solo;             // the chosen panel is unpinned and was chosen by a key: it is shown alone, the pins hide
+static int g_focus;            // full window: the selected panel is the only one shown, and it fills the window
 static int g_fullscreen;
 
 static GtkWidget *g_overlay;   // the window's GtkOverlay: native panels are added here
@@ -820,7 +823,9 @@ static void hide_native_frame(const Panel *p) {
 static int panel_shown(int i) {
     const Panel *p = &g_panels[i];
     if (p->closed) return 0;
-    return p->pinned || i == g_active;
+    if (g_focus) return i == g_active;
+    if (i == g_active) return 1;
+    return p->pinned && !g_solo;
 }
 
 static void set_status_text(Panel *p, const char *text) {
@@ -1128,17 +1133,21 @@ static void start_page(int index) {
     g_async_queue_push(g_page_queue, job);
 }
 
-// Chooses a panel: it is shown (and started, when it is a page that is not up).
-static void show_panel(int index) {
+// Chooses a panel: it is shown (and started, when it is a page that is not up). solo: the panel is shown alone, the
+// pinned ones hide. A pinned panel is never alone: choosing it brings the pinned panels back together.
+static void choose_panel(int index, int solo) {
     if (index < 0 || index >= g_panel_count) {
         g_active = -1;
+        g_solo = 0;
         relayout();
         return;
     }
     Panel *p = &g_panels[index];
-    int unchanged = index == g_active && !p->closed; /* clicking the panel that is shown: the layout stays */
+    solo = solo && !p->pinned;
+    int unchanged = index == g_active && !p->closed && solo == g_solo; /* clicking the panel that is shown: the layout stays */
     p->closed = 0;
     g_active = index;
+    g_solo = solo;
     if (p->kind == PANEL_KIND_PAGE && !p->web && !p->starting) start_page(index);
     if (unchanged) {
         refresh_status(index);
@@ -1146,6 +1155,8 @@ static void show_panel(int index) {
     }
     relayout();
 }
+
+static void show_panel(int index) { choose_panel(index, 0); }
 
 /* Settings are saved at once, on this thread: the write is a small JSON file, and a save that ran on the worker
    could be lost when the app quits right after (a pin made just before a quit). */
@@ -1173,6 +1184,8 @@ static void toggle_pin(int index) {
         p->closed = 0;
         /* a pinned page shows its content: a stopped one is started, as a click on its icon would */
         if (p->kind == PANEL_KIND_PAGE && !p->web && !p->starting) start_page(index);
+        /* the selected panel pinned: it is no longer alone, the pins show together with it */
+        if (index == g_active) g_solo = 0;
     }
     save_pinned();
     relayout();
@@ -1188,9 +1201,26 @@ static gboolean on_tabs_scroll(GtkEventControllerScroll *c, double dx, double dy
     return TRUE;
 }
 
+// The icon of the last click and when it came: two clicks on one icon, close enough in time, are a double click.
+static int g_tab_click_index = -1;
+static gint64 g_tab_click_time;
+
+// A click on a panel's icon shows it. A double click (two clicks on the same icon within the system's double click
+// time) pins or unpins it; the first click of it still shows the panel, as a single click does.
 static void on_tab_clicked(GtkButton *button, gpointer data) {
     (void)data;
-    show_panel(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "index")));
+    int index = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "index"));
+    show_panel(index);
+    gint double_click_ms = 400;
+    g_object_get(gtk_settings_get_default(), "gtk-double-click-time", &double_click_ms, NULL);
+    gint64 now = g_get_monotonic_time();
+    if (index == g_tab_click_index && now - g_tab_click_time < (gint64)double_click_ms * 1000) {
+        g_tab_click_index = -1; /* a third click starts a new count */
+        toggle_pin(index);
+    } else {
+        g_tab_click_index = index;
+    }
+    g_tab_click_time = now;
 }
 
 // Closes a panel's process. A page plugin (a sidecar) is stopped and its page removed; the next choice starts it
@@ -1206,7 +1236,10 @@ static void close_panel(int index) {
     p->closed = 1;
     p->pinned = 0;
     save_pinned();
-    if (g_active == index) g_active = -1;
+    if (g_active == index) {
+        g_active = -1;
+        g_solo = 0;
+    }
     if (p->kind == PANEL_KIND_PAGE) {
         p->gen++;
         if (p->web) {
@@ -1400,6 +1433,7 @@ typedef struct { char id[64]; int pinned, closed; unsigned gen; } KeptPanel;
 static void reload_panels(void) {
     KeptPanel kept[MAX_PANELS];
     int kept_n = g_panel_count;
+    int solo = g_solo;
     char active_id[64] = "";
     for (int i = 0; i < kept_n; i++) {
         snprintf(kept[i].id, sizeof kept[i].id, "%s", g_panels[i].id);
@@ -1439,7 +1473,7 @@ static void reload_panels(void) {
     for (int i = 0; active_id[0] && i < g_panel_count; i++) {
         if (!strcmp(g_panels[i].id, active_id)) active = i;
     }
-    show_panel(active >= 0 ? active : (g_panel_count > 0 ? 0 : -1));
+    choose_panel(active >= 0 ? active : (g_panel_count > 0 ? 0 : -1), solo);
 }
 
 static void on_plugins_changed(void *user) {
@@ -1538,11 +1572,12 @@ static void move_panel(int step) {
 }
 
 
-// Alt+Shift+←/→ (keys.c): the previous or the next panel, in the title bar's order.
+// Alt+Shift+←/→: the previous or the next panel, in the title bar's order. An unpinned panel is shown alone; a pinned
+// one brings the pinned panels back together.
 static void cycle_panel(int step) {
     if (g_panel_count == 0) return;
     int i = g_active < 0 ? 0 : g_active;
-    show_panel((i + step + g_panel_count) % g_panel_count);
+    choose_panel((i + step + g_panel_count) % g_panel_count, 1);
 }
 
 // Opens keybindings.json in the desktop's editor, creating it (empty rules) when it is missing.
@@ -1632,6 +1667,7 @@ static void apply_theme(int dark) {
     char payload[64];
     snprintf(payload, sizeof payload, "{\"patch\":{\"theme\":\"%s\"}}", dark ? "dark" : "light");
     vibe_cmd("app_set_settings", payload, g_save_answer, sizeof g_save_answer - 1);
+    icons_refresh(g_window); /* the icons take the new theme's color: the theme is saved now */
     each_panel(start_if_stopped, NULL);
     update_theme_button();
 }
@@ -1711,6 +1747,14 @@ static void cmd_reload_window(void) { relaunch_app(); }
 static void cmd_palette(void) { palette_toggle(); }
 static void cmd_theme(void) { toggle_theme(); }
 static void cmd_fullscreen(void) { set_fullscreen(!g_fullscreen); }
+
+// Alt+Shift+Enter: the selected panel is the only one shown, and it fills the window. The pins are left as they are,
+// so a second press brings the layout back as it was. The floating bar stays where it is.
+static void set_focus_mode(int on) {
+    g_focus = on;
+    relayout();
+}
+static void cmd_focus_panel(void) { set_focus_mode(!g_focus); }
 static void cmd_panel_prev(void) { cycle_panel(-1); }
 static void cmd_panel_next(void) { cycle_panel(1); }
 static void cmd_move_left(void) { move_panel(-1); }
@@ -1737,6 +1781,7 @@ static const struct { const char *name, *title; CommandFn run; } COMMANDS[] = {
     {"commandPalette", NULL, cmd_palette},
     {"theme", "Toggle Light and Dark Theme", cmd_theme},
     {"fullscreen", "Toggle Full Screen", cmd_fullscreen},
+    {"focusPanel", "Toggle Full Window Panel", cmd_focus_panel},
     {"miniAppNext", "Show Next Panel", cmd_panel_next},
     {"miniAppPrev", "Show Previous Panel", cmd_panel_prev},
     {"movePanelLeft", "Move Panel Left", cmd_move_left},
@@ -1807,7 +1852,6 @@ static gboolean on_main_close(GtkWindow *win, gpointer data) {
 // The logo and the menu bar beside it move together. The drag is measured in the top layer, which does not move, so the
 // logo stays under the pointer. A drag starts only when the press is on the logo.
 static GtkWidget *g_float_top;       // the window's top layer: the group's parent, and where the drag is measured
-static GtkWidget *g_float_group;     // the menu bar and the logo
 static double g_float_right, g_float_y; // the group's right edge and top when its drag began
 
 static int clamp_int(int value, int low, int high) {
