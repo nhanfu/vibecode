@@ -114,7 +114,10 @@ static void update_meter(void) {
 }
 
 // The hover list: the busiest processes of the app, name first.
-static GtkWidget *popover_list(void) {
+/* The rows are made once; each refresh only sets their text (a grid rebuilt every second cost more than the figures). */
+static GtkWidget *g_pop_rows[POPOVER_ROWS][4];
+
+static GtkWidget *popover_build(void) {
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_column_spacing(GTK_GRID(grid), 14);
     gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
@@ -130,33 +133,43 @@ static GtkWidget *popover_list(void) {
         gtk_label_set_xalign(GTK_LABEL(h), c < 2 ? 0.0f : 1.0f);
         gtk_grid_attach(GTK_GRID(grid), h, c, 0, 1, 1);
     }
-    size_t rows = g_count < POPOVER_ROWS ? g_count : POPOVER_ROWS;
-    for (size_t i = 0; i < rows; i++) {
-        CProc *p = &g_procs[i];
-        char cpu[32], mem[32];
-        snprintf(cpu, sizeof cpu, "%.1f%%", p->cpu);
-        fmt_bytes(mem, sizeof mem, p->mem_bytes);
-        GtkWidget *name = gtk_label_new(p->name);
-        gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
-        gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
-        gtk_label_set_max_width_chars(GTK_LABEL(name), 28);
-        GtkWidget *tab = gtk_label_new(strcmp(p->group, "app") == 0 ? "" : p->group);
-        gtk_label_set_xalign(GTK_LABEL(tab), 0.0f);
-        GtkWidget *c = gtk_label_new(cpu);
-        gtk_label_set_xalign(GTK_LABEL(c), 1.0f);
-        GtkWidget *m = gtk_label_new(mem);
-        gtk_label_set_xalign(GTK_LABEL(m), 1.0f);
-        gtk_grid_attach(GTK_GRID(grid), name, 0, (int)i + 1, 1, 1);
-        gtk_grid_attach(GTK_GRID(grid), tab, 1, (int)i + 1, 1, 1);
-        gtk_grid_attach(GTK_GRID(grid), c, 2, (int)i + 1, 1, 1);
-        gtk_grid_attach(GTK_GRID(grid), m, 3, (int)i + 1, 1, 1);
+    for (int r = 0; r < POPOVER_ROWS; r++) {
+        for (int c = 0; c < 4; c++) {
+            GtkWidget *l = gtk_label_new("");
+            gtk_label_set_xalign(GTK_LABEL(l), c >= 2 ? 1.0f : 0.0f);
+            if (c == 0) {
+                gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
+                gtk_label_set_max_width_chars(GTK_LABEL(l), 28);
+            }
+            gtk_grid_attach(GTK_GRID(grid), l, c, r + 1, 1, 1);
+            g_pop_rows[r][c] = l;
+        }
     }
     return grid;
 }
 
+/* The figures of the busiest processes, into the rows. */
+static void fill_popover(void) {
+    size_t rows = g_count < POPOVER_ROWS ? g_count : POPOVER_ROWS;
+    for (int r = 0; r < POPOVER_ROWS; r++) {
+        if ((size_t)r >= rows) {
+            for (int c = 0; c < 4; c++) gtk_label_set_text(GTK_LABEL(g_pop_rows[r][c]), "");
+            continue;
+        }
+        const CProc *p = &g_procs[r];
+        char cpu[32], mem[32];
+        snprintf(cpu, sizeof cpu, "%.1f%%", p->cpu);
+        fmt_bytes(mem, sizeof mem, p->mem_bytes);
+        gtk_label_set_text(GTK_LABEL(g_pop_rows[r][0]), p->name);
+        gtk_label_set_text(GTK_LABEL(g_pop_rows[r][1]), strcmp(p->group, "app") == 0 ? "" : p->group);
+        gtk_label_set_text(GTK_LABEL(g_pop_rows[r][2]), cpu);
+        gtk_label_set_text(GTK_LABEL(g_pop_rows[r][3]), mem);
+    }
+}
+
 static void update_popover(void) {
     if (!gtk_widget_is_visible(g_popover)) return;
-    gtk_popover_set_child(GTK_POPOVER(g_popover), popover_list());
+    fill_popover();
 }
 
 // ---- process tree (Ctrl+Shift+Esc) ----
@@ -623,7 +636,7 @@ static GtkWidget *meter_part(const char *icon, GtkWidget **area, double *value) 
 
 static void on_meter_enter(GtkEventControllerMotion *c, double x, double y, gpointer d) {
     (void)c; (void)x; (void)y; (void)d;
-    update_popover();
+    fill_popover(); /* before it shows: the popover is not visible yet, so update_popover would skip it */
     gtk_popover_popup(GTK_POPOVER(g_popover));
 }
 
@@ -643,6 +656,7 @@ static GtkWidget *build_meter(void) {
     gtk_box_append(GTK_BOX(box), g_meter_text);
 
     g_popover = gtk_popover_new();
+    gtk_popover_set_child(GTK_POPOVER(g_popover), popover_build());
     gtk_popover_set_autohide(GTK_POPOVER(g_popover), FALSE);
     gtk_widget_set_parent(g_popover, box);
 
@@ -687,11 +701,13 @@ static void install_css(void) {
 static gboolean on_tick(gpointer data) {
     (void)data;
     if (!g_menu_open && !settings_processes_shown()) return G_SOURCE_CONTINUE;
+    /* one snapshot serves both the card and the Processes page */
     if (refresh() != 0) return G_SOURCE_CONTINUE;
-    update_meter();
-    update_popover();
+    if (g_menu_open) {
+        update_meter();
+        update_popover();
+    }
     if (settings_processes_shown()) {
-        refresh();
         rebuild_tree();
         update_proc_note();
     }
@@ -699,12 +715,15 @@ static gboolean on_tick(gpointer data) {
 }
 
 // The menu bar slid out or back in. When it opens, its figures are read right away instead of waiting for the next tick.
+static void update_clock(void);
+
 static void on_menu_revealed(GObject *obj, GParamSpec *spec, gpointer data) {
     (void)spec; (void)data;
     g_menu_open = gtk_revealer_get_reveal_child(GTK_REVEALER(obj));
     if (g_menu_open) {
         refresh();
         update_meter();
+        update_clock();
     }
 }
 
@@ -869,10 +888,27 @@ static void frame_panel(Panel *p, int index, void *user) {
     p->fh = h;
 }
 
+// The frame clock runs this only while a native panel is shown: its frame follows the pane (a window resize, a split).
+// With no native panel shown the callback stops, so an idle app does not redraw at the frame rate.
+static guint g_layout_tick; // the tick callback's id, 0 when it is not running
+
+static int native_panel_shown(void) {
+    for (int i = 0; i < g_panel_count; i++) {
+        if (g_panels[i].kind == PANEL_KIND_NATIVE && panel_shown(i)) return 1;
+    }
+    return 0;
+}
+
 static gboolean on_layout_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
     (void)w; (void)clock; (void)data;
     each_panel(frame_panel, NULL);
-    return G_SOURCE_CONTINUE;
+    if (native_panel_shown()) return G_SOURCE_CONTINUE;
+    g_layout_tick = 0;
+    return G_SOURCE_REMOVE; /* this pass also hid the frames of panels no longer shown */
+}
+
+static void ensure_layout_tick(void) {
+    if (!g_layout_tick) g_layout_tick = gtk_widget_add_tick_callback(g_content, on_layout_tick, NULL, NULL);
 }
 
 // The shown panes, side by side in the panel order: one pane, or a chain of GtkPaned (drag a handle to resize).
@@ -897,8 +933,9 @@ static GtkWidget *make_split(GtkWidget *start, GtkWidget *end) {
     gtk_paned_set_end_child(GTK_PANED(paned), end);
     gtk_paned_set_resize_start_child(GTK_PANED(paned), TRUE);
     gtk_paned_set_resize_end_child(GTK_PANED(paned), TRUE);
-    gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
-    gtk_paned_set_shrink_end_child(GTK_PANED(paned), FALSE);
+    /* the panes may shrink: a narrow window then fits them all, instead of the chain asking for more room than it has */
+    gtk_paned_set_shrink_start_child(GTK_PANED(paned), TRUE);
+    gtk_paned_set_shrink_end_child(GTK_PANED(paned), TRUE);
     g_object_ref_sink(paned);
     return paned;
 }
@@ -972,6 +1009,7 @@ static void relayout(void) {
     gtk_widget_set_vexpand(root ? root : g_empty, TRUE);
     each_panel(status_of, NULL);
     refresh_tabs();
+    ensure_layout_tick(); /* places the native panels shown now, and hides those no longer shown */
 }
 
 typedef struct Job {
@@ -1098,12 +1136,20 @@ static void show_panel(int index) {
         return;
     }
     Panel *p = &g_panels[index];
+    int unchanged = index == g_active && !p->closed; /* clicking the panel that is shown: the layout stays */
     p->closed = 0;
     g_active = index;
     if (p->kind == PANEL_KIND_PAGE && !p->web && !p->starting) start_page(index);
+    if (unchanged) {
+        refresh_status(index);
+        return;
+    }
     relayout();
 }
 
+/* Settings are saved at once, on this thread: the write is a small JSON file, and a save that ran on the worker
+   could be lost when the app quits right after (a pin made just before a quit). */
+static char g_save_answer[256]; /* the answer of a settings save: not read */
 // Keeps the pinned panels in the app settings (pinnedPanels), so the next start shows them together again.
 static void save_pinned(void) {
     char payload[4096];
@@ -1115,15 +1161,19 @@ static void save_pinned(void) {
         first = 0;
     }
     snprintf(payload + len, sizeof payload - len, "]}}");
-    char answer[256];
-    vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
+    vibe_cmd("app_set_settings", payload, g_save_answer, sizeof g_save_answer - 1);
 }
 
 // Shows or hides a panel beside the selected one.
 static void toggle_pin(int index) {
     if (index < 0 || index >= g_panel_count) return;
-    g_panels[index].pinned = !g_panels[index].pinned;
-    if (g_panels[index].pinned) g_panels[index].closed = 0;
+    Panel *p = &g_panels[index];
+    p->pinned = !p->pinned;
+    if (p->pinned) {
+        p->closed = 0;
+        /* a pinned page shows its content: a stopped one is started, as a click on its icon would */
+        if (p->kind == PANEL_KIND_PAGE && !p->web && !p->starting) start_page(index);
+    }
     save_pinned();
     relayout();
 }
@@ -1466,8 +1516,7 @@ static void save_panel_order(void) {
         len += (size_t)snprintf(payload + len, sizeof payload - len, "%s\"%s\"", i ? "," : "", g_panels[i].id);
     }
     snprintf(payload + len, sizeof payload - len, "]}}");
-    char answer[256];
-    vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
+    vibe_cmd("app_set_settings", payload, g_save_answer, sizeof g_save_answer - 1);
 }
 
 static void move_panel(int step) {
@@ -1582,8 +1631,7 @@ static void apply_theme(int dark) {
     set_theme_variant(dark);
     char payload[64];
     snprintf(payload, sizeof payload, "{\"patch\":{\"theme\":\"%s\"}}", dark ? "dark" : "light");
-    char answer[256];
-    vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
+    vibe_cmd("app_set_settings", payload, g_save_answer, sizeof g_save_answer - 1);
     each_panel(start_if_stopped, NULL);
     update_theme_button();
 }
@@ -1789,9 +1837,9 @@ static void apply_bar_opacity(void) {
 static gboolean save_bar_opacity(gpointer data) {
     (void)data;
     g_opacity_save = 0;
-    char payload[96], answer[256];
+    char payload[96];
     snprintf(payload, sizeof payload, "{\"patch\":{\"barOpacity\":%.2f}}", g_bar_opacity);
-    vibe_cmd("app_set_settings", payload, answer, sizeof answer - 1);
+    vibe_cmd("app_set_settings", payload, g_save_answer, sizeof g_save_answer - 1);
     return G_SOURCE_REMOVE;
 }
 
@@ -1891,9 +1939,10 @@ static void update_clock(void) {
     g_date_time_unref(now);
 }
 
+/* The clock is in the menu card: it is set to the minute when the card opens (on_menu_revealed) and then only while open. */
 static gboolean on_clock_tick(gpointer data) {
     (void)data;
-    update_clock();
+    if (g_menu_open) update_clock();
     return G_SOURCE_CONTINUE;
 }
 
@@ -1995,7 +2044,6 @@ static void build_float_bar(GtkWidget *card) {
     g_signal_connect(float_drag, "drag-update", G_CALLBACK(on_float_drag_update), NULL);
     gtk_widget_add_controller(g_float_top, GTK_EVENT_CONTROLLER(float_drag));
     gtk_window_set_child(GTK_WINDOW(g_window), g_float_top);
-    gtk_widget_add_tick_callback(g_content, on_layout_tick, NULL, NULL);
 }
 
 // The key rules of the window and the command palette, which lists the commands that have a title.
