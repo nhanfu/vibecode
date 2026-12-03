@@ -15,11 +15,20 @@ SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", 
 def main() -> None:
     page = sys.argv[1]
     html = open(page, encoding="utf-8").read()
-    if MARK in html:
-        print(f"{page}: already patched")
-        return
     code = open(SCRIPT, encoding="utf-8").read()
     block = f"<script>\n// {MARK} (plugins/patch-keys.py)\n{code}</script>\n"
+    if MARK in html:
+        # Already patched: refresh the block when the script changed, so a rebuilt page never keeps an old copy.
+        start = html.find(f"<script>\n// {MARK}")
+        end = html.find("</script>\n", start) + len("</script>\n") if start >= 0 else -1
+        if start < 0 or end < len("</script>\n"):
+            sys.exit(f"{page}: the key script is there but not in the form patch-keys.py wrote")
+        if html[start:end] == block:
+            print(f"{page}: already up to date")
+            return
+        open(page, "w", encoding="utf-8").write(html[:start] + block + html[end:])
+        print(f"{page}: refreshed")
+        return
     head = html.find("<head>")
     if head < 0:
         sys.exit(f"{page}: no <head>")
